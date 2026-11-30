@@ -226,12 +226,19 @@ export function initializeDatabase(): void {
       description TEXT,
       logo_url TEXT,
       confidence_score INTEGER NOT NULL DEFAULT 0,
+      confidence_tier TEXT NOT NULL DEFAULT 'low',
       status TEXT NOT NULL DEFAULT 'new',
       verification_status TEXT NOT NULL DEFAULT 'unverified',
+      is_real_server INTEGER NOT NULL DEFAULT 1,
+      candidate_kind TEXT NOT NULL DEFAULT 'real_server',
+      non_server_reason TEXT,
+      opening_status TEXT NOT NULL DEFAULT 'unknown',
+      evidence_flags TEXT NOT NULL DEFAULT '[]',
       missing_fields TEXT NOT NULL DEFAULT '[]',
       conflicts TEXT NOT NULL DEFAULT '[]',
       duplicate_warnings TEXT NOT NULL DEFAULT '[]',
       source_count INTEGER NOT NULL DEFAULT 1,
+      independent_source_count INTEGER NOT NULL DEFAULT 1,
       first_discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
       last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
       published_server_id INTEGER REFERENCES servers(id) ON DELETE SET NULL,
@@ -308,7 +315,27 @@ export function initializeDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_disc_cand_domain ON discovery_candidates(canonical_domain);
   `);
 
+  migrateSqliteDiscoveryV2Columns();
   seedInitialData();
+}
+
+function migrateSqliteDiscoveryV2Columns(): void {
+  const cols = db.prepare('PRAGMA table_info(discovery_candidates)').all() as Array<{ name: string }>;
+  const existing = new Set(cols.map((c) => c.name));
+  const additions: Array<[string, string]> = [
+    ['confidence_tier', "TEXT NOT NULL DEFAULT 'low'"],
+    ['is_real_server', 'INTEGER NOT NULL DEFAULT 1'],
+    ['candidate_kind', "TEXT NOT NULL DEFAULT 'real_server'"],
+    ['non_server_reason', 'TEXT'],
+    ['opening_status', "TEXT NOT NULL DEFAULT 'unknown'"],
+    ['evidence_flags', "TEXT NOT NULL DEFAULT '[]'"],
+    ['independent_source_count', 'INTEGER NOT NULL DEFAULT 1'],
+  ];
+  for (const [colName, colDef] of additions) {
+    if (!existing.has(colName)) {
+      db.exec(`ALTER TABLE discovery_candidates ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
 }
 
 function seedInitialData(): void {

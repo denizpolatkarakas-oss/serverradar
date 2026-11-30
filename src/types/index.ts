@@ -231,6 +231,15 @@ export type DiscoverySourceType =
 export type DiscoveryApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type DiscoveryCandidateStatus = 'new' | 'pending_approval' | 'published' | 'rejected';
 export type DiscoveryVerificationStatus = 'unverified' | 'partial' | 'verified' | 'conflicted';
+export type DiscoveryCandidateKind = 'real_server' | 'non_server' | 'uncertain';
+export type DiscoveryOpeningStatus =
+  | 'upcoming'
+  | 'opening_today'
+  | 'opened'
+  | 'past_opened'
+  | 'unknown'
+  | 'date_conflict';
+export type DiscoveryConfidenceTier = 'strong' | 'high' | 'review' | 'low';
 export type DiscoveryScanType = 'manual' | 'source' | 'cron' | 'resume' | 'retry_failed' | 'search';
 export type DiscoveryScanStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed';
 
@@ -303,12 +312,19 @@ export interface DiscoveryCandidate {
   description: string | null;
   logo_url: string | null;
   confidence_score: number;
+  confidence_tier: DiscoveryConfidenceTier;
   status: DiscoveryCandidateStatus;
   verification_status: DiscoveryVerificationStatus;
+  is_real_server: boolean;
+  candidate_kind: DiscoveryCandidateKind;
+  non_server_reason: string | null;
+  opening_status: DiscoveryOpeningStatus;
+  evidence_flags: string[];
   missing_fields: string[];
   conflicts: DiscoveryFieldConflict[];
   duplicate_warnings: DiscoveryDuplicateWarning[];
   source_count: number;
+  independent_source_count: number;
   first_discovered_at: string;
   last_seen_at: string;
   published_server_id: number | null;
@@ -375,12 +391,20 @@ export interface DiscoverySettings {
 
 export interface DiscoveryOverviewStats {
   totalCandidates: number;
+  realCandidatesCount: number;
   todayFound: number;
   weekFound: number;
   newCount: number;
   pendingApprovalCount: number;
   publishedCount: number;
   rejectedCount: number;
+  strongVerifiedCount: number;
+  reviewNeededCount: number;
+  conflictedCount: number;
+  duplicateCount: number;
+  pastOpenedCount: number;
+  nonServerCount: number;
+  scanErrorsCount: number;
   activeSourcesCount: number;
   pendingSourcesCount: number;
   errorSourcesCount: number;

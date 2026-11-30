@@ -1,6 +1,16 @@
 import { slugifyTr } from '../auth.ts';
 import { db } from '../db.ts';
 import type { EntityId } from '../store-types.ts';
+import {
+  classifyOpeningStatusTrt,
+  computeConfidenceScoreV2,
+  computeIndependentSourceCount,
+  deriveCandidateV2Fallback,
+  evaluateRealServerEvidence,
+} from './classifier.ts';
+import { detectAndMergeConflicts, extractDiscordCodeFromUrl } from './dedupe.ts';
+import { computeMissingFields } from './extractor.ts';
+import { canonicalDomainFromUrl } from './security.ts';
 import type {
   DiscoveryCandidate,
   DiscoveryCandidateSource,
@@ -47,8 +57,11 @@ function mapSource(row: Record<string, unknown>): DiscoverySource {
   };
 }
 
-function mapCandidate(row: Record<string, unknown>): DiscoveryCandidate {
-  return {
+function mapCandidate(
+  row: Record<string, unknown>,
+  sources?: DiscoveryCandidateSource[]
+): DiscoveryCandidate {
+  const base = {
     id: Number(row.id),
     normalized_name: String(row.normalized_name || ''),
     canonical_domain: row.canonical_domain ? String(row.canonical_domain) : null,
@@ -84,6 +97,42 @@ function mapCandidate(row: Record<string, unknown>): DiscoveryCandidate {
     reviewed_at: row.reviewed_at ? String(row.reviewed_at) : null,
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
+  };
+
+  const v2 = deriveCandidateV2Fallback(
+    {
+      ...base,
+      confidence_tier: row.confidence_tier
+        ? (String(row.confidence_tier) as DiscoveryCandidate['confidence_tier'])
+        : null,
+      is_real_server:
+        row.is_real_server !== undefined && row.is_real_server !== null
+          ? Boolean(row.is_real_server)
+          : null,
+      candidate_kind: row.candidate_kind
+        ? (String(row.candidate_kind) as DiscoveryCandidate['candidate_kind'])
+        : null,
+      non_server_reason:
+        row.non_server_reason !== undefined
+          ? row.non_server_reason
+            ? String(row.non_server_reason)
+            : null
+          : undefined,
+      opening_status: row.opening_status
+        ? (String(row.opening_status) as DiscoveryCandidate['opening_status'])
+        : null,
+      evidence_flags:
+        row.evidence_flags !== undefined ? parseJson<string[]>(row.evidence_flags, []) : null,
+      independent_source_count:
+        row.independent_source_count != null ? Number(row.independent_source_count) : null,
+    },
+    sources
+  );
+
+  return {
+    ...base,
+    ...v2,
+    sources,
   };
 }
 
@@ -240,17 +289,60 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
     },
 
     async getOverviewStats(): Promise<DiscoveryOverviewStats> {
-      const cRows = db.prepare('SELECT status FROM discovery_candidates').all() as Array<{ status: string }>;
-      const todayCount = (
-        db
-          .prepare("SELECT COUNT(*) as c FROM discovery_candidates WHERE first_discovered_at >= datetime('now', '-1 day')")
-          .get() as { c: number }
-      ).c;
-      const weekCount = (
-        db
-          .prepare("SELECT COUNT(*) as c FROM discovery_candidates WHERE first_discovered_at >= datetime('now', '-7 days')")
-          .get() as { c: number }
-      ).c;
+      const rawRows = db.prepare('SELECT * FROM discovery_candidates').all() as Array<Record<string, unknown>>;
+      const mappedCands = rawRows.map((r) => mapCandidate(r));
+
+      const now = Date.now();
+      const todayMs = now - 24 * 3600000;
+      const weekMs = now - 7 * 86400000;
+
+      let realCandidatesCount = 0;
+      let todayFound = 0;
+      let weekFound = 0;
+      let strongVerifiedCount = 0;
+      let reviewNeededCount = 0;
+      let conflictedCount = 0;
+      let duplicateCount = 0;
+      let pastOpenedCount = 0;
+      let nonServerCount = 0;
+
+      for (const c of mappedCands) {
+        if (c.is_real_server) {
+          realCandidatesCount += 1;
+          const discoveredMs = parseTimestampMs(c.first_discovered_at);
+          if (discoveredMs >= todayMs) todayFound += 1;
+          if (discoveredMs >= weekMs) weekFound += 1;
+        }
+        if (c.status !== 'rejected') {
+          if (!c.is_real_server) {
+            nonServerCount += 1;
+          } else {
+            if (c.confidence_tier === 'strong' && c.verification_status !== 'conflicted') {
+              strongVerifiedCount += 1;
+            }
+            if (
+              c.status !== 'published' &&
+              (c.confidence_tier === 'review' ||
+                c.confidence_tier === 'low' ||
+                c.missing_fields.length > 0 ||
+                c.verification_status === 'partial' ||
+                c.verification_status === 'unverified')
+            ) {
+              reviewNeededCount += 1;
+            }
+          }
+          if (c.verification_status === 'conflicted' || c.conflicts.length > 0) {
+            conflictedCount += 1;
+          }
+          if (c.duplicate_warnings.length > 0) {
+            duplicateCount += 1;
+          }
+          if (c.opening_status === 'past_opened') {
+            pastOpenedCount += 1;
+          }
+        }
+      }
+
       const sRows = db
         .prepare('SELECT is_active, approval_status, error_count FROM discovery_sources')
         .all() as Array<{ is_active: number; approval_status: string; error_count: number }>;
@@ -263,18 +355,28 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         )
         .get() as Record<string, unknown> | undefined;
 
+      const lastScan = lastScanRow ? recoverSqliteStaleScan(mapScan(lastScanRow)) : null;
+
       return {
-        totalCandidates: cRows.length,
-        todayFound: todayCount,
-        weekFound: weekCount,
-        newCount: cRows.filter((r) => r.status === 'new').length,
-        pendingApprovalCount: cRows.filter((r) => r.status === 'pending_approval').length,
-        publishedCount: cRows.filter((r) => r.status === 'published').length,
-        rejectedCount: cRows.filter((r) => r.status === 'rejected').length,
+        totalCandidates: mappedCands.length,
+        realCandidatesCount,
+        todayFound,
+        weekFound,
+        newCount: mappedCands.filter((r) => r.status === 'new').length,
+        pendingApprovalCount: mappedCands.filter((r) => r.status === 'pending_approval').length,
+        publishedCount: mappedCands.filter((r) => r.status === 'published').length,
+        rejectedCount: mappedCands.filter((r) => r.status === 'rejected').length,
+        strongVerifiedCount,
+        reviewNeededCount,
+        conflictedCount,
+        duplicateCount,
+        pastOpenedCount,
+        nonServerCount,
+        scanErrorsCount: lastScan?.errors_count ?? 0,
         activeSourcesCount: sRows.filter((s) => Boolean(s.is_active) && s.approval_status === 'approved').length,
         pendingSourcesCount: sRows.filter((s) => s.approval_status === 'pending').length,
         errorSourcesCount: sRows.filter((s) => s.error_count > 0).length,
-        lastScan: lastScanRow ? recoverSqliteStaleScan(mapScan(lastScanRow)) : null,
+        lastScan,
         unreadScanNotification: unreadRow ? mapScan(unreadRow) : null,
       };
     },
@@ -384,14 +486,13 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         )
         .all(...args, params?.limit ?? 150) as Array<Record<string, unknown>>;
 
-      const candidates = rows.map(mapCandidate);
-      for (const c of candidates) {
+      return rows.map((r) => {
+        const id = Number(r.id);
         const srcRows = db
           .prepare('SELECT * FROM discovery_candidate_sources WHERE candidate_id = ? ORDER BY last_checked_at DESC')
-          .all(c.id) as Array<Record<string, unknown>>;
-        c.sources = srcRows.map(mapCandidateSource);
-      }
-      return candidates;
+          .all(id) as Array<Record<string, unknown>>;
+        return mapCandidate(r, srcRows.map(mapCandidateSource));
+      });
     },
 
     async getCandidateWithSources(id) {
@@ -404,12 +505,10 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         )
         .get(id) as Record<string, unknown> | undefined;
       if (!row) return null;
-      const cand = mapCandidate(row);
       const srcRows = db
         .prepare('SELECT * FROM discovery_candidate_sources WHERE candidate_id = ? ORDER BY last_checked_at DESC')
         .all(id) as Array<Record<string, unknown>>;
-      cand.sources = srcRows.map(mapCandidateSource);
-      return cand;
+      return mapCandidate(row, srcRows.map(mapCandidateSource));
     },
 
     async findCandidateMatchPool() {
@@ -420,18 +519,23 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         .prepare('SELECT id, name, slug, website_url, discord_url FROM servers LIMIT 500')
         .all() as Array<{ id: number; name: string; slug: string; website_url: string; discord_url: string }>;
       const csRows = db
-        .prepare('SELECT candidate_id, source_url FROM discovery_candidate_sources LIMIT 2000')
-        .all() as Array<{ candidate_id: number; source_url: string }>;
+        .prepare('SELECT * FROM discovery_candidate_sources LIMIT 2000')
+        .all() as Array<Record<string, unknown>>;
       const existingSourceUrlsByCandidate: Record<number, string[]> = {};
-      for (const cs of csRows) {
-        const cid = Number(cs.candidate_id);
+      const existingSourcesByCandidate: Record<number, DiscoveryCandidateSource[]> = {};
+      for (const rawCs of csRows) {
+        const mappedSrc = mapCandidateSource(rawCs);
+        const cid = mappedSrc.candidate_id;
         if (!existingSourceUrlsByCandidate[cid]) existingSourceUrlsByCandidate[cid] = [];
-        existingSourceUrlsByCandidate[cid].push(String(cs.source_url));
+        if (!existingSourcesByCandidate[cid]) existingSourcesByCandidate[cid] = [];
+        existingSourceUrlsByCandidate[cid].push(mappedSrc.source_url);
+        existingSourcesByCandidate[cid].push(mappedSrc);
       }
       return {
-        candidates: cRows.map(mapCandidate),
+        candidates: cRows.map((r) => mapCandidate(r, existingSourcesByCandidate[Number(r.id)])),
         publishedServers: sRows,
         existingSourceUrlsByCandidate,
+        existingSourcesByCandidate,
       };
     },
 
@@ -442,11 +546,13 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
             normalized_name, canonical_domain, server_name, website_url, promotion_url,
             discord_url, discord_invite_code, opening_date, opening_time, opening_date_confirmed,
             server_type, server_tags, max_level, features, description, logo_url,
-            confidence_score, status, verification_status, missing_fields, conflicts,
-            duplicate_warnings, source_count, first_discovered_at, last_seen_at,
+            confidence_score, confidence_tier, status, verification_status, is_real_server,
+            candidate_kind, non_server_reason, opening_status, evidence_flags,
+            independent_source_count, missing_fields, conflicts, duplicate_warnings,
+            source_count, first_discovered_at, last_seen_at,
             published_server_id, rejection_reason, rejected_count, last_rejected_at,
             reviewed_by, reviewed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           data.normalized_name,
@@ -466,8 +572,15 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
           data.description,
           data.logo_url,
           data.confidence_score,
+          data.confidence_tier,
           data.status,
           data.verification_status,
+          data.is_real_server ? 1 : 0,
+          data.candidate_kind,
+          data.non_server_reason,
+          data.opening_status,
+          JSON.stringify(data.evidence_flags || []),
+          data.independent_source_count ?? 1,
           JSON.stringify(data.missing_fields),
           JSON.stringify(data.conflicts),
           JSON.stringify(data.duplicate_warnings),
@@ -493,8 +606,10 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
           normalized_name = ?, canonical_domain = ?, server_name = ?, website_url = ?, promotion_url = ?,
           discord_url = ?, discord_invite_code = ?, opening_date = ?, opening_time = ?,
           opening_date_confirmed = ?, server_type = ?, server_tags = ?, max_level = ?,
-          features = ?, description = ?, logo_url = ?, confidence_score = ?, status = ?,
-          verification_status = ?, missing_fields = ?, conflicts = ?, duplicate_warnings = ?,
+          features = ?, description = ?, logo_url = ?, confidence_score = ?, confidence_tier = ?,
+          status = ?, verification_status = ?, is_real_server = ?, candidate_kind = ?,
+          non_server_reason = ?, opening_status = ?, evidence_flags = ?, independent_source_count = ?,
+          missing_fields = ?, conflicts = ?, duplicate_warnings = ?,
           source_count = ?, last_seen_at = ?, published_server_id = ?, rejection_reason = ?,
           rejected_count = ?, last_rejected_at = ?, reviewed_by = ?, reviewed_at = ?,
           updated_at = datetime('now')
@@ -517,8 +632,15 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         m.description,
         m.logo_url,
         m.confidence_score,
+        m.confidence_tier,
         m.status,
         m.verification_status,
+        m.is_real_server ? 1 : 0,
+        m.candidate_kind,
+        m.non_server_reason,
+        m.opening_status,
+        JSON.stringify(m.evidence_flags || []),
+        m.independent_source_count ?? 1,
         JSON.stringify(m.missing_fields),
         JSON.stringify(m.conflicts),
         JSON.stringify(m.duplicate_warnings),
@@ -560,6 +682,170 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
           .prepare('SELECT COUNT(*) as c FROM discovery_candidate_sources WHERE candidate_id = ?')
           .get(candidateId) as { c: number }
       ).c;
+    },
+
+    async mergeCandidates(primaryId, duplicateIds, adminId) {
+      const uniqueDupIds = [...new Set(duplicateIds.filter((id) => Number.isInteger(id) && id > 0 && id !== primaryId))];
+      if (uniqueDupIds.length === 0) {
+        throw new Error('Birleştirilecek geçerli mükerrer aday kimliği belirtilmedi.');
+      }
+
+      const primary = await this.getCandidateWithSources(primaryId);
+      if (!primary) throw new Error('Ana keşif adayı bulunamadı.');
+
+      let working: DiscoveryCandidate = { ...primary };
+      let mergedSources = [...(primary.sources || [])];
+      let conflicts = [...primary.conflicts];
+      let tags = [...primary.server_tags];
+      let features = [...primary.features];
+      const nowIso = new Date().toISOString();
+
+      for (const dupId of uniqueDupIds) {
+        const dup = await this.getCandidateWithSources(dupId);
+        if (!dup) continue;
+        if (dup.status === 'published') {
+          throw new Error(`Yayına alınmış aday (#${dup.id} - ${dup.server_name}) mükerrer olarak kapatılamaz.`);
+        }
+
+        for (const src of dup.sources || []) {
+          await this.upsertCandidateSource({
+            candidate_id: primaryId,
+            source_id: src.source_id,
+            source_name: src.source_name,
+            source_url: src.source_url,
+            extracted_data: src.extracted_data,
+          });
+          if (!mergedSources.some((ms) => ms.source_url === src.source_url)) {
+            mergedSources.push({ ...src, candidate_id: primaryId });
+          }
+        }
+
+        conflicts = detectAndMergeConflicts(
+          { ...working, conflicts },
+          {
+            server_name: dup.server_name,
+            website_url: dup.website_url,
+            promotion_url: dup.promotion_url,
+            discord_url: dup.discord_url,
+            opening_date: dup.opening_date,
+            opening_time: dup.opening_time,
+            opening_date_confirmed: dup.opening_date_confirmed,
+            server_tags: dup.server_tags,
+            max_level: dup.max_level,
+            features: dup.features,
+            description: dup.description,
+            logo_url: dup.logo_url,
+            source_url: dup.promotion_url || dup.website_url || `Aday #${dup.id}`,
+          },
+          `Birleştirilen Aday (#${dup.id} ${dup.server_name})`
+        );
+
+        working = {
+          ...working,
+          website_url: working.website_url || dup.website_url,
+          promotion_url: working.promotion_url || dup.promotion_url,
+          discord_url: working.discord_url || dup.discord_url,
+          opening_date: working.opening_date || dup.opening_date,
+          opening_time: working.opening_time || dup.opening_time,
+          opening_date_confirmed: working.opening_date_confirmed || dup.opening_date_confirmed,
+          max_level: working.max_level || dup.max_level,
+          description:
+            working.description && working.description.length >= (dup.description?.length || 0)
+              ? working.description
+              : dup.description || working.description,
+          logo_url: working.logo_url || dup.logo_url,
+        };
+        tags = [...new Set([...tags, ...dup.server_tags])].filter((t) => t !== 'Diğer' || tags.length === 0);
+        features = [...new Set([...features, ...dup.features])].slice(0, 10);
+
+        await this.updateCandidate(dup.id, {
+          status: 'rejected',
+          rejection_reason: `Mükerrer kayıt (#${primary.id} - ${primary.server_name}) ile birleştirildi.`,
+          reviewed_by: adminId,
+          reviewed_at: nowIso,
+        });
+      }
+
+      const nextTags = tags.length > 0 ? tags : ['Diğer'];
+      const filteredWarnings = working.duplicate_warnings.filter(
+        (w) => !w.candidate_id || (!uniqueDupIds.includes(w.candidate_id) && w.candidate_id !== primaryId)
+      );
+      const sourceCount = Math.max(mergedSources.length, working.source_count);
+      const independentSourceCount = computeIndependentSourceCount(mergedSources, sourceCount);
+      const evidence = evaluateRealServerEvidence({
+        server_name: working.server_name,
+        website_url: working.website_url,
+        promotion_url: working.promotion_url,
+        discord_url: working.discord_url,
+        opening_date: working.opening_date,
+        max_level: working.max_level,
+        server_tags: nextTags,
+        description: working.description,
+        has_registration_or_download: working.evidence_flags.includes('registration_or_launch_signals'),
+      });
+      const openingStatus = classifyOpeningStatusTrt({
+        opening_date: working.opening_date,
+        opening_time: working.opening_time,
+        conflicts,
+      });
+      const { score, confidenceTier, verificationStatus } = computeConfidenceScoreV2({
+        sourceReliability: 75,
+        serverName: working.server_name,
+        websiteUrl: working.website_url,
+        websiteReachable: working.verification_status === 'verified',
+        promotionUrl: working.promotion_url,
+        openingDate: working.opening_date,
+        openingDateConfirmed: working.opening_date_confirmed,
+        discordUrl: working.discord_url,
+        maxLevel: working.max_level,
+        serverTags: nextTags,
+        independentSourceCount,
+        conflictsCount: conflicts.length,
+        duplicateRiskCount: filteredWarnings.length,
+        isRealServer: evidence.is_real_server,
+        hasRegistrationOrDownload: evidence.evidence_flags.includes('registration_or_launch_signals'),
+      });
+      const missingFields = computeMissingFields({
+        website_url: working.website_url,
+        discord_url: working.discord_url,
+        opening_date: working.opening_date,
+        max_level: working.max_level,
+        description: working.description,
+        logo_url: working.logo_url,
+      });
+
+      await this.updateCandidate(primaryId, {
+        canonical_domain: working.canonical_domain || canonicalDomainFromUrl(working.website_url),
+        website_url: working.website_url,
+        promotion_url: working.promotion_url,
+        discord_url: working.discord_url,
+        discord_invite_code: working.discord_invite_code || extractDiscordCodeFromUrl(working.discord_url),
+        opening_date: working.opening_date,
+        opening_time: working.opening_time,
+        opening_date_confirmed: working.opening_date_confirmed,
+        server_tags: nextTags,
+        server_type: nextTags[0] || working.server_type,
+        max_level: working.max_level,
+        features,
+        description: working.description,
+        logo_url: working.logo_url,
+        source_count: sourceCount,
+        independent_source_count: independentSourceCount,
+        confidence_score: score,
+        confidence_tier: confidenceTier,
+        verification_status: verificationStatus,
+        is_real_server: evidence.is_real_server,
+        candidate_kind: evidence.candidate_kind,
+        non_server_reason: evidence.non_server_reason,
+        opening_status: openingStatus,
+        evidence_flags: evidence.evidence_flags,
+        conflicts,
+        duplicate_warnings: filteredWarnings,
+        missing_fields: missingFields,
+        last_seen_at: nowIso,
+      });
+
+      return (await this.getCandidateWithSources(primaryId))!;
     },
 
     async publishCandidateToServers(candidateId, adminId, overrides) {

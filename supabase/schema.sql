@@ -400,16 +400,27 @@ CREATE TABLE IF NOT EXISTS public.discovery_candidates (
   description TEXT,
   logo_url TEXT,
   confidence_score INT NOT NULL DEFAULT 0 CHECK (confidence_score >= 0 AND confidence_score <= 100),
+  confidence_tier TEXT NOT NULL DEFAULT 'low' CHECK (confidence_tier IN ('strong', 'high', 'review', 'low')),
   status TEXT NOT NULL DEFAULT 'new' CHECK (
     status IN ('new', 'pending_approval', 'published', 'rejected')
   ),
   verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK (
     verification_status IN ('unverified', 'partial', 'verified', 'conflicted')
   ),
+  is_real_server BOOLEAN NOT NULL DEFAULT true,
+  candidate_kind TEXT NOT NULL DEFAULT 'real_server' CHECK (
+    candidate_kind IN ('real_server', 'non_server', 'uncertain')
+  ),
+  non_server_reason TEXT,
+  opening_status TEXT NOT NULL DEFAULT 'unknown' CHECK (
+    opening_status IN ('upcoming', 'opening_today', 'opened', 'past_opened', 'unknown', 'date_conflict')
+  ),
+  evidence_flags JSONB NOT NULL DEFAULT '[]'::jsonb,
   missing_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
   conflicts JSONB NOT NULL DEFAULT '[]'::jsonb,
   duplicate_warnings JSONB NOT NULL DEFAULT '[]'::jsonb,
   source_count INT NOT NULL DEFAULT 1,
+  independent_source_count INT NOT NULL DEFAULT 1,
   first_discovered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   published_server_id BIGINT REFERENCES public.servers(id) ON DELETE SET NULL,
@@ -503,6 +514,7 @@ CREATE INDEX IF NOT EXISTS idx_discovery_candidates_norm_name ON public.discover
 CREATE INDEX IF NOT EXISTS idx_discovery_candidates_domain ON public.discovery_candidates(canonical_domain);
 CREATE INDEX IF NOT EXISTS idx_discovery_candidates_discord ON public.discovery_candidates(discord_invite_code);
 CREATE INDEX IF NOT EXISTS idx_discovery_candidates_discovered ON public.discovery_candidates(first_discovered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_discovery_candidates_v2_filter ON public.discovery_candidates(is_real_server, opening_status, confidence_tier);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_discovery_candidates_published_srv ON public.discovery_candidates(published_server_id) WHERE published_server_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_discovery_cand_sources_cid ON public.discovery_candidate_sources(candidate_id);
 CREATE INDEX IF NOT EXISTS idx_discovery_scans_started ON public.discovery_scans(started_at DESC);

@@ -2,7 +2,14 @@ import type { Context, Hono, MiddlewareHandler } from 'hono';
 import type { ApiAppEnv } from '../api.ts';
 import { sanitizeSafeUrl } from '../auth.ts';
 import {
+  classifyOpeningStatusTrt,
+  computeConfidenceScoreV2,
+  computeIndependentSourceCount,
+  evaluateRealServerEvidence,
+} from './classifier.ts';
+import {
   recheckSingleCandidate,
+  reclassifyExistingCandidates,
   runCronDiscoveryScan,
   startDiscoveryScan,
   stepDiscoveryScan,
@@ -131,6 +138,124 @@ export function registerDiscoveryRoutes(
     return c.json({ candidates });
   });
 
+  app.post(
+    '/api/admin/discovery/candidates/reclassify',
+    requireStore,
+    requireAuth,
+    requireAdmin,
+    async (c) => {
+      const res = await ensureDiscoveryReady(c);
+      if (res instanceof Response) return res;
+
+      const body = await readBody(c);
+      const offset = Math.max(0, Number(body.offset ?? 0));
+      const limit = Math.min(10, Math.max(1, Number(body.limit ?? 8)));
+      const result = await reclassifyExistingCandidates(res, { offset, limit });
+      return c.json(result);
+    }
+  );
+
+  app.post(
+    '/api/admin/discovery/candidates/bulk-action',
+    requireStore,
+    requireAuth,
+    requireAdmin,
+    async (c) => {
+      const res = await ensureDiscoveryReady(c);
+      if (res instanceof Response) return res;
+
+      const body = await readBody(c);
+      const action = String(body.action || '').trim();
+      if (!['mark_pending', 'reject', 'publish'].includes(action)) {
+        return c.json({ error: 'Geçersiz toplu işlem türü.' }, 400);
+      }
+
+      const rawIds = Array.isArray(body.ids) ? body.ids : [];
+      const ids = [...new Set(rawIds.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0))];
+      if (ids.length === 0) {
+        return c.json({ error: 'En az bir aday seçmelisiniz.' }, 400);
+      }
+      if (ids.length > 25) {
+        return c.json({ error: 'Tek seferde en fazla 25 aday üzerinde toplu işlem yapılabilir.' }, 400);
+      }
+
+      if ((action === 'publish' || action === 'reject') && body.confirmBulkAction !== true) {
+        return c.json(
+          {
+            error: 'Toplu yayınlama veya toplu reddetme işlemi için açık onay gereklidir.',
+            confirmationRequired: true,
+          },
+          400
+        );
+      }
+
+      const adminId = c.get('user')!.id;
+      const nowIso = new Date().toISOString();
+      const reason =
+        sanitizePlainText(String(body.reason || ''), 300) ||
+        'Yönetici tarafından toplu işlemle reddedildi.';
+
+      let succeeded = 0;
+      const skipped: Array<{ id: number; reason: string }> = [];
+
+      for (const id of ids) {
+        const cand = await res.getCandidateWithSources(id);
+        if (!cand) {
+          skipped.push({ id, reason: 'Aday bulunamadı.' });
+          continue;
+        }
+        if (action === 'mark_pending') {
+          if (cand.status === 'published') {
+            skipped.push({ id, reason: 'Yayındaki aday beklemeye alınamaz.' });
+            continue;
+          }
+          await res.updateCandidate(id, { status: 'pending_approval' });
+          succeeded += 1;
+        } else if (action === 'reject') {
+          if (cand.status === 'published') {
+            skipped.push({ id, reason: 'Yayındaki aday reddedilemez.' });
+            continue;
+          }
+          await res.updateCandidate(id, {
+            status: 'rejected',
+            rejection_reason: reason,
+            rejected_count: cand.rejected_count + 1,
+            last_rejected_at: nowIso,
+            reviewed_by: adminId,
+            reviewed_at: nowIso,
+          });
+          succeeded += 1;
+        } else if (action === 'publish') {
+          if (cand.status === 'published' && cand.published_server_id) {
+            skipped.push({ id, reason: 'Zaten yayında.' });
+            continue;
+          }
+          if (!cand.is_real_server) {
+            skipped.push({ id, reason: 'Gerçek sunucu olarak doğrulanmadığı için toplu yayına alınmadı.' });
+            continue;
+          }
+          try {
+            await res.publishCandidateToServers(id, adminId);
+            succeeded += 1;
+          } catch (err) {
+            skipped.push({
+              id,
+              reason: err instanceof Error ? err.message : 'Yayınlanamadı.',
+            });
+          }
+        }
+      }
+
+      return c.json({
+        ok: true,
+        action,
+        succeeded,
+        skipped,
+        message: `${succeeded} aday işlendi${skipped.length ? `, ${skipped.length} aday atlandı` : ''}.`,
+      });
+    }
+  );
+
   app.get('/api/admin/discovery/candidates/:id', requireStore, requireAuth, requireAdmin, async (c) => {
     const res = await ensureDiscoveryReady(c);
     if (res instanceof Response) return res;
@@ -236,6 +361,48 @@ export function registerDiscoveryRoutes(
       logo_url: logoUrl,
     });
 
+    const nextConflicts =
+      Array.isArray(body.clear_conflicts) || body.clear_conflicts === true ? [] : existing.conflicts;
+
+    const evidence = evaluateRealServerEvidence({
+      server_name: serverName,
+      website_url: websiteUrl,
+      promotion_url: existing.promotion_url,
+      discord_url: discordUrl,
+      opening_date: openingDate,
+      max_level: maxLevel,
+      server_tags: serverTags,
+      description,
+      has_registration_or_download: existing.evidence_flags.includes('registration_or_launch_signals'),
+    });
+
+    const independentSourceCount = computeIndependentSourceCount(
+      existing.sources,
+      existing.source_count
+    );
+    const openingStatus = classifyOpeningStatusTrt({
+      opening_date: openingDate,
+      opening_time: openingTime,
+      conflicts: nextConflicts,
+    });
+    const { score, confidenceTier, verificationStatus } = computeConfidenceScoreV2({
+      sourceReliability: 75,
+      serverName,
+      websiteUrl,
+      websiteReachable: existing.verification_status === 'verified',
+      promotionUrl: existing.promotion_url,
+      openingDate,
+      openingDateConfirmed: Boolean(openingDate),
+      discordUrl,
+      maxLevel,
+      serverTags,
+      independentSourceCount,
+      conflictsCount: nextConflicts.length,
+      duplicateRiskCount: existing.duplicate_warnings.length,
+      isRealServer: evidence.is_real_server,
+      hasRegistrationOrDownload: evidence.evidence_flags.includes('registration_or_launch_signals'),
+    });
+
     const updated = await res.updateCandidate(id, {
       server_name: serverName,
       website_url: websiteUrl,
@@ -243,6 +410,7 @@ export function registerDiscoveryRoutes(
       discord_url: discordUrl,
       opening_date: openingDate,
       opening_time: openingTime,
+      opening_date_confirmed: openingDate ? existing.opening_date_confirmed || true : false,
       max_level: maxLevel,
       description,
       logo_url: logoUrl,
@@ -250,10 +418,48 @@ export function registerDiscoveryRoutes(
       server_type: serverType,
       status: nextStatus,
       missing_fields: missingFields,
-      conflicts: Array.isArray(body.clear_conflicts) || body.clear_conflicts === true ? [] : existing.conflicts,
+      conflicts: nextConflicts,
+      confidence_score: score,
+      confidence_tier: confidenceTier,
+      verification_status: verificationStatus,
+      is_real_server: evidence.is_real_server,
+      candidate_kind: evidence.candidate_kind,
+      non_server_reason: evidence.non_server_reason,
+      opening_status: openingStatus,
+      evidence_flags: evidence.evidence_flags,
+      independent_source_count: independentSourceCount,
     });
 
     return c.json({ candidate: updated });
+  });
+
+  app.post('/api/admin/discovery/candidates/:id/merge', requireStore, requireAuth, requireAdmin, async (c) => {
+    const res = await ensureDiscoveryReady(c);
+    if (res instanceof Response) return res;
+
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz aday kimliği.' }, 400);
+    }
+
+    const body = await readBody(c);
+    const duplicateIds = Array.isArray(body.duplicateIds)
+      ? body.duplicateIds.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0 && n !== id)
+      : [];
+
+    if (duplicateIds.length === 0) {
+      return c.json({ error: 'Birleştirilecek en az bir mükerrer aday seçilmelidir.' }, 400);
+    }
+
+    try {
+      const merged = await res.mergeCandidates(id, duplicateIds, c.get('user')!.id);
+      return c.json({
+        message: `${duplicateIds.length} mükerrer kayıt #${id} (${merged.server_name}) altında birleştirildi.`,
+        candidate: merged,
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Birleştirme başarısız.' }, 400);
+    }
   });
 
   app.post('/api/admin/discovery/candidates/:id/recheck', requireStore, requireAuth, requireAdmin, async (c) => {

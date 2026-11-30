@@ -6,7 +6,7 @@ import type {
   ExtractedCandidateSignal,
 } from './types.ts';
 
-export function normalizeServerName(name: string): string {
+function asciiFoldTr(name: string): string {
   const map: Record<string, string> = {
     ç: 'c',
     ğ: 'g',
@@ -15,14 +15,46 @@ export function normalizeServerName(name: string): string {
     ö: 'o',
     ş: 's',
     ü: 'u',
+    Ç: 'c',
+    Ğ: 'g',
+    Ö: 'o',
+    Ş: 's',
+    Ü: 'u',
   };
   return name
     .split('')
     .map((ch) => map[ch] ?? ch)
     .join('')
-    .toLowerCase()
-    .replace(/\b(metin2|mt2|pvp|server|sunucu|online|global|official|remastered)\b/gi, '')
+    .toLowerCase();
+}
+
+export function normalizeServerName(name: string): string {
+  return asciiFoldTr(name)
+    .replace(/\b\d{1,3}\s*[-–]\s*\d{2,3}\b/g, ' ')
+    .replace(
+      /\b(metin2|mt2|pvp|pvm|serveri?|sunucusu|sunucu|online|global|official|remastered|orta|zor|kolay|emek|farm|wslik|ws'lik|oldschool|yeni|sezon|season)\b/gi,
+      ' '
+    )
     .replace(/[^a-z0-9]/g, '');
+}
+
+export function extractServerRootToken(name: string): string {
+  let norm = normalizeServerName(name);
+  if (norm.length >= 8 && norm.startsWith('metin2')) {
+    norm = norm.slice(6);
+  } else if (norm.length >= 5 && norm.startsWith('mt2')) {
+    norm = norm.slice(3);
+  } else if (norm.length >= 5 && norm.startsWith('m2')) {
+    norm = norm.slice(2);
+  }
+  if (norm.length >= 8 && norm.endsWith('metin2')) {
+    norm = norm.slice(0, -6);
+  } else if (norm.length >= 5 && norm.endsWith('mt2')) {
+    norm = norm.slice(0, -3);
+  } else if (norm.length >= 4 && norm.endsWith('2')) {
+    norm = norm.slice(0, -1);
+  }
+  return norm;
 }
 
 export function extractDiscordCodeFromUrl(url: string | null | undefined): string | null {
@@ -65,6 +97,7 @@ export function findCandidateMatches(
   publishedServers: Array<{ id: number; name: string; slug: string; website_url: string; discord_url: string }>
 ): DedupeMatchResult {
   const normName = normalizeServerName(incoming.server_name);
+  const rootToken = extractServerRootToken(incoming.server_name);
   const incomingDomain = canonicalDomainFromUrl(incoming.website_url);
   const incomingDiscordCode = extractDiscordCodeFromUrl(incoming.discord_url);
 
@@ -73,6 +106,9 @@ export function findCandidateMatches(
   const suspectWarnings: DiscoveryDuplicateWarning[] = [];
 
   for (const cand of existingCandidates) {
+    const candNorm = cand.normalized_name || normalizeServerName(cand.server_name);
+    const candRoot = extractServerRootToken(cand.server_name);
+
     if (incomingDomain && cand.canonical_domain && incomingDomain === cand.canonical_domain) {
       exactCandidate = cand;
       exactMatchReason = `Aynı ana domain (${incomingDomain})`;
@@ -92,8 +128,7 @@ export function findCandidateMatches(
       exactMatchReason = 'Aynı tanıtım sayfası URL';
       break;
     }
-    if (normName && cand.normalized_name && normName === cand.normalized_name) {
-      // Exact normalized name matches if dates are compatible or one is missing
+    if (normName && candNorm && normName === candNorm) {
       const bothHaveDifferentDates =
         Boolean(incoming.opening_date) &&
         Boolean(cand.opening_date) &&
@@ -106,12 +141,31 @@ export function findCandidateMatches(
         suspectWarnings.push({
           candidate_id: cand.id,
           matched_name: cand.server_name,
-          reason: `Benzer isim ancak farklı açılış tarihi (${cand.opening_date} vs ${incoming.opening_date})`,
+          reason: `Aynı sunucu adı ancak farklı açılış tarihi (${cand.opening_date} vs ${incoming.opening_date})`,
           similarity: 0.95,
         });
       }
-    } else if (normName.length >= 4 && cand.normalized_name.length >= 4) {
-      const sim = diceSimilarity(normName, cand.normalized_name);
+    } else if (rootToken.length >= 4 && candRoot.length >= 4 && rootToken === candRoot) {
+      // Root matches (e.g., LucasMetin2 vs Lucas2, DejaVu vs Dejavu2):
+      // Only auto-merge if opening dates ALSO confirm or domain root matches; otherwise warn admin
+      const sameDate =
+        Boolean(incoming.opening_date) &&
+        Boolean(cand.opening_date) &&
+        incoming.opening_date === cand.opening_date;
+      if (sameDate) {
+        exactCandidate = cand;
+        exactMatchReason = `Aynı kök isim (${rootToken}) ve aynı açılış tarihi (${incoming.opening_date})`;
+        break;
+      } else {
+        suspectWarnings.push({
+          candidate_id: cand.id,
+          matched_name: cand.server_name,
+          reason: `Aynı kök isim ("${rootToken}") — olası mükerrer (otomatik birleştirilmedi)`,
+          similarity: 0.92,
+        });
+      }
+    } else if (normName.length >= 4 && candNorm.length >= 4) {
+      const sim = diceSimilarity(normName, candNorm);
       if (sim >= 0.78) {
         suspectWarnings.push({
           candidate_id: cand.id,
@@ -128,6 +182,7 @@ export function findCandidateMatches(
     const srvDom = canonicalDomainFromUrl(srv.website_url);
     const srvDiscord = extractDiscordCodeFromUrl(srv.discord_url);
     const srvNorm = normalizeServerName(srv.name);
+    const srvRoot = extractServerRootToken(srv.name);
 
     if (
       (incomingDomain && srvDom && incomingDomain === srvDom) ||
@@ -142,6 +197,13 @@ export function findCandidateMatches(
         similarity: 1,
       });
       break;
+    } else if (rootToken.length >= 4 && srvRoot.length >= 4 && rootToken === srvRoot) {
+      suspectWarnings.push({
+        published_server_id: srv.id,
+        matched_name: srv.name,
+        reason: `Yayındaki "${srv.name}" sunucusuyla kök isim benzerliği`,
+        similarity: 0.9,
+      });
     }
   }
 
@@ -151,6 +213,52 @@ export function findCandidateMatches(
     suspectWarnings: suspectWarnings.slice(0, 5),
     alreadyPublishedServer,
   };
+}
+
+export function detectDuplicateWarningsAmongCandidates(
+  target: DiscoveryCandidate,
+  allCandidates: DiscoveryCandidate[],
+  publishedServers: Array<{ id: number; name: string; slug: string; website_url: string; discord_url: string }>
+): DiscoveryDuplicateWarning[] {
+  const others = allCandidates.filter((c) => c.id !== target.id);
+  const result = findCandidateMatches(
+    {
+      server_name: target.server_name,
+      website_url: target.website_url,
+      promotion_url: target.promotion_url,
+      discord_url: target.discord_url,
+      opening_date: target.opening_date,
+      opening_time: target.opening_time,
+      opening_date_confirmed: target.opening_date_confirmed,
+      server_tags: target.server_tags,
+      max_level: target.max_level,
+      features: target.features,
+      description: target.description,
+      logo_url: target.logo_url,
+      source_url: target.promotion_url || target.website_url || '',
+    },
+    others,
+    publishedServers
+  );
+
+  const warnings: DiscoveryDuplicateWarning[] = [...result.suspectWarnings];
+  if (result.exactCandidate) {
+    warnings.unshift({
+      candidate_id: result.exactCandidate.id,
+      matched_name: result.exactCandidate.server_name,
+      reason: result.exactMatchReason || 'Güçlü mükerrer eşleşmesi',
+      similarity: 1,
+    });
+  }
+  const deduped: DiscoveryDuplicateWarning[] = [];
+  const seenKey = new Set<string>();
+  for (const w of warnings) {
+    const key = `${w.candidate_id || ''}:${w.published_server_id || ''}:${w.matched_name}`;
+    if (seenKey.has(key)) continue;
+    seenKey.add(key);
+    deduped.push(w);
+  }
+  return deduped.slice(0, 5);
 }
 
 export function detectAndMergeConflicts(

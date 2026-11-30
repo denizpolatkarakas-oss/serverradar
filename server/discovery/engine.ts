@@ -1,12 +1,18 @@
 import {
+  classifyOpeningStatusTrt,
+  computeConfidenceScoreV2,
+  computeIndependentSourceCount,
+  evaluateRealServerEvidence,
+} from './classifier.ts';
+import {
   detectAndMergeConflicts,
+  detectDuplicateWarningsAmongCandidates,
   extractDiscordCodeFromUrl,
   findCandidateMatches,
   normalizeServerName,
 } from './dedupe.ts';
 import {
   classifyServerTags,
-  computeConfidenceScore,
   computeMissingFields,
   extractCandidateFromDetailHtml,
   extractDuckDuckGoDiscoveryLinks,
@@ -25,6 +31,7 @@ import {
 } from './security.ts';
 import type {
   DiscoveryCandidate,
+  DiscoveryCandidateSource,
   DiscoveryScan,
   DiscoveryScanType,
   DiscoverySettings,
@@ -285,6 +292,35 @@ export async function startDiscoveryScan(
   });
 }
 
+function buildSourceExtractedData(
+  signal: ExtractedCandidateSignal,
+  conflictedFields: string[]
+): Record<string, unknown> {
+  const verifiedFields: string[] = [];
+  if (signal.website_url && !conflictedFields.includes('website_url')) verifiedFields.push('website_url');
+  if (signal.discord_url && !conflictedFields.includes('discord_url')) verifiedFields.push('discord_url');
+  if (signal.opening_date && !conflictedFields.includes('opening_date')) verifiedFields.push('opening_date');
+  if (signal.opening_time && !conflictedFields.includes('opening_time')) verifiedFields.push('opening_time');
+  if (signal.max_level && !conflictedFields.includes('max_level')) verifiedFields.push('max_level');
+  if (signal.server_tags.some((t) => t && t !== 'Diğer')) verifiedFields.push('server_tags');
+
+  return {
+    server_name: signal.server_name,
+    observed_title: signal.observed_title || signal.server_name,
+    website_url: signal.website_url,
+    promotion_url: signal.promotion_url,
+    discord_url: signal.discord_url,
+    opening_date: signal.opening_date,
+    opening_time: signal.opening_time,
+    server_tags: signal.server_tags,
+    max_level: signal.max_level,
+    has_registration_or_download: Boolean(signal.has_registration_or_download),
+    content_fingerprint: signal.content_fingerprint || null,
+    verified_fields: verifiedFields,
+    conflicted_fields: conflictedFields,
+  };
+}
+
 async function processPendingSignal(
   store: DiscoveryStore,
   scanId: number,
@@ -293,6 +329,7 @@ async function processPendingSignal(
     candidates: DiscoveryCandidate[];
     publishedServers: Array<{ id: number; name: string; slug: string; website_url: string; discord_url: string }>;
     existingSourceUrlsByCandidate: Record<number, string[]>;
+    existingSourcesByCandidate?: Record<number, DiscoveryCandidateSource[]>;
   },
   reachabilityCache: Map<string, boolean>,
   timeoutMs: number,
@@ -301,7 +338,38 @@ async function processPendingSignal(
   reachabilityAttempts: { count: number }
 ): Promise<{ action: 'created' | 'updated' | 'skipped' }> {
   const signal = pending.signal;
-  const match = findCandidateMatches(signal, matchPool.candidates, matchPool.publishedServers);
+
+  // V2 Real-server filter: reject guides, server files, scripts, costume packs, blogs, and weak/non-server signals
+  const incomingEvidence = evaluateRealServerEvidence({
+    server_name: signal.server_name,
+    observed_title: signal.observed_title,
+    website_url: signal.website_url,
+    promotion_url: signal.promotion_url,
+    discord_url: signal.discord_url,
+    opening_date: signal.opening_date,
+    max_level: signal.max_level,
+    server_tags: signal.server_tags,
+    description: signal.description,
+    source_url: signal.source_url,
+    has_registration_or_download: signal.has_registration_or_download,
+  });
+
+  if (incomingEvidence.candidate_kind === 'non_server') {
+    logsBuffer.push({
+      scan_id: scanId,
+      source_id: pending.source_id,
+      level: 'info',
+      url: signal.source_url,
+      message: `Gerçek sunucu dışı içerik elendi (${signal.server_name}): ${incomingEvidence.non_server_reason}`,
+    });
+    return { action: 'skipped' };
+  }
+
+  const match = findCandidateMatches(
+    signal,
+    matchPool.candidates,
+    matchPool.publishedServers
+  );
 
   // Already live in `servers` and not linked to a discovery candidate -> skip without re-queuing
   if (!match.exactCandidate && match.alreadyPublishedServer) {
@@ -340,24 +408,38 @@ async function processPendingSignal(
     const isNewSourceUrl = !knownUrls.includes(signal.source_url);
     const sourceCount = isNewSourceUrl ? existing.source_count + 1 : Math.max(1, existing.source_count);
 
+    const conflicts = detectAndMergeConflicts(existing, signal, pending.source_name);
+    const conflictedFields = conflicts.map((c) => c.field);
+    const extractedData = buildSourceExtractedData(signal, conflictedFields);
+
     await store.upsertCandidateSource({
       candidate_id: existing.id,
       source_id: pending.source_id,
       source_name: pending.source_name,
       source_url: signal.source_url,
-      extracted_data: {
-        server_name: signal.server_name,
-        website_url: signal.website_url,
-        discord_url: signal.discord_url,
-        opening_date: signal.opening_date,
-        opening_time: signal.opening_time,
-        server_tags: signal.server_tags,
-        max_level: signal.max_level,
-      },
+      extracted_data: extractedData,
     });
     budget.record(1);
+
     if (isNewSourceUrl) {
       matchPool.existingSourceUrlsByCandidate[existing.id] = [...knownUrls, signal.source_url];
+    }
+    if (matchPool.existingSourcesByCandidate) {
+      const prevSources = matchPool.existingSourcesByCandidate[existing.id] || [];
+      const synthetic: DiscoveryCandidateSource = {
+        id: 0,
+        candidate_id: existing.id,
+        source_id: pending.source_id,
+        source_name: pending.source_name,
+        source_url: signal.source_url,
+        extracted_data: extractedData,
+        discovered_at: nowIso,
+        last_checked_at: nowIso,
+      };
+      const idxSrc = prevSources.findIndex((s) => s.source_url === signal.source_url);
+      if (idxSrc >= 0) prevSources[idxSrc] = synthetic;
+      else prevSources.push(synthetic);
+      matchPool.existingSourcesByCandidate[existing.id] = prevSources;
     }
 
     // Rejected-history suppression: never push back into 'new' or 'pending_approval'
@@ -387,7 +469,6 @@ async function processPendingSignal(
       return { action: 'skipped' };
     }
 
-    const conflicts = detectAndMergeConflicts(existing, signal, pending.source_name);
     const mergedTags = [...new Set([...existing.server_tags, ...signal.server_tags])].filter(
       (t) => t !== 'Diğer' || existing.server_tags.length === 0
     );
@@ -412,16 +493,45 @@ async function processPendingSignal(
     const nextLogo = existing.logo_url || signal.logo_url;
     const nextTags = mergedTags.length > 0 ? mergedTags : ['Diğer'];
 
-    const { score, verificationStatus } = computeConfidenceScore({
+    const poolSources = matchPool.existingSourcesByCandidate?.[existing.id];
+    const independentSourceCount = computeIndependentSourceCount(poolSources, sourceCount);
+    const mergedEvidence = evaluateRealServerEvidence({
+      server_name: existing.server_name,
+      observed_title: signal.observed_title,
+      website_url: nextWebsite,
+      promotion_url: nextPromo,
+      discord_url: nextDiscord,
+      opening_date: nextOpenDate,
+      max_level: nextMaxLevel,
+      server_tags: nextTags,
+      description: nextDesc,
+      has_registration_or_download:
+        signal.has_registration_or_download ||
+        existing.evidence_flags.includes('registration_or_launch_signals'),
+    });
+
+    const openingStatus = classifyOpeningStatusTrt({
+      opening_date: nextOpenDate,
+      opening_time: nextOpenTime,
+      conflicts,
+    });
+
+    const { score, confidenceTier, verificationStatus } = computeConfidenceScoreV2({
       sourceReliability: pending.reliability_score,
+      serverName: existing.server_name,
       websiteUrl: nextWebsite,
       websiteReachable: websiteReachable || existing.verification_status === 'verified',
       promotionUrl: nextPromo,
+      openingDate: nextOpenDate,
       openingDateConfirmed: existing.opening_date_confirmed || signal.opening_date_confirmed,
-      hasOpeningDate: Boolean(nextOpenDate),
       discordUrl: nextDiscord,
-      sourceCount,
+      maxLevel: nextMaxLevel,
+      serverTags: nextTags,
+      independentSourceCount,
       conflictsCount: conflicts.length,
+      duplicateRiskCount: mergedWarnings.length,
+      isRealServer: mergedEvidence.is_real_server,
+      hasRegistrationOrDownload: mergedEvidence.evidence_flags.includes('registration_or_launch_signals'),
     });
 
     const missingFields = computeMissingFields({
@@ -449,7 +559,14 @@ async function processPendingSignal(
       description: nextDesc,
       logo_url: nextLogo,
       confidence_score: score,
+      confidence_tier: confidenceTier,
       verification_status: verificationStatus,
+      is_real_server: mergedEvidence.is_real_server,
+      candidate_kind: mergedEvidence.candidate_kind,
+      non_server_reason: mergedEvidence.non_server_reason,
+      opening_status: openingStatus,
+      evidence_flags: mergedEvidence.evidence_flags,
+      independent_source_count: independentSourceCount,
       missing_fields: missingFields,
       conflicts,
       duplicate_warnings: mergedWarnings.slice(0, 5),
@@ -468,16 +585,27 @@ async function processPendingSignal(
 
   // Create brand new discovery candidate (never auto-published!)
   const tags = signal.server_tags.length > 0 ? signal.server_tags : classifyServerTags(signal.server_name);
-  const { score, verificationStatus } = computeConfidenceScore({
+  const openingStatus = classifyOpeningStatusTrt({
+    opening_date: signal.opening_date,
+    opening_time: signal.opening_time,
+    conflicts: [],
+  });
+  const { score, confidenceTier, verificationStatus } = computeConfidenceScoreV2({
     sourceReliability: pending.reliability_score,
+    serverName: signal.server_name,
     websiteUrl: signal.website_url,
     websiteReachable,
     promotionUrl: signal.promotion_url,
+    openingDate: signal.opening_date,
     openingDateConfirmed: signal.opening_date_confirmed,
-    hasOpeningDate: Boolean(signal.opening_date),
     discordUrl: signal.discord_url,
-    sourceCount: 1,
+    maxLevel: signal.max_level,
+    serverTags: tags,
+    independentSourceCount: 1,
     conflictsCount: 0,
+    duplicateRiskCount: match.suspectWarnings.length,
+    isRealServer: incomingEvidence.is_real_server,
+    hasRegistrationOrDownload: Boolean(signal.has_registration_or_download),
   });
 
   const missingFields = computeMissingFields({
@@ -507,12 +635,19 @@ async function processPendingSignal(
     description: signal.description,
     logo_url: signal.logo_url,
     confidence_score: score,
+    confidence_tier: confidenceTier,
     status: 'new',
     verification_status: verificationStatus,
+    is_real_server: incomingEvidence.is_real_server,
+    candidate_kind: incomingEvidence.candidate_kind,
+    non_server_reason: incomingEvidence.non_server_reason,
+    opening_status: openingStatus,
+    evidence_flags: incomingEvidence.evidence_flags,
     missing_fields: missingFields,
     conflicts: [],
     duplicate_warnings: match.suspectWarnings,
     source_count: 1,
+    independent_source_count: 1,
     first_discovered_at: nowIso,
     last_seen_at: nowIso,
     published_server_id: null,
@@ -524,25 +659,32 @@ async function processPendingSignal(
   });
   budget.record(1);
 
+  const extractedData = buildSourceExtractedData(signal, []);
   await store.upsertCandidateSource({
     candidate_id: created.id,
     source_id: pending.source_id,
     source_name: pending.source_name,
     source_url: signal.source_url,
-    extracted_data: {
-      server_name: signal.server_name,
-      website_url: signal.website_url,
-      discord_url: signal.discord_url,
-      opening_date: signal.opening_date,
-      opening_time: signal.opening_time,
-      server_tags: signal.server_tags,
-      max_level: signal.max_level,
-    },
+    extracted_data: extractedData,
   });
   budget.record(1);
 
   matchPool.candidates.unshift(created);
   matchPool.existingSourceUrlsByCandidate[created.id] = [signal.source_url];
+  if (matchPool.existingSourcesByCandidate) {
+    matchPool.existingSourcesByCandidate[created.id] = [
+      {
+        id: 0,
+        candidate_id: created.id,
+        source_id: pending.source_id,
+        source_name: pending.source_name,
+        source_url: signal.source_url,
+        extracted_data: extractedData,
+        discovered_at: nowIso,
+        last_checked_at: nowIso,
+      },
+    ];
+  }
   return { action: 'created' };
 }
 
@@ -1178,17 +1320,46 @@ export async function recheckSingleCandidate(
   const nextMaxLevel = existing.max_level || latestSignal?.max_level || null;
   const nextDesc = existing.description || latestSignal?.description || null;
   const nextLogo = existing.logo_url || latestSignal?.logo_url || null;
+  const nextTagList = nextTags.length ? nextTags : ['Diğer'];
 
-  const { score, verificationStatus } = computeConfidenceScore({
+  const evidence = evaluateRealServerEvidence({
+    server_name: existing.server_name,
+    observed_title: latestSignal?.observed_title,
+    website_url: targetWebsite,
+    promotion_url: existing.promotion_url,
+    discord_url: nextDiscord,
+    opening_date: nextOpenDate,
+    max_level: nextMaxLevel,
+    server_tags: nextTagList,
+    description: nextDesc,
+    has_registration_or_download:
+      latestSignal?.has_registration_or_download ||
+      existing.evidence_flags.includes('registration_or_launch_signals'),
+  });
+
+  const independentSourceCount = computeIndependentSourceCount(existing.sources, existing.source_count);
+  const openingStatus = classifyOpeningStatusTrt({
+    opening_date: nextOpenDate,
+    opening_time: nextOpenTime,
+    conflicts,
+  });
+
+  const { score, confidenceTier, verificationStatus } = computeConfidenceScoreV2({
     sourceReliability: 75,
+    serverName: existing.server_name,
     websiteUrl: targetWebsite,
     websiteReachable,
     promotionUrl: existing.promotion_url,
+    openingDate: nextOpenDate,
     openingDateConfirmed: existing.opening_date_confirmed || Boolean(latestSignal?.opening_date_confirmed),
-    hasOpeningDate: Boolean(nextOpenDate),
     discordUrl: nextDiscord,
-    sourceCount: Math.max(1, existing.source_count),
+    maxLevel: nextMaxLevel,
+    serverTags: nextTagList,
+    independentSourceCount,
     conflictsCount: conflicts.length,
+    duplicateRiskCount: existing.duplicate_warnings.length,
+    isRealServer: evidence.is_real_server,
+    hasRegistrationOrDownload: evidence.evidence_flags.includes('registration_or_launch_signals'),
   });
 
   const missingFields = computeMissingFields({
@@ -1208,14 +1379,21 @@ export async function recheckSingleCandidate(
     opening_date: nextOpenDate,
     opening_time: nextOpenTime,
     opening_date_confirmed: existing.opening_date_confirmed || Boolean(latestSignal?.opening_date_confirmed),
-    server_tags: nextTags.length ? nextTags : ['Diğer'],
-    server_type: nextTags[0] || existing.server_type,
+    server_tags: nextTagList,
+    server_type: nextTagList[0] || existing.server_type,
     max_level: nextMaxLevel,
     features: nextFeatures,
     description: nextDesc,
     logo_url: nextLogo,
     confidence_score: score,
+    confidence_tier: confidenceTier,
     verification_status: verificationStatus,
+    is_real_server: evidence.is_real_server,
+    candidate_kind: evidence.candidate_kind,
+    non_server_reason: evidence.non_server_reason,
+    opening_status: openingStatus,
+    evidence_flags: evidence.evidence_flags,
+    independent_source_count: independentSourceCount,
     missing_fields: missingFields,
     conflicts,
     last_seen_at: new Date().toISOString(),
@@ -1223,7 +1401,143 @@ export async function recheckSingleCandidate(
 
   const notes = `${checkedUrls.length} kaynak bağlantısı ve web sitesi erişilebilirliği (${
     websiteReachable ? 'erişilebilir' : 'doğrulanamadı'
-  }) yeniden kontrol edildi.`;
+  }) V2 kurallarıyla yeniden kontrol edildi.`;
 
   return { candidate: updated, checkedUrls, notes };
+}
+
+export interface ReclassifyBatchResult {
+  processed: number;
+  total: number;
+  offset: number;
+  nextOffset: number;
+  hasMore: boolean;
+  summary: {
+    realServerCount: number;
+    nonServerCount: number;
+    duplicateWarnedCount: number;
+    conflictedCount: number;
+    pastOpenedCount: number;
+    strongCount: number;
+  };
+}
+
+export async function reclassifyExistingCandidates(
+  store: DiscoveryStore,
+  options: { offset?: number; limit?: number } = {}
+): Promise<ReclassifyBatchResult> {
+  const offset = Math.max(0, Number(options.offset ?? 0));
+  const limit = Math.min(10, Math.max(1, Number(options.limit ?? 8)));
+
+  const matchPool = await store.findCandidateMatchPool();
+  const sorted = [...matchPool.candidates].sort((a, b) => a.id - b.id);
+  const activePool = sorted.filter((c) => c.status !== 'rejected');
+  const batch = sorted.slice(offset, offset + limit);
+
+  let realServerCount = 0;
+  let nonServerCount = 0;
+  let duplicateWarnedCount = 0;
+  let conflictedCount = 0;
+  let pastOpenedCount = 0;
+  let strongCount = 0;
+
+  for (const cand of batch) {
+    const candSources = matchPool.existingSourcesByCandidate?.[cand.id] || [];
+    const observedTitle = candSources.find(
+      (s) => typeof s.extracted_data?.observed_title === 'string'
+    )?.extracted_data.observed_title as string | undefined;
+    const hasRegDl = candSources.some((s) => Boolean(s.extracted_data?.has_registration_or_download));
+
+    const evidence = evaluateRealServerEvidence({
+      server_name: cand.server_name,
+      observed_title: observedTitle,
+      website_url: cand.website_url,
+      promotion_url: cand.promotion_url,
+      discord_url: cand.discord_url,
+      opening_date: cand.opening_date,
+      max_level: cand.max_level,
+      server_tags: cand.server_tags,
+      description: cand.description,
+      has_registration_or_download: hasRegDl,
+    });
+
+    const independentSourceCount = computeIndependentSourceCount(candSources, cand.source_count);
+    const duplicateWarnings = detectDuplicateWarningsAmongCandidates(
+      cand,
+      cand.status === 'rejected' ? sorted : activePool,
+      matchPool.publishedServers
+    );
+
+    const openingStatus = classifyOpeningStatusTrt({
+      opening_date: cand.opening_date,
+      opening_time: cand.opening_time,
+      conflicts: cand.conflicts,
+    });
+
+    const { score, confidenceTier, verificationStatus } = computeConfidenceScoreV2({
+      sourceReliability: 75,
+      serverName: cand.server_name,
+      websiteUrl: cand.website_url,
+      websiteReachable: cand.verification_status === 'verified',
+      promotionUrl: cand.promotion_url,
+      openingDate: cand.opening_date,
+      openingDateConfirmed: cand.opening_date_confirmed,
+      discordUrl: cand.discord_url,
+      maxLevel: cand.max_level,
+      serverTags: cand.server_tags,
+      independentSourceCount,
+      conflictsCount: cand.conflicts.length,
+      duplicateRiskCount: duplicateWarnings.length,
+      isRealServer: evidence.is_real_server,
+      hasRegistrationOrDownload: evidence.evidence_flags.includes('registration_or_launch_signals'),
+    });
+
+    const missingFields = computeMissingFields({
+      website_url: cand.website_url,
+      discord_url: cand.discord_url,
+      opening_date: cand.opening_date,
+      max_level: cand.max_level,
+      description: cand.description,
+      logo_url: cand.logo_url,
+    });
+
+    await store.updateCandidate(cand.id, {
+      normalized_name: normalizeServerName(cand.server_name) || cand.normalized_name,
+      confidence_score: score,
+      confidence_tier: confidenceTier,
+      verification_status: verificationStatus,
+      is_real_server: evidence.is_real_server,
+      candidate_kind: evidence.candidate_kind,
+      non_server_reason: evidence.non_server_reason,
+      opening_status: openingStatus,
+      evidence_flags: evidence.evidence_flags,
+      independent_source_count: independentSourceCount,
+      duplicate_warnings: duplicateWarnings,
+      missing_fields: missingFields,
+    });
+
+    if (evidence.is_real_server) realServerCount += 1;
+    else nonServerCount += 1;
+    if (duplicateWarnings.length > 0) duplicateWarnedCount += 1;
+    if (cand.conflicts.length > 0 || verificationStatus === 'conflicted') conflictedCount += 1;
+    if (openingStatus === 'past_opened') pastOpenedCount += 1;
+    if (confidenceTier === 'strong' && verificationStatus !== 'conflicted') strongCount += 1;
+  }
+
+  const nextOffset = offset + batch.length;
+  return {
+    processed: batch.length,
+    total: sorted.length,
+    offset,
+    nextOffset,
+    hasMore: nextOffset < sorted.length,
+    summary: {
+      realServerCount,
+      nonServerCount,
+      duplicateWarnedCount,
+      conflictedCount,
+      pastOpenedCount,
+      strongCount,
+    },
+  };
 }

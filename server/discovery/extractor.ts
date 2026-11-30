@@ -225,12 +225,28 @@ export function extractServerFeatures(text: string): string[] {
   return found.slice(0, 8);
 }
 
+function buildContentFingerprint(input: {
+  server_name: string;
+  website_url: string | null;
+  opening_date: string | null;
+  max_level: string | null;
+}): string {
+  const dom = canonicalDomainFromUrl(input.website_url) || '';
+  return [
+    input.server_name.toLowerCase().replace(/[^a-z0-9]/g, ''),
+    dom,
+    input.opening_date || '',
+    input.max_level || '',
+  ].join('|');
+}
+
 function cleanServerNameCandidate(rawTitle: string): string {
   let cleaned = sanitizePlainText(rawTitle, 140);
   // Strip common directory title suffixes
   cleaned = cleaned
     .split(/\s*[|–—]\s*/)[0]
-    .replace(/\s+-\s+(?:1-\d+|max\s+\d+|metin2|emek|farm|pvp|orta|global|server|sunucu).*$/i, '')
+    .replace(/\s+-\s+(?:1-\d+|55-\d+|max\s+\d+|metin2|emek|farm|pvp|orta|global|server|sunucu).*$/i, '')
+    .replace(/\s+(?:1-\d{2,3}|55-\d{2,3}|98-99|104-105)\s+(?:orta\s*emek|zor\s*emek|emek|farm|pvp|wslik|kolay|zor|global).*$/i, '')
     .replace(/\s+(?:sunucu profilini incele|serveri incele|tanıtım konusu).*$/i, '')
     .replace(/^[\p{Emoji}\s🔥⚔️🛡️⭐]+/u, '')
     .trim();
@@ -324,8 +340,13 @@ export function parseRssOrAtomFeed(xml: string, feedUrl: string): PageParseResul
     }
 
     if (isLikelyServerName(serverName)) {
+      const maxLevel = extractMaxLevel(combined);
+      const hasRegDl = /\b(kayıt\s*ol|kayit\s*ol|indir|pack\s*indir|client|hemen\s*oyna|açılış|acilis)\b/i.test(
+        combined
+      );
       candidates.push({
         server_name: serverName,
+        observed_title: title || serverName,
         website_url: websiteUrl,
         promotion_url: link || feedUrl,
         discord_url: discord.url,
@@ -333,11 +354,18 @@ export function parseRssOrAtomFeed(xml: string, feedUrl: string): PageParseResul
         opening_time: dateInfo.opening_time,
         opening_date_confirmed: dateInfo.confirmed,
         server_tags: classifyServerTags(combined),
-        max_level: extractMaxLevel(combined),
+        max_level: maxLevel,
         features: extractServerFeatures(combined),
         description: descText ? descText.slice(0, 600) : null,
         logo_url: null,
         source_url: link || feedUrl,
+        has_registration_or_download: hasRegDl,
+        content_fingerprint: buildContentFingerprint({
+          server_name: serverName,
+          website_url: websiteUrl,
+          opening_date: dateInfo.opening_date,
+          max_level: maxLevel,
+        }),
       });
     }
 
@@ -428,9 +456,14 @@ export function extractCandidateFromDetailHtml(html: string, pageUrl: string): E
   }
 
   const desc = ogDesc ? sanitizePlainText(ogDesc, 600) : bodyPlain.slice(0, 400) || null;
+  const maxLevel = extractMaxLevel(fullText);
+  const hasRegDl = /\b(kayıt\s*ol|kayit\s*ol|oyunu\s*indir|pack\s*indir|full\s*client|hemen\s*oyna|açılış|acilis)\b/i.test(
+    fullText
+  );
 
   return {
     server_name: serverName,
+    observed_title: title || serverName,
     website_url: websiteUrl,
     promotion_url: pageUrl,
     discord_url: discord.url,
@@ -438,11 +471,18 @@ export function extractCandidateFromDetailHtml(html: string, pageUrl: string): E
     opening_time: dateInfo.opening_time,
     opening_date_confirmed: dateInfo.confirmed,
     server_tags: classifyServerTags(fullText),
-    max_level: extractMaxLevel(fullText),
+    max_level: maxLevel,
     features: extractServerFeatures(fullText),
     description: desc,
     logo_url: logoUrl,
     source_url: pageUrl,
+    has_registration_or_download: hasRegDl,
+    content_fingerprint: buildContentFingerprint({
+      server_name: serverName,
+      website_url: websiteUrl,
+      opening_date: dateInfo.opening_date,
+      max_level: maxLevel,
+    }),
   };
 }
 
@@ -546,8 +586,10 @@ export function parseDirectoryIndexHtml(html: string, pageUrl: string): PagePars
         const sName = cleanServerNameCandidate(anchorText);
         if (isLikelyServerName(sName)) {
           const d = extractOpeningDateAndTime(anchorText);
+          const maxLevel = extractMaxLevel(anchorText);
           candidates.push({
             server_name: sName,
+            observed_title: anchorText,
             website_url: resolvedUrl,
             promotion_url: pageUrl,
             discord_url: null,
@@ -555,11 +597,18 @@ export function parseDirectoryIndexHtml(html: string, pageUrl: string): PagePars
             opening_time: d.opening_time,
             opening_date_confirmed: d.confirmed,
             server_tags: classifyServerTags(anchorText),
-            max_level: extractMaxLevel(anchorText),
+            max_level: maxLevel,
             features: extractServerFeatures(anchorText),
             description: null,
             logo_url: null,
             source_url: pageUrl,
+            has_registration_or_download: /\b(kayıt|indir|oyna|açılış)\b/i.test(anchorText),
+            content_fingerprint: buildContentFingerprint({
+              server_name: sName,
+              website_url: resolvedUrl,
+              opening_date: d.opening_date,
+              max_level: maxLevel,
+            }),
           });
         }
       }

@@ -1,6 +1,16 @@
 import { slugifyTr } from '../auth.ts';
 import type { EntityId } from '../store-types.ts';
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from '../supabase.ts';
+import {
+  classifyOpeningStatusTrt,
+  computeConfidenceScoreV2,
+  computeIndependentSourceCount,
+  deriveCandidateV2Fallback,
+  evaluateRealServerEvidence,
+} from './classifier.ts';
+import { detectAndMergeConflicts, extractDiscordCodeFromUrl } from './dedupe.ts';
+import { computeMissingFields } from './extractor.ts';
+import { canonicalDomainFromUrl } from './security.ts';
 import type {
   DiscoveryCandidate,
   DiscoveryCandidateSource,
@@ -12,6 +22,31 @@ import type {
   DiscoveryStore,
   ScanCursorState,
 } from './types.ts';
+
+const V2_CANDIDATE_COLUMNS = [
+  'confidence_tier',
+  'is_real_server',
+  'candidate_kind',
+  'non_server_reason',
+  'opening_status',
+  'evidence_flags',
+  'independent_source_count',
+] as const;
+
+function isMissingV2ColumnError(err: { message?: string; code?: string } | null): boolean {
+  if (!err) return false;
+  if (err.code === '42703' || err.code === 'PGRST204') return true;
+  const msg = String(err.message || '').toLowerCase();
+  return V2_CANDIDATE_COLUMNS.some((col) => msg.includes(col));
+}
+
+function stripV2Columns(obj: Record<string, unknown>): Record<string, unknown> {
+  const clone = { ...obj };
+  for (const col of V2_CANDIDATE_COLUMNS) {
+    delete clone[col];
+  }
+  return clone;
+}
 
 function parseJson<T>(val: unknown, fallback: T): T {
   if (val == null) return fallback;
@@ -58,9 +93,13 @@ function mapSource(row: Record<string, unknown>): DiscoverySource {
   };
 }
 
-function mapCandidate(row: Record<string, unknown>, slugMap?: Map<number, string>): DiscoveryCandidate {
+function mapCandidate(
+  row: Record<string, unknown>,
+  slugMap?: Map<number, string>,
+  sources?: DiscoveryCandidateSource[]
+): DiscoveryCandidate {
   const pubId = row.published_server_id != null ? Number(row.published_server_id) : null;
-  return {
+  const base = {
     id: Number(row.id),
     normalized_name: String(row.normalized_name || ''),
     canonical_domain: row.canonical_domain ? String(row.canonical_domain) : null,
@@ -96,6 +135,26 @@ function mapCandidate(row: Record<string, unknown>, slugMap?: Map<number, string
     reviewed_at: row.reviewed_at ? String(row.reviewed_at) : null,
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
+  };
+
+  const v2 = deriveCandidateV2Fallback(
+    {
+      ...base,
+      confidence_tier: row.confidence_tier ? (String(row.confidence_tier) as DiscoveryCandidate['confidence_tier']) : null,
+      is_real_server: typeof row.is_real_server === 'boolean' ? row.is_real_server : null,
+      candidate_kind: row.candidate_kind ? (String(row.candidate_kind) as DiscoveryCandidate['candidate_kind']) : null,
+      non_server_reason: row.non_server_reason !== undefined ? (row.non_server_reason ? String(row.non_server_reason) : null) : undefined,
+      opening_status: row.opening_status ? (String(row.opening_status) as DiscoveryCandidate['opening_status']) : null,
+      evidence_flags: row.evidence_flags !== undefined ? parseJson<string[]>(row.evidence_flags, []) : null,
+      independent_source_count: row.independent_source_count != null ? Number(row.independent_source_count) : null,
+    },
+    sources
+  );
+
+  return {
+    ...base,
+    ...v2,
+    sources,
   };
 }
 
@@ -241,20 +300,16 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
     async getOverviewStats(): Promise<DiscoveryOverviewStats> {
       const sb = client();
       const now = Date.now();
-      const todayIso = new Date(now - 24 * 3600000).toISOString();
-      const weekIso = new Date(now - 7 * 86400000).toISOString();
+      const todayMs = now - 24 * 3600000;
+      const weekMs = now - 7 * 86400000;
 
       const [
         allCandRes,
-        todayRes,
-        weekRes,
         sourcesRes,
         lastScanRes,
         unreadNotifRes,
       ] = await Promise.all([
-        sb.from('discovery_candidates').select('status'),
-        sb.from('discovery_candidates').select('id', { count: 'exact', head: true }).gte('first_discovered_at', todayIso),
-        sb.from('discovery_candidates').select('id', { count: 'exact', head: true }).gte('first_discovered_at', weekIso),
+        sb.from('discovery_candidates').select('*').limit(1000),
         sb.from('discovery_sources').select('is_active, approval_status, error_count'),
         sb.from('discovery_scans').select('*').order('started_at', { ascending: false }).limit(1).maybeSingle(),
         sb
@@ -267,16 +322,64 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
           .maybeSingle(),
       ]);
 
-      const cRows = (assertOk(allCandRes, 'overview:cands') || []) as Array<{ status: string }>;
+      const rawCandRows = (assertOk(allCandRes, 'overview:cands') || []) as Array<Record<string, unknown>>;
+      const mappedCands = rawCandRows.map((r) => mapCandidate(r));
+
+      let realCandidatesCount = 0;
+      let todayFound = 0;
+      let weekFound = 0;
       let newCount = 0;
       let pendingApprovalCount = 0;
       let publishedCount = 0;
       let rejectedCount = 0;
-      for (const r of cRows) {
-        if (r.status === 'new') newCount += 1;
-        else if (r.status === 'pending_approval') pendingApprovalCount += 1;
-        else if (r.status === 'published') publishedCount += 1;
-        else if (r.status === 'rejected') rejectedCount += 1;
+      let strongVerifiedCount = 0;
+      let reviewNeededCount = 0;
+      let conflictedCount = 0;
+      let duplicateCount = 0;
+      let pastOpenedCount = 0;
+      let nonServerCount = 0;
+
+      for (const c of mappedCands) {
+        if (c.status === 'new') newCount += 1;
+        else if (c.status === 'pending_approval') pendingApprovalCount += 1;
+        else if (c.status === 'published') publishedCount += 1;
+        else if (c.status === 'rejected') rejectedCount += 1;
+
+        if (c.is_real_server) {
+          realCandidatesCount += 1;
+          const discoveredMs = parseTimestampMs(c.first_discovered_at);
+          if (discoveredMs >= todayMs) todayFound += 1;
+          if (discoveredMs >= weekMs) weekFound += 1;
+        }
+
+        if (c.status !== 'rejected') {
+          if (!c.is_real_server) {
+            nonServerCount += 1;
+          } else {
+            if (c.confidence_tier === 'strong' && c.verification_status !== 'conflicted') {
+              strongVerifiedCount += 1;
+            }
+            if (
+              c.status !== 'published' &&
+              (c.confidence_tier === 'review' ||
+                c.confidence_tier === 'low' ||
+                c.missing_fields.length > 0 ||
+                c.verification_status === 'partial' ||
+                c.verification_status === 'unverified')
+            ) {
+              reviewNeededCount += 1;
+            }
+          }
+          if (c.verification_status === 'conflicted' || c.conflicts.length > 0) {
+            conflictedCount += 1;
+          }
+          if (c.duplicate_warnings.length > 0) {
+            duplicateCount += 1;
+          }
+          if (c.opening_status === 'past_opened') {
+            pastOpenedCount += 1;
+          }
+        }
       }
 
       const sRows = (assertOk(sourcesRes, 'overview:sources') || []) as Array<{
@@ -318,13 +421,21 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
       }
 
       return {
-        totalCandidates: cRows.length,
-        todayFound: todayRes.count ?? 0,
-        weekFound: weekRes.count ?? 0,
+        totalCandidates: mappedCands.length,
+        realCandidatesCount,
+        todayFound,
+        weekFound,
         newCount,
         pendingApprovalCount,
         publishedCount,
         rejectedCount,
+        strongVerifiedCount,
+        reviewNeededCount,
+        conflictedCount,
+        duplicateCount,
+        pastOpenedCount,
+        nonServerCount,
+        scanErrorsCount: lastScan?.errors_count ?? 0,
         activeSourcesCount,
         pendingSourcesCount,
         errorSourcesCount,
@@ -445,9 +556,9 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
       }
 
       return rows.map((r) => {
-        const mapped = mapCandidate(r, slugMap);
-        mapped.sources = sourceMap.get(mapped.id) || [];
-        return mapped;
+        const id = Number(r.id);
+        const sources = sourceMap.get(id) || [];
+        return mapCandidate(r, slugMap, sources);
       });
     },
 
@@ -474,11 +585,10 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
       if (srvRow.data) {
         slugMap.set(Number((srvRow.data as { id: number }).id), String((srvRow.data as { slug: string }).slug));
       }
-      const mapped = mapCandidate(row as Record<string, unknown>, slugMap);
-      mapped.sources = ((assertOk(srcRows, 'getCandidate:sources') || []) as Array<Record<string, unknown>>).map(
+      const sources = ((assertOk(srcRows, 'getCandidate:sources') || []) as Array<Record<string, unknown>>).map(
         mapCandidateSource
       );
-      return mapped;
+      return mapCandidate(row as Record<string, unknown>, slugMap, sources);
     },
 
     async findCandidateMatchPool() {
@@ -490,7 +600,7 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
           .order('last_seen_at', { ascending: false })
           .limit(500),
         sb.from('servers').select('id, name, slug, website_url, discord_url').limit(500),
-        sb.from('discovery_candidate_sources').select('candidate_id, source_url').limit(2000),
+        sb.from('discovery_candidate_sources').select('*').limit(2000),
       ]);
       const cRows = (assertOk(cRes, 'matchPool:cands') || []) as Array<Record<string, unknown>>;
       const sRows = (assertOk(sRes, 'matchPool:srvs') || []) as Array<{
@@ -500,19 +610,20 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
         website_url: string;
         discord_url: string;
       }>;
-      const csRows = (assertOk(csRes, 'matchPool:candSources') || []) as Array<{
-        candidate_id: number;
-        source_url: string;
-      }>;
+      const csRows = (assertOk(csRes, 'matchPool:candSources') || []) as Array<Record<string, unknown>>;
       const existingSourceUrlsByCandidate: Record<number, string[]> = {};
-      for (const cs of csRows) {
-        const cid = Number(cs.candidate_id);
+      const existingSourcesByCandidate: Record<number, DiscoveryCandidateSource[]> = {};
+      for (const rawCs of csRows) {
+        const mappedSrc = mapCandidateSource(rawCs);
+        const cid = mappedSrc.candidate_id;
         if (!existingSourceUrlsByCandidate[cid]) existingSourceUrlsByCandidate[cid] = [];
-        existingSourceUrlsByCandidate[cid].push(String(cs.source_url));
+        if (!existingSourcesByCandidate[cid]) existingSourcesByCandidate[cid] = [];
+        existingSourceUrlsByCandidate[cid].push(mappedSrc.source_url);
+        existingSourcesByCandidate[cid].push(mappedSrc);
       }
 
       return {
-        candidates: cRows.map((r) => mapCandidate(r)),
+        candidates: cRows.map((r) => mapCandidate(r, undefined, existingSourcesByCandidate[Number(r.id)])),
         publishedServers: sRows.map((r) => ({
           id: Number(r.id),
           name: String(r.name),
@@ -521,29 +632,37 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
           discord_url: String(r.discord_url || ''),
         })),
         existingSourceUrlsByCandidate,
+        existingSourcesByCandidate,
       };
     },
 
     async createCandidate(data) {
       const sb = client();
-      const created = assertOk(
-        await sb.from('discovery_candidates').insert(data).select('*').single(),
-        'createCandidate'
-      );
+      let res = await sb.from('discovery_candidates').insert(data).select('*').single();
+      if (res.error && isMissingV2ColumnError(res.error)) {
+        res = await sb
+          .from('discovery_candidates')
+          .insert(stripV2Columns(data as unknown as Record<string, unknown>))
+          .select('*')
+          .single();
+      }
+      const created = assertOk(res, 'createCandidate');
       return mapCandidate(created as Record<string, unknown>);
     },
 
     async updateCandidate(id, patch) {
       const sb = client();
-      const updated = assertOk(
-        await sb
+      const payload = { ...patch, updated_at: new Date().toISOString() };
+      let res = await sb.from('discovery_candidates').update(payload).eq('id', id).select('*').maybeSingle();
+      if (res.error && isMissingV2ColumnError(res.error)) {
+        res = await sb
           .from('discovery_candidates')
-          .update({ ...patch, updated_at: new Date().toISOString() })
+          .update(stripV2Columns(payload as Record<string, unknown>))
           .eq('id', id)
           .select('*')
-          .maybeSingle(),
-        'updateCandidate'
-      );
+          .maybeSingle();
+      }
+      const updated = assertOk(res, 'updateCandidate');
       return updated ? mapCandidate(updated as Record<string, unknown>) : null;
     },
 
@@ -576,6 +695,170 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
         .eq('candidate_id', candidateId);
       if (res.error) throw new Error(formatPgError(res.error, 'countCandidateSources'));
       return res.count ?? 1;
+    },
+
+    async mergeCandidates(primaryId, duplicateIds, adminId) {
+      const uniqueDupIds = [...new Set(duplicateIds.filter((id) => Number.isInteger(id) && id > 0 && id !== primaryId))];
+      if (uniqueDupIds.length === 0) {
+        throw new Error('Birleştirilecek geçerli mükerrer aday kimliği belirtilmedi.');
+      }
+
+      const primary = await this.getCandidateWithSources(primaryId);
+      if (!primary) throw new Error('Ana keşif adayı bulunamadı.');
+
+      let working: DiscoveryCandidate = { ...primary };
+      let mergedSources = [...(primary.sources || [])];
+      let conflicts = [...primary.conflicts];
+      let tags = [...primary.server_tags];
+      let features = [...primary.features];
+      const nowIso = new Date().toISOString();
+
+      for (const dupId of uniqueDupIds) {
+        const dup = await this.getCandidateWithSources(dupId);
+        if (!dup) continue;
+        if (dup.status === 'published') {
+          throw new Error(`Yayına alınmış aday (#${dup.id} - ${dup.server_name}) mükerrer olarak kapatılamaz.`);
+        }
+
+        for (const src of dup.sources || []) {
+          await this.upsertCandidateSource({
+            candidate_id: primaryId,
+            source_id: src.source_id,
+            source_name: src.source_name,
+            source_url: src.source_url,
+            extracted_data: src.extracted_data,
+          });
+          if (!mergedSources.some((ms) => ms.source_url === src.source_url)) {
+            mergedSources.push({ ...src, candidate_id: primaryId });
+          }
+        }
+
+        conflicts = detectAndMergeConflicts(
+          { ...working, conflicts },
+          {
+            server_name: dup.server_name,
+            website_url: dup.website_url,
+            promotion_url: dup.promotion_url,
+            discord_url: dup.discord_url,
+            opening_date: dup.opening_date,
+            opening_time: dup.opening_time,
+            opening_date_confirmed: dup.opening_date_confirmed,
+            server_tags: dup.server_tags,
+            max_level: dup.max_level,
+            features: dup.features,
+            description: dup.description,
+            logo_url: dup.logo_url,
+            source_url: dup.promotion_url || dup.website_url || `Aday #${dup.id}`,
+          },
+          `Birleştirilen Aday (#${dup.id} ${dup.server_name})`
+        );
+
+        working = {
+          ...working,
+          website_url: working.website_url || dup.website_url,
+          promotion_url: working.promotion_url || dup.promotion_url,
+          discord_url: working.discord_url || dup.discord_url,
+          opening_date: working.opening_date || dup.opening_date,
+          opening_time: working.opening_time || dup.opening_time,
+          opening_date_confirmed: working.opening_date_confirmed || dup.opening_date_confirmed,
+          max_level: working.max_level || dup.max_level,
+          description:
+            working.description && working.description.length >= (dup.description?.length || 0)
+              ? working.description
+              : dup.description || working.description,
+          logo_url: working.logo_url || dup.logo_url,
+        };
+        tags = [...new Set([...tags, ...dup.server_tags])].filter((t) => t !== 'Diğer' || tags.length === 0);
+        features = [...new Set([...features, ...dup.features])].slice(0, 10);
+
+        await this.updateCandidate(dup.id, {
+          status: 'rejected',
+          rejection_reason: `Mükerrer kayıt (#${primary.id} - ${primary.server_name}) ile birleştirildi.`,
+          reviewed_by: adminId,
+          reviewed_at: nowIso,
+        });
+      }
+
+      const nextTags = tags.length > 0 ? tags : ['Diğer'];
+      const filteredWarnings = working.duplicate_warnings.filter(
+        (w) => !w.candidate_id || (!uniqueDupIds.includes(w.candidate_id) && w.candidate_id !== primaryId)
+      );
+      const sourceCount = Math.max(mergedSources.length, working.source_count);
+      const independentSourceCount = computeIndependentSourceCount(mergedSources, sourceCount);
+      const evidence = evaluateRealServerEvidence({
+        server_name: working.server_name,
+        website_url: working.website_url,
+        promotion_url: working.promotion_url,
+        discord_url: working.discord_url,
+        opening_date: working.opening_date,
+        max_level: working.max_level,
+        server_tags: nextTags,
+        description: working.description,
+        has_registration_or_download: working.evidence_flags.includes('registration_or_launch_signals'),
+      });
+      const openingStatus = classifyOpeningStatusTrt({
+        opening_date: working.opening_date,
+        opening_time: working.opening_time,
+        conflicts,
+      });
+      const { score, confidenceTier, verificationStatus } = computeConfidenceScoreV2({
+        sourceReliability: 75,
+        serverName: working.server_name,
+        websiteUrl: working.website_url,
+        websiteReachable: working.verification_status === 'verified',
+        promotionUrl: working.promotion_url,
+        openingDate: working.opening_date,
+        openingDateConfirmed: working.opening_date_confirmed,
+        discordUrl: working.discord_url,
+        maxLevel: working.max_level,
+        serverTags: nextTags,
+        independentSourceCount,
+        conflictsCount: conflicts.length,
+        duplicateRiskCount: filteredWarnings.length,
+        isRealServer: evidence.is_real_server,
+        hasRegistrationOrDownload: evidence.evidence_flags.includes('registration_or_launch_signals'),
+      });
+      const missingFields = computeMissingFields({
+        website_url: working.website_url,
+        discord_url: working.discord_url,
+        opening_date: working.opening_date,
+        max_level: working.max_level,
+        description: working.description,
+        logo_url: working.logo_url,
+      });
+
+      await this.updateCandidate(primaryId, {
+        canonical_domain: working.canonical_domain || canonicalDomainFromUrl(working.website_url),
+        website_url: working.website_url,
+        promotion_url: working.promotion_url,
+        discord_url: working.discord_url,
+        discord_invite_code: working.discord_invite_code || extractDiscordCodeFromUrl(working.discord_url),
+        opening_date: working.opening_date,
+        opening_time: working.opening_time,
+        opening_date_confirmed: working.opening_date_confirmed,
+        server_tags: nextTags,
+        server_type: nextTags[0] || working.server_type,
+        max_level: working.max_level,
+        features,
+        description: working.description,
+        logo_url: working.logo_url,
+        source_count: sourceCount,
+        independent_source_count: independentSourceCount,
+        confidence_score: score,
+        confidence_tier: confidenceTier,
+        verification_status: verificationStatus,
+        is_real_server: evidence.is_real_server,
+        candidate_kind: evidence.candidate_kind,
+        non_server_reason: evidence.non_server_reason,
+        opening_status: openingStatus,
+        evidence_flags: evidence.evidence_flags,
+        conflicts,
+        duplicate_warnings: filteredWarnings,
+        missing_fields: missingFields,
+        last_seen_at: nowIso,
+      });
+
+      return (await this.getCandidateWithSources(primaryId))!;
     },
 
     async publishCandidateToServers(candidateId, adminId, overrides) {
