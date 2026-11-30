@@ -1,0 +1,132 @@
+import crypto from 'node:crypto';
+
+const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSessionSecret(): string {
+  const configured = process.env.SESSION_SECRET?.trim();
+  return configured && configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export interface TokenPayload {
+  uid: number;
+  role: 'user' | 'admin';
+  exp: number;
+}
+
+export function signToken(userId: number, role: 'user' | 'admin', ttlSeconds = 60 * 60 * 24): string {
+  const payload: TokenPayload = {
+    uid: userId,
+    role,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${signature}`;
+}
+
+export function verifyToken(token: string): TokenPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, signature] = parts;
+  if (!encoded || !signature) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(encoded)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(signature);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TokenPayload;
+    if (!decoded || typeof decoded.uid !== 'number' || typeof decoded.exp !== 'number') {
+      return null;
+    }
+    if (decoded.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+export function slugifyTr(input: string): string {
+  const map: Record<string, string> = {
+    ç: 'c',
+    Ç: 'c',
+    ğ: 'g',
+    Ğ: 'g',
+    ı: 'i',
+    İ: 'i',
+    ö: 'o',
+    Ö: 'o',
+    ş: 's',
+    Ş: 's',
+    ü: 'u',
+    Ü: 'u',
+  };
+  return input
+    .split('')
+    .map((ch) => map[ch] ?? ch)
+    .join('')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 72) || 'sunucu';
+}
+
+export function sanitizeSafeUrl(value: string, allowRelativeAsset = false): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (allowRelativeAsset && trimmed.startsWith('/src/assets/images/') && !trimmed.includes('..')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function hashVisitorIdentifier(ip: string, userAgent: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${ip}::${userAgent}`)
+    .digest('hex')
+    .slice(0, 24);
+}

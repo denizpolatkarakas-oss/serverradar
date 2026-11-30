@@ -1,0 +1,6 @@
+{
+  "name": "ServerRadar — Türkiye Metin2 Private Server Rehberi",
+  "description": "Yeni Dünyalar. Yeni Maceralar. Türkiye'nin en kapsamlı Metin2 private server listeleme, açılış takvimi ve reklam platformu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
