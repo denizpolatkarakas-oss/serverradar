@@ -615,6 +615,45 @@ export function registerDiscoveryRoutes(
     }
   });
 
+  app.post('/api/admin/discovery/scans/:id/pause', requireStore, requireAuth, requireAdmin, async (c) => {
+    const dStore = getDiscoveryStore(c);
+    if (!dStore) {
+      return c.json({ error: 'Keşif motoru deposu yapılandırılmadı.' }, 503);
+    }
+
+    const scanId = Number(c.req.param('id'));
+    if (!Number.isInteger(scanId) || scanId <= 0) {
+      return c.json({ error: 'Geçersiz tarama kimliği.' }, 400);
+    }
+
+    const existing = await dStore.getScanById(scanId);
+    if (!existing) {
+      return c.json({ error: 'Tarama kaydı bulunamadı.' }, 404);
+    }
+
+    if (existing.status === 'completed') {
+      return c.json({ scan: existing, message: 'Tarama zaten tamamlanmış.' });
+    }
+
+    if (existing.status === 'paused') {
+      return c.json({ scan: existing, message: 'Tarama zaten güvenli duraklatılmış durumda.' });
+    }
+
+    const qLen = existing.cursor_state.queue.length;
+    const pLen = existing.cursor_state.pending_signals?.length || 0;
+    const summary = `Tarama güvenli şekilde duraklatıldı (${existing.pages_checked} sayfa işlendi; kuyrukta ${qLen} sayfa, ${pLen} aday sinyali bekliyor).`;
+    const updated = await dStore.updateScan(scanId, {
+      status: 'paused',
+      summary,
+      notification_read: true,
+    });
+
+    return c.json({
+      scan: updated || existing,
+      message: summary,
+    });
+  });
+
   // -------------------- SETTINGS & CRON --------------------
 
   app.get('/api/admin/discovery/settings', requireStore, requireAuth, requireAdmin, async (c) => {

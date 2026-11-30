@@ -100,19 +100,36 @@ function mapCandidateSource(row: Record<string, unknown>): DiscoveryCandidateSou
   };
 }
 
+function parseTimestampMs(ts: unknown): number {
+  if (!ts) return 0;
+  const raw = String(ts).trim();
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
+    ? `${raw.replace(' ', 'T')}Z`
+    : raw;
+  const ms = new Date(normalized).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 function mapScan(row: Record<string, unknown>): DiscoveryScan {
+  const parsedCursor = parseJson<Partial<ScanCursorState>>(row.cursor_state, {});
+  const cursor_state: ScanCursorState = {
+    queue: Array.isArray(parsedCursor.queue) ? parsedCursor.queue : [],
+    pending_signals: Array.isArray(parsedCursor.pending_signals) ? parsedCursor.pending_signals : [],
+    visited_urls: Array.isArray(parsedCursor.visited_urls) ? parsedCursor.visited_urls : [],
+    touched_source_ids: Array.isArray(parsedCursor.touched_source_ids) ? parsedCursor.touched_source_ids : [],
+    failed_source_ids: Array.isArray(parsedCursor.failed_source_ids) ? parsedCursor.failed_source_ids : [],
+    robots_cache:
+      parsedCursor.robots_cache && typeof parsedCursor.robots_cache === 'object'
+        ? parsedCursor.robots_cache
+        : {},
+  };
   return {
     id: Number(row.id),
     scan_type: row.scan_type as DiscoveryScan['scan_type'],
     status: row.status as DiscoveryScan['status'],
     trigger_source: row.trigger_source ? String(row.trigger_source) : null,
     target_source_id: row.target_source_id != null ? Number(row.target_source_id) : null,
-    cursor_state: parseJson<ScanCursorState>(row.cursor_state, {
-      queue: [],
-      visited_urls: [],
-      touched_source_ids: [],
-      failed_source_ids: [],
-    }),
+    cursor_state,
     started_at: String(row.started_at),
     completed_at: row.completed_at ? String(row.completed_at) : null,
     duration_ms: Number(row.duration_ms ?? 0),
@@ -127,6 +144,22 @@ function mapScan(row: Record<string, unknown>): DiscoveryScan {
     notification_read: Boolean(row.notification_read),
     updated_at: String(row.updated_at),
   };
+}
+
+function recoverSqliteStaleScan(scan: DiscoveryScan, staleAfterMs = 90 * 1000): DiscoveryScan {
+  if (scan.status !== 'running') return scan;
+  if (Date.now() - parseTimestampMs(scan.updated_at) <= staleAfterMs) return scan;
+  const qLen = scan.cursor_state.queue.length;
+  const pLen = scan.cursor_state.pending_signals?.length || 0;
+  const summary = `Önceki tarama oturumu kesintiye uğradığı için güvenli şekilde duraklatıldı (${scan.pages_checked} sayfa işlendi; kuyrukta ${qLen} sayfa, ${pLen} aday sinyali bekliyor).`;
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    "UPDATE discovery_scans SET status = 'paused', summary = ?, updated_at = ? WHERE id = ? AND status = 'running'"
+  ).run(summary, nowIso, scan.id);
+  const refreshed = db.prepare('SELECT * FROM discovery_scans WHERE id = ?').get(scan.id) as
+    | Record<string, unknown>
+    | undefined;
+  return refreshed ? mapScan(refreshed) : { ...scan, status: 'paused', summary, updated_at: nowIso };
 }
 
 function mapScanLog(row: Record<string, unknown>): DiscoveryScanLog {
@@ -241,7 +274,7 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         activeSourcesCount: sRows.filter((s) => Boolean(s.is_active) && s.approval_status === 'approved').length,
         pendingSourcesCount: sRows.filter((s) => s.approval_status === 'pending').length,
         errorSourcesCount: sRows.filter((s) => s.error_count > 0).length,
-        lastScan: lastScanRow ? mapScan(lastScanRow) : null,
+        lastScan: lastScanRow ? recoverSqliteStaleScan(mapScan(lastScanRow)) : null,
         unreadScanNotification: unreadRow ? mapScan(unreadRow) : null,
       };
     },
@@ -626,20 +659,17 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
       return { serverId, slug: uniqueSlug };
     },
 
-    async getActiveRunningScan(staleAfterMs = 60 * 1000) {
+    async getActiveRunningScan(staleAfterMs = 90 * 1000) {
       const row = db
         .prepare("SELECT * FROM discovery_scans WHERE status = 'running' ORDER BY id DESC LIMIT 1")
         .get() as Record<string, unknown> | undefined;
       if (!row) return null;
       const scan = mapScan(row);
-      const ageMs = Date.now() - new Date(scan.updated_at).getTime();
-      if (ageMs > staleAfterMs) {
-        db.prepare(
-          "UPDATE discovery_scans SET status = 'paused', summary = ?, updated_at = datetime('now') WHERE id = ?"
-        ).run('Önceki tarama kesintiye uğradığı için duraklatıldı; kaldığı yerden devam ettirilebilir.', scan.id);
+      const recovered = recoverSqliteStaleScan(scan, staleAfterMs);
+      if (recovered.status !== 'running') {
         return null;
       }
-      return scan;
+      return recovered;
     },
 
     async createScan(input) {
@@ -662,19 +692,22 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
       const row = db.prepare('SELECT * FROM discovery_scans WHERE id = ?').get(id) as
         | Record<string, unknown>
         | undefined;
-      return row ? mapScan(row) : null;
+      return row ? recoverSqliteStaleScan(mapScan(row)) : null;
     },
 
     async updateScan(id, patch) {
-      const cur = await this.getScanById(id);
-      if (!cur) return null;
+      const curRow = db.prepare('SELECT * FROM discovery_scans WHERE id = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!curRow) return null;
+      const cur = mapScan(curRow);
       const m = { ...cur, ...patch };
       db.prepare(`
         UPDATE discovery_scans SET
           status = ?, cursor_state = ?, completed_at = ?, duration_ms = ?,
           sources_checked = ?, pages_checked = ?, candidates_found = ?,
           candidates_updated = ?, duplicates_skipped = ?, new_sources_discovered = ?,
-          errors_count = ?, summary = ?, notification_read = ?, updated_at = datetime('now')
+          errors_count = ?, summary = ?, notification_read = ?, updated_at = ?
         WHERE id = ?
       `).run(
         m.status,
@@ -690,16 +723,20 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         m.errors_count,
         m.summary,
         m.notification_read ? 1 : 0,
+        new Date().toISOString(),
         id
       );
-      return this.getScanById(id);
+      const nextRow = db.prepare('SELECT * FROM discovery_scans WHERE id = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      return nextRow ? mapScan(nextRow) : null;
     },
 
     async listScans(limit = 30) {
       const rows = db
         .prepare('SELECT * FROM discovery_scans ORDER BY id DESC LIMIT ?')
         .all(limit) as Array<Record<string, unknown>>;
-      return rows.map(mapScan);
+      return rows.map((r) => recoverSqliteStaleScan(mapScan(r)));
     },
 
     async markScanNotificationsRead() {

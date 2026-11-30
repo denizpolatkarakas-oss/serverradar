@@ -146,7 +146,7 @@ export async function startDiscoveryScan(
 ): Promise<ScanExecutionResult> {
   const budget = new SubrequestBudget(options.initialSpentSubrequests ?? 1);
 
-  const activeLock = await store.getActiveRunningScan(60 * 1000);
+  const activeLock = await store.getActiveRunningScan(90 * 1000);
   budget.record(1);
   if (activeLock) {
     return {
@@ -578,8 +578,12 @@ export async function stepDiscoveryScan(
 
   // Protect against concurrent /step calls on an actively running scan
   if (!options.preloadedScan && scan.status === 'running') {
-    const ageMs = Date.now() - new Date(scan.updated_at).getTime();
-    if (ageMs < 60 * 1000) {
+    const rawTs = String(scan.updated_at || '').trim();
+    const normTs = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(rawTs)
+      ? `${rawTs.replace(' ', 'T')}Z`
+      : rawTs;
+    const ageMs = Date.now() - new Date(normTs).getTime();
+    if (Number.isFinite(ageMs) && ageMs < 90 * 1000) {
       return {
         conflict: true,
         scan,
@@ -646,8 +650,8 @@ export async function stepDiscoveryScan(
   let pausedReason: string | null = null;
 
   try {
-    // Acquire running lock if resuming from paused/stale state
-    if (scan.status !== 'running') {
+    // Acquire or refresh running lock if resuming from paused/stale state
+    if (scan.status !== 'running' || !options.preloadedScan) {
       await store.updateScan(scan.id, { status: 'running' });
       budget.record(1);
     }

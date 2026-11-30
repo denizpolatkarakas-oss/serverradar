@@ -112,19 +112,36 @@ function mapCandidateSource(row: Record<string, unknown>): DiscoveryCandidateSou
   };
 }
 
+function parseTimestampMs(ts: unknown): number {
+  if (!ts) return 0;
+  const raw = String(ts).trim();
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
+    ? `${raw.replace(' ', 'T')}Z`
+    : raw;
+  const ms = new Date(normalized).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 function mapScan(row: Record<string, unknown>): DiscoveryScan {
+  const parsedCursor = parseJson<Partial<ScanCursorState>>(row.cursor_state, {});
+  const cursor_state: ScanCursorState = {
+    queue: Array.isArray(parsedCursor.queue) ? parsedCursor.queue : [],
+    pending_signals: Array.isArray(parsedCursor.pending_signals) ? parsedCursor.pending_signals : [],
+    visited_urls: Array.isArray(parsedCursor.visited_urls) ? parsedCursor.visited_urls : [],
+    touched_source_ids: Array.isArray(parsedCursor.touched_source_ids) ? parsedCursor.touched_source_ids : [],
+    failed_source_ids: Array.isArray(parsedCursor.failed_source_ids) ? parsedCursor.failed_source_ids : [],
+    robots_cache:
+      parsedCursor.robots_cache && typeof parsedCursor.robots_cache === 'object'
+        ? parsedCursor.robots_cache
+        : {},
+  };
   return {
     id: Number(row.id),
     scan_type: row.scan_type as DiscoveryScan['scan_type'],
     status: row.status as DiscoveryScan['status'],
     trigger_source: row.trigger_source ? String(row.trigger_source) : null,
     target_source_id: row.target_source_id != null ? Number(row.target_source_id) : null,
-    cursor_state: parseJson<ScanCursorState>(row.cursor_state, {
-      queue: [],
-      visited_urls: [],
-      touched_source_ids: [],
-      failed_source_ids: [],
-    }),
+    cursor_state,
     started_at: String(row.started_at),
     completed_at: row.completed_at ? String(row.completed_at) : null,
     duration_ms: Number(row.duration_ms ?? 0),
@@ -279,6 +296,27 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
       const lastScanData = assertOk(lastScanRes, 'overview:lastScan');
       const unreadData = assertOk(unreadNotifRes, 'overview:unread');
 
+      let lastScan = lastScanData ? mapScan(lastScanData as Record<string, unknown>) : null;
+      if (lastScan && lastScan.status === 'running' && Date.now() - parseTimestampMs(lastScan.updated_at) > 90 * 1000) {
+        const qLen = lastScan.cursor_state.queue.length;
+        const pLen = lastScan.cursor_state.pending_signals?.length || 0;
+        const pausedSummary = `Önceki tarama oturumu kesintiye uğradığı için güvenli şekilde duraklatıldı (${lastScan.pages_checked} sayfa işlendi; kuyrukta ${qLen} sayfa, ${pLen} aday sinyali bekliyor).`;
+        const { data: recovered } = await sb
+          .from('discovery_scans')
+          .update({
+            status: 'paused',
+            summary: pausedSummary,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', lastScan.id)
+          .eq('status', 'running')
+          .select('*')
+          .maybeSingle();
+        if (recovered) {
+          lastScan = mapScan(recovered as Record<string, unknown>);
+        }
+      }
+
       return {
         totalCandidates: cRows.length,
         todayFound: todayRes.count ?? 0,
@@ -290,7 +328,7 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
         activeSourcesCount,
         pendingSourcesCount,
         errorSourcesCount,
-        lastScan: lastScanData ? mapScan(lastScanData as Record<string, unknown>) : null,
+        lastScan,
         unreadScanNotification: unreadData ? mapScan(unreadData as Record<string, unknown>) : null,
       };
     },
@@ -668,7 +706,7 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
       return { serverId: Number(inserted.id), slug: String(inserted.slug) };
     },
 
-    async getActiveRunningScan(staleAfterMs = 60 * 1000) {
+    async getActiveRunningScan(staleAfterMs = 90 * 1000) {
       const sb = client();
       const row = assertOk(
         await sb
@@ -682,17 +720,20 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
       );
       if (!row) return null;
       const scan = mapScan(row as Record<string, unknown>);
-      const ageMs = Date.now() - new Date(scan.updated_at).getTime();
+      const ageMs = Date.now() - parseTimestampMs(scan.updated_at);
       if (ageMs > staleAfterMs) {
-        // Recover stale lock safely as paused so it can be resumed
+        const qLen = scan.cursor_state.queue.length;
+        const pLen = scan.cursor_state.pending_signals?.length || 0;
+        // Recover stale lock safely as paused while preserving cursor_state intact
         await sb
           .from('discovery_scans')
           .update({
             status: 'paused',
-            summary: 'Önceki tarama oturumu kesintiye uğradığı için duraklatıldı; kaldığı yerden devam ettirilebilir.',
+            summary: `Önceki tarama oturumu kesintiye uğradığı için güvenli şekilde duraklatıldı (${scan.pages_checked} sayfa işlendi; kuyrukta ${qLen} sayfa, ${pLen} aday sinyali bekliyor).`,
             updated_at: new Date().toISOString(),
           })
-          .eq('id', scan.id);
+          .eq('id', scan.id)
+          .eq('status', 'running');
         return null;
       }
       return scan;
@@ -723,7 +764,25 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
         await sb.from('discovery_scans').select('*').eq('id', id).maybeSingle(),
         'getScanById'
       );
-      return row ? mapScan(row as Record<string, unknown>) : null;
+      if (!row) return null;
+      const scan = mapScan(row as Record<string, unknown>);
+      if (scan.status === 'running' && Date.now() - parseTimestampMs(scan.updated_at) > 90 * 1000) {
+        const qLen = scan.cursor_state.queue.length;
+        const pLen = scan.cursor_state.pending_signals?.length || 0;
+        const { data: recovered } = await sb
+          .from('discovery_scans')
+          .update({
+            status: 'paused',
+            summary: `Önceki tarama oturumu kesintiye uğradığı için güvenli şekilde duraklatıldı (${scan.pages_checked} sayfa işlendi; kuyrukta ${qLen} sayfa, ${pLen} aday sinyali bekliyor).`,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', scan.id)
+          .eq('status', 'running')
+          .select('*')
+          .maybeSingle();
+        if (recovered) return mapScan(recovered as Record<string, unknown>);
+      }
+      return scan;
     },
 
     async updateScan(id, patch) {
@@ -751,7 +810,30 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
             .limit(limit),
           'listScans'
         ) || [];
-      return rows.map((r) => mapScan(r as Record<string, unknown>));
+      const scans = rows.map((r) => mapScan(r as Record<string, unknown>));
+      const now = Date.now();
+      for (let i = 0; i < scans.length; i += 1) {
+        const sc = scans[i];
+        if (sc.status === 'running' && now - parseTimestampMs(sc.updated_at) > 90 * 1000) {
+          const qLen = sc.cursor_state.queue.length;
+          const pLen = sc.cursor_state.pending_signals?.length || 0;
+          const { data: recovered } = await sb
+            .from('discovery_scans')
+            .update({
+              status: 'paused',
+              summary: `Önceki tarama oturumu kesintiye uğradığı için güvenli şekilde duraklatıldı (${sc.pages_checked} sayfa işlendi; kuyrukta ${qLen} sayfa, ${pLen} aday sinyali bekliyor).`,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', sc.id)
+            .eq('status', 'running')
+            .select('*')
+            .maybeSingle();
+          if (recovered) {
+            scans[i] = mapScan(recovered as Record<string, unknown>);
+          }
+        }
+      }
+      return scans;
     },
 
     async markScanNotificationsRead() {
