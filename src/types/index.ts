@@ -331,6 +331,7 @@ export interface DiscoveryScan {
   target_source_id: number | null;
   cursor_state: {
     queue: Array<{ url: string; source_name: string; kind: string }>;
+    pending_signals?: Array<{ source_name: string }>;
   };
   started_at: string;
   completed_at: string | null;

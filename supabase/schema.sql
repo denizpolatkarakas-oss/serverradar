@@ -477,7 +477,7 @@ CREATE TABLE IF NOT EXISTS public.discovery_settings (
   cron_schedule TEXT NOT NULL DEFAULT '0 3 * * *',
   max_sources_per_scan INT NOT NULL DEFAULT 6,
   max_pages_per_source INT NOT NULL DEFAULT 8,
-  max_pages_per_chunk INT NOT NULL DEFAULT 6,
+  max_pages_per_chunk INT NOT NULL DEFAULT 2,
   request_timeout_ms INT NOT NULL DEFAULT 6000,
   per_domain_delay_ms INT NOT NULL DEFAULT 450,
   discover_new_sources BOOLEAN NOT NULL DEFAULT true,

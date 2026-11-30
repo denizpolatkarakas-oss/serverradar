@@ -233,7 +233,12 @@ export function detectAccessChallenge(status: number, body: string): boolean {
 
 export async function safeFetchExternal(
   rawUrl: string,
-  options: { timeoutMs?: number; accept?: string; method?: 'GET' | 'HEAD' } = {}
+  options: {
+    timeoutMs?: number;
+    accept?: string;
+    method?: 'GET' | 'HEAD';
+    onSubrequest?: () => boolean;
+  } = {}
 ): Promise<SafeFetchResult> {
   const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 6000, 1500), 10000);
   const method = options.method ?? 'GET';
@@ -249,6 +254,17 @@ export async function safeFetchExternal(
         contentType: '',
         body: '',
         error: check.reason,
+      };
+    }
+
+    if (options.onSubrequest && !options.onSubrequest()) {
+      return {
+        ok: false,
+        status: 0,
+        finalUrl: check.url.toString(),
+        contentType: '',
+        body: '',
+        error: 'SUBREQUEST_BUDGET_EXHAUSTED',
       };
     }
 
@@ -447,7 +463,8 @@ export function isPathAllowedByRobots(policy: RobotsPolicy, pathname: string): b
 export async function fetchRobotsPolicy(
   originUrl: string,
   cache: Map<string, RobotsPolicy>,
-  timeoutMs = 3500
+  timeoutMs = 3500,
+  onSubrequest?: () => boolean
 ): Promise<RobotsPolicy> {
   let origin: string;
   try {
@@ -462,7 +479,12 @@ export async function fetchRobotsPolicy(
   const res = await safeFetchExternal(`${origin}/robots.txt`, {
     timeoutMs,
     accept: 'text/plain,*/*',
+    onSubrequest,
   });
+
+  if (res.error === 'SUBREQUEST_BUDGET_EXHAUSTED') {
+    return { disallowedPrefixes: [] };
+  }
 
   const policy = res.ok && res.body ? parseRobotsTxt(res.body) : { disallowedPrefixes: [] };
   cache.set(origin, policy);

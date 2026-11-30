@@ -537,8 +537,10 @@ export function registerDiscoveryRoutes(
   });
 
   app.post('/api/admin/discovery/scans', requireStore, requireAuth, requireAdmin, async (c) => {
-    const res = await ensureDiscoveryReady(c);
-    if (res instanceof Response) return res;
+    const dStore = getDiscoveryStore(c);
+    if (!dStore) {
+      return c.json({ error: 'Keşif motoru deposu yapılandırılmadı.' }, 503);
+    }
 
     const body = await readBody(c);
     const allowedTypes: DiscoveryScanType[] = ['manual', 'source', 'retry_failed', 'search', 'resume'];
@@ -556,24 +558,37 @@ export function registerDiscoveryRoutes(
         : undefined;
 
     try {
-      const outcome = await startDiscoveryScan(res, {
+      const outcome = await startDiscoveryScan(dStore, {
         scanType,
         triggerSource: `admin:${c.get('user')!.username}`,
         targetSourceId,
         resumeScanId,
+        initialSpentSubrequests: 1,
       });
       if (outcome.conflict) {
         return c.json(outcome, 409);
       }
       return c.json(outcome, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'Tarama başlatılamadı.' }, 400);
+      const msg = err instanceof Error ? err.message : 'Tarama başlatılamadı.';
+      const isMissingTable = /42P01|PGRST205|does not exist/i.test(msg);
+      return c.json(
+        {
+          error: isMissingTable
+            ? 'Keşif tabloları henüz hazır değil. supabase/migration_discovery.sql dosyasını çalıştırın.'
+            : msg,
+          migrationRequired: isMissingTable || undefined,
+        },
+        isMissingTable ? 503 : 400
+      );
     }
   });
 
   app.post('/api/admin/discovery/scans/:id/step', requireStore, requireAuth, requireAdmin, async (c) => {
-    const res = await ensureDiscoveryReady(c);
-    if (res instanceof Response) return res;
+    const dStore = getDiscoveryStore(c);
+    if (!dStore) {
+      return c.json({ error: 'Keşif motoru deposu yapılandırılmadı.' }, 503);
+    }
 
     const scanId = Number(c.req.param('id'));
     if (!Number.isInteger(scanId) || scanId <= 0) {
@@ -581,10 +596,22 @@ export function registerDiscoveryRoutes(
     }
 
     try {
-      const outcome = await stepDiscoveryScan(res, scanId);
+      const outcome = await stepDiscoveryScan(dStore, scanId);
+      if (outcome.conflict) {
+        return c.json(outcome, 409);
+      }
       return c.json(outcome);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'Tarama adımı çalıştırılamadı.' }, 400);
+      const msg = err instanceof Error ? err.message : 'Tarama adımı çalıştırılamadı.';
+      const isMissingTable = /42P01|PGRST205|does not exist/i.test(msg);
+      return c.json(
+        {
+          error: isMissingTable
+            ? 'Keşif tabloları henüz hazır değil. supabase/migration_discovery.sql dosyasını çalıştırın.'
+            : msg,
+        },
+        isMissingTable ? 503 : 400
+      );
     }
   });
 
@@ -615,7 +642,7 @@ export function registerDiscoveryRoutes(
       patch.max_pages_per_source = Math.min(20, Math.max(1, Number(body.max_pages_per_source)));
     }
     if (body.max_pages_per_chunk !== undefined) {
-      patch.max_pages_per_chunk = Math.min(10, Math.max(1, Number(body.max_pages_per_chunk)));
+      patch.max_pages_per_chunk = Math.min(3, Math.max(1, Number(body.max_pages_per_chunk)));
     }
     if (body.request_timeout_ms !== undefined) {
       patch.request_timeout_ms = Math.min(10000, Math.max(2000, Number(body.request_timeout_ms)));

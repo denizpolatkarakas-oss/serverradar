@@ -161,7 +161,7 @@ function mapSettings(row: Record<string, unknown>): DiscoverySettings {
     cron_schedule: String(row.cron_schedule || '0 3 * * *'),
     max_sources_per_scan: Number(row.max_sources_per_scan ?? 6),
     max_pages_per_source: Number(row.max_pages_per_source ?? 8),
-    max_pages_per_chunk: Number(row.max_pages_per_chunk ?? 6),
+    max_pages_per_chunk: Number(row.max_pages_per_chunk ?? 2),
     request_timeout_ms: Number(row.request_timeout_ms ?? 6000),
     per_domain_delay_ms: Number(row.per_domain_delay_ms ?? 450),
     discover_new_sources: Boolean(row.discover_new_sources ?? true),
@@ -445,13 +445,14 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
 
     async findCandidateMatchPool() {
       const sb = client();
-      const [cRes, sRes] = await Promise.all([
+      const [cRes, sRes, csRes] = await Promise.all([
         sb
           .from('discovery_candidates')
           .select('*')
           .order('last_seen_at', { ascending: false })
           .limit(500),
         sb.from('servers').select('id, name, slug, website_url, discord_url').limit(500),
+        sb.from('discovery_candidate_sources').select('candidate_id, source_url').limit(2000),
       ]);
       const cRows = (assertOk(cRes, 'matchPool:cands') || []) as Array<Record<string, unknown>>;
       const sRows = (assertOk(sRes, 'matchPool:srvs') || []) as Array<{
@@ -461,6 +462,17 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
         website_url: string;
         discord_url: string;
       }>;
+      const csRows = (assertOk(csRes, 'matchPool:candSources') || []) as Array<{
+        candidate_id: number;
+        source_url: string;
+      }>;
+      const existingSourceUrlsByCandidate: Record<number, string[]> = {};
+      for (const cs of csRows) {
+        const cid = Number(cs.candidate_id);
+        if (!existingSourceUrlsByCandidate[cid]) existingSourceUrlsByCandidate[cid] = [];
+        existingSourceUrlsByCandidate[cid].push(String(cs.source_url));
+      }
+
       return {
         candidates: cRows.map((r) => mapCandidate(r)),
         publishedServers: sRows.map((r) => ({
@@ -470,6 +482,7 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
           website_url: String(r.website_url || ''),
           discord_url: String(r.discord_url || ''),
         })),
+        existingSourceUrlsByCandidate,
       };
     },
 
@@ -655,7 +668,7 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
       return { serverId: Number(inserted.id), slug: String(inserted.slug) };
     },
 
-    async getActiveRunningScan(staleAfterMs = 5 * 60 * 1000) {
+    async getActiveRunningScan(staleAfterMs = 60 * 1000) {
       const sb = client();
       const row = assertOk(
         await sb
@@ -676,7 +689,7 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
           .from('discovery_scans')
           .update({
             status: 'paused',
-            summary: 'Önceki tarama oturumu zaman aşımına uğradığı için duraklatıldı; devam ettirilebilir.',
+            summary: 'Önceki tarama oturumu kesintiye uğradığı için duraklatıldı; kaldığı yerden devam ettirilebilir.',
             updated_at: new Date().toISOString(),
           })
           .eq('id', scan.id);
@@ -762,6 +775,21 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
         message: input.message.slice(0, 500),
         details: input.details ?? {},
       });
+    },
+
+    async appendScanLogs(entries) {
+      if (entries.length === 0) return;
+      const sb = client();
+      await sb.from('discovery_scan_logs').insert(
+        entries.map((input) => ({
+          scan_id: input.scan_id,
+          source_id: input.source_id ?? null,
+          level: input.level,
+          url: input.url ?? null,
+          message: input.message.slice(0, 500),
+          details: input.details ?? {},
+        }))
+      );
     },
 
     async listScanLogs(scanId, limit = 100) {

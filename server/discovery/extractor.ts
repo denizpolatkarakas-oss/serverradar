@@ -581,7 +581,8 @@ export function parseDirectoryIndexHtml(html: string, pageUrl: string): PagePars
 
 export async function verifyWebsiteReachability(
   websiteUrl: string | null,
-  timeoutMs = 3500
+  timeoutMs = 3500,
+  onSubrequest?: () => boolean
 ): Promise<boolean> {
   if (!websiteUrl) return false;
   const check = validateExternalCrawlUrl(websiteUrl);
@@ -589,12 +590,14 @@ export async function verifyWebsiteReachability(
   const headRes = await safeFetchExternal(check.url.toString(), {
     method: 'HEAD',
     timeoutMs,
+    onSubrequest,
   });
   if (headRes.ok) return true;
   if (headRes.status === 405 || headRes.status === 501) {
     const getRes = await safeFetchExternal(check.url.toString(), {
       method: 'GET',
       timeoutMs,
+      onSubrequest,
     });
     return getRes.ok;
   }

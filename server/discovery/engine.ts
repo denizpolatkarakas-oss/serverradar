@@ -31,9 +31,60 @@ import type {
   DiscoverySource,
   DiscoveryStore,
   ExtractedCandidateSignal,
+  PendingSignalTask,
   ScanCursorState,
   ScanCursorTask,
 } from './types.ts';
+
+// Cloudflare Workers Free enforces a strict 50-subrequest limit per invocation
+// (counting BOTH external HTTP fetches AND Supabase PostgREST fetch calls).
+// Keeping maxTotal=38 with finalizeReserve=6 guarantees we always have budget
+// left to flush source updates, scan logs, and updateScan without ever hitting 50.
+const WORKER_SAFE_MAX_SUBREQUESTS = 38;
+const FINALIZE_RESERVE_SUBREQUESTS = 6;
+const HARD_MAX_PAGES_PER_CHUNK = 3;
+
+export class SubrequestBudget {
+  readonly maxTotal: number;
+  readonly reserve: number;
+  private spentCount: number;
+
+  constructor(
+    initialSpent = 0,
+    maxTotal = WORKER_SAFE_MAX_SUBREQUESTS,
+    reserve = FINALIZE_RESERVE_SUBREQUESTS
+  ) {
+    this.spentCount = Math.max(0, initialSpent);
+    this.maxTotal = maxTotal;
+    this.reserve = reserve;
+  }
+
+  get spent(): number {
+    return this.spentCount;
+  }
+
+  get remainingTotal(): number {
+    return Math.max(0, this.maxTotal - this.spentCount);
+  }
+
+  get remainingWork(): number {
+    return Math.max(0, this.maxTotal - this.reserve - this.spentCount);
+  }
+
+  canSpendWork(cost = 1): boolean {
+    return this.spentCount + cost <= this.maxTotal - this.reserve;
+  }
+
+  trySpendWork(cost = 1): boolean {
+    if (!this.canSpendWork(cost)) return false;
+    this.spentCount += cost;
+    return true;
+  }
+
+  record(cost = 1): void {
+    this.spentCount += cost;
+  }
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -71,6 +122,16 @@ export interface ScanExecutionResult {
   conflict?: boolean;
   scan: DiscoveryScan;
   message: string;
+  subrequestsUsed?: number;
+}
+
+interface PendingLogEntry {
+  scan_id: number;
+  source_id?: number | null;
+  level: 'info' | 'warn' | 'error';
+  url?: string | null;
+  message: string;
+  details?: Record<string, unknown>;
 }
 
 export async function startDiscoveryScan(
@@ -80,36 +141,57 @@ export async function startDiscoveryScan(
     triggerSource: string;
     targetSourceId?: number;
     resumeScanId?: number;
+    initialSpentSubrequests?: number;
   }
 ): Promise<ScanExecutionResult> {
-  const activeLock = await store.getActiveRunningScan();
+  const budget = new SubrequestBudget(options.initialSpentSubrequests ?? 1);
+
+  const activeLock = await store.getActiveRunningScan(60 * 1000);
+  budget.record(1);
   if (activeLock) {
     return {
       conflict: true,
       scan: activeLock,
       message: `Şu anda devam eden bir tarama var (#${activeLock.id}). Eşzamanlı tarama engellendi.`,
+      subrequestsUsed: budget.spent,
     };
   }
 
-  // Resume existing paused scan
+  // Resume existing paused scan directly
   if (options.scanType === 'resume') {
     let targetScan: DiscoveryScan | null = null;
     if (options.resumeScanId) {
       targetScan = await store.getScanById(options.resumeScanId);
+      budget.record(1);
     } else {
       const recent = await store.listScans(10);
-      targetScan = recent.find((s) => s.status === 'paused') || null;
+      budget.record(1);
+      targetScan =
+        recent.find(
+          (s) =>
+            s.status === 'paused' &&
+            ((s.cursor_state.queue?.length || 0) > 0 ||
+              (s.cursor_state.pending_signals?.length || 0) > 0)
+        ) || null;
     }
 
-    if (!targetScan || targetScan.cursor_state.queue.length === 0) {
+    if (
+      !targetScan ||
+      ((targetScan.cursor_state.queue?.length || 0) === 0 &&
+        (targetScan.cursor_state.pending_signals?.length || 0) === 0)
+    ) {
       throw new Error('Devam ettirilecek duraklatılmış bir tarama bulunamadı.');
     }
 
-    return await stepDiscoveryScan(store, targetScan.id);
+    return await stepDiscoveryScan(store, targetScan.id, {
+      preloadedScan: targetScan,
+      initialBudget: budget,
+    });
   }
 
-  const settings = await store.getSettings();
-  const allSources = await store.listSources();
+  const [settings, allSources] = await Promise.all([store.getSettings(), store.listSources()]);
+  budget.record(2);
+
   const queue: ScanCursorTask[] = [];
 
   if (options.scanType === 'source') {
@@ -140,7 +222,6 @@ export async function startDiscoveryScan(
       throw new Error('Arama keşfi için tanımlı sorgu deseni bulunamadı.');
     }
   } else {
-    // manual or cron: pick active approved sources sorted by staleness then reliability
     const eligible = allSources
       .filter((s) => s.is_active && s.approval_status === 'approved')
       .sort((a, b) => {
@@ -158,9 +239,11 @@ export async function startDiscoveryScan(
 
   const cursorState: ScanCursorState = {
     queue,
+    pending_signals: [],
     visited_urls: [],
     touched_source_ids: [],
     failed_source_ids: [],
+    robots_cache: {},
   };
 
   if (queue.length === 0) {
@@ -176,7 +259,12 @@ export async function startDiscoveryScan(
       summary: 'Taranacak aktif ve onaylı kaynak bulunamadı.',
       notification_read: true,
     }))!;
-    return { scan: finalized, message: finalized.summary || 'Tarama tamamlandı.' };
+    budget.record(2);
+    return {
+      scan: finalized,
+      message: finalized.summary || 'Tarama tamamlandı.',
+      subrequestsUsed: budget.spent,
+    };
   }
 
   const scan = await store.createScan({
@@ -186,35 +274,40 @@ export async function startDiscoveryScan(
     target_source_id: options.targetSourceId ?? null,
     cursor_state: cursorState,
   });
+  budget.record(1);
 
-  await store.appendScanLog({
-    scan_id: scan.id,
-    level: 'info',
-    message: `Tarama başlatıldı (${options.scanType}, kuyrukta ${queue.length} başlangıç görevi).`,
+  return await stepDiscoveryScan(store, scan.id, {
+    preloadedScan: scan,
+    preloadedSettings: settings,
+    preloadedSources: allSources,
+    initialBudget: budget,
+    initialLogMessage: `Tarama başlatıldı (${options.scanType}, kuyrukta ${queue.length} başlangıç görevi).`,
   });
-
-  return await stepDiscoveryScan(store, scan.id);
 }
 
-async function processExtractedSignal(
+async function processPendingSignal(
   store: DiscoveryStore,
   scanId: number,
-  signal: ExtractedCandidateSignal,
-  task: ScanCursorTask,
+  pending: PendingSignalTask,
   matchPool: {
     candidates: DiscoveryCandidate[];
     publishedServers: Array<{ id: number; name: string; slug: string; website_url: string; discord_url: string }>;
+    existingSourceUrlsByCandidate: Record<number, string[]>;
   },
   reachabilityCache: Map<string, boolean>,
-  timeoutMs: number
+  timeoutMs: number,
+  budget: SubrequestBudget,
+  logsBuffer: PendingLogEntry[],
+  reachabilityAttempts: { count: number }
 ): Promise<{ action: 'created' | 'updated' | 'skipped' }> {
+  const signal = pending.signal;
   const match = findCandidateMatches(signal, matchPool.candidates, matchPool.publishedServers);
 
   // Already live in `servers` and not linked to a discovery candidate -> skip without re-queuing
   if (!match.exactCandidate && match.alreadyPublishedServer) {
-    await store.appendScanLog({
+    logsBuffer.push({
       scan_id: scanId,
-      source_id: task.source_id,
+      source_id: pending.source_id,
       level: 'info',
       url: signal.source_url,
       message: `Zaten yayındaki sunucu atlandı: ${signal.server_name} (yayın #${match.alreadyPublishedServer.id}).`,
@@ -222,14 +315,19 @@ async function processExtractedSignal(
     return { action: 'skipped' };
   }
 
-  // Verify website reachability (cached per URL in this chunk to stay within Worker subrequest budget)
+  // Only run live website reachability check if budget comfortably permits (max 2 per invocation)
   let websiteReachable = false;
   if (signal.website_url) {
     const cacheKey = signal.website_url.toLowerCase();
     if (reachabilityCache.has(cacheKey)) {
       websiteReachable = reachabilityCache.get(cacheKey)!;
-    } else if (reachabilityCache.size < 8) {
-      websiteReachable = await verifyWebsiteReachability(signal.website_url, Math.min(timeoutMs, 3500));
+    } else if (reachabilityAttempts.count < 2 && budget.canSpendWork(5)) {
+      reachabilityAttempts.count += 1;
+      websiteReachable = await verifyWebsiteReachability(
+        signal.website_url,
+        Math.min(timeoutMs, 3000),
+        () => budget.trySpendWork(1)
+      );
       reachabilityCache.set(cacheKey, websiteReachable);
     }
   }
@@ -238,11 +336,14 @@ async function processExtractedSignal(
 
   if (match.exactCandidate) {
     const existing = match.exactCandidate;
+    const knownUrls = matchPool.existingSourceUrlsByCandidate[existing.id] || [];
+    const isNewSourceUrl = !knownUrls.includes(signal.source_url);
+    const sourceCount = isNewSourceUrl ? existing.source_count + 1 : Math.max(1, existing.source_count);
 
     await store.upsertCandidateSource({
       candidate_id: existing.id,
-      source_id: task.source_id,
-      source_name: task.source_name,
+      source_id: pending.source_id,
+      source_name: pending.source_name,
       source_url: signal.source_url,
       extracted_data: {
         server_name: signal.server_name,
@@ -254,19 +355,22 @@ async function processExtractedSignal(
         max_level: signal.max_level,
       },
     });
+    budget.record(1);
+    if (isNewSourceUrl) {
+      matchPool.existingSourceUrlsByCandidate[existing.id] = [...knownUrls, signal.source_url];
+    }
 
-    const sourceCount = await store.countCandidateSources(existing.id);
-
-    // Rejected-history suppression: never push back into 'new' or 'pending_approval' automatically
+    // Rejected-history suppression: never push back into 'new' or 'pending_approval'
     if (existing.status === 'rejected') {
       await store.updateCandidate(existing.id, {
         last_seen_at: nowIso,
         source_count: sourceCount,
         rejected_count: existing.rejected_count + 1,
       });
-      await store.appendScanLog({
+      budget.record(1);
+      logsBuffer.push({
         scan_id: scanId,
-        source_id: task.source_id,
+        source_id: pending.source_id,
         level: 'info',
         url: signal.source_url,
         message: `Daha önce reddedilen aday bastırıldı (${existing.server_name}); tekrar kuyruğa eklenmedi.`,
@@ -279,10 +383,11 @@ async function processExtractedSignal(
         last_seen_at: nowIso,
         source_count: sourceCount,
       });
+      budget.record(1);
       return { action: 'skipped' };
     }
 
-    const conflicts = detectAndMergeConflicts(existing, signal, task.source_name);
+    const conflicts = detectAndMergeConflicts(existing, signal, pending.source_name);
     const mergedTags = [...new Set([...existing.server_tags, ...signal.server_tags])].filter(
       (t) => t !== 'Diğer' || existing.server_tags.length === 0
     );
@@ -308,7 +413,7 @@ async function processExtractedSignal(
     const nextTags = mergedTags.length > 0 ? mergedTags : ['Diğer'];
 
     const { score, verificationStatus } = computeConfidenceScore({
-      sourceReliability: task.reliability_score,
+      sourceReliability: pending.reliability_score,
       websiteUrl: nextWebsite,
       websiteReachable: websiteReachable || existing.verification_status === 'verified',
       promotionUrl: nextPromo,
@@ -351,6 +456,7 @@ async function processExtractedSignal(
       source_count: sourceCount,
       last_seen_at: nowIso,
     });
+    budget.record(1);
 
     if (updated) {
       const idx = matchPool.candidates.findIndex((c) => c.id === existing.id);
@@ -363,7 +469,7 @@ async function processExtractedSignal(
   // Create brand new discovery candidate (never auto-published!)
   const tags = signal.server_tags.length > 0 ? signal.server_tags : classifyServerTags(signal.server_name);
   const { score, verificationStatus } = computeConfidenceScore({
-    sourceReliability: task.reliability_score,
+    sourceReliability: pending.reliability_score,
     websiteUrl: signal.website_url,
     websiteReachable,
     promotionUrl: signal.promotion_url,
@@ -416,11 +522,12 @@ async function processExtractedSignal(
     reviewed_by: null,
     reviewed_at: null,
   });
+  budget.record(1);
 
   await store.upsertCandidateSource({
     candidate_id: created.id,
-    source_id: task.source_id,
-    source_name: task.source_name,
+    source_id: pending.source_id,
+    source_name: pending.source_name,
     source_url: signal.source_url,
     extracted_data: {
       server_name: signal.server_name,
@@ -432,38 +539,73 @@ async function processExtractedSignal(
       max_level: signal.max_level,
     },
   });
+  budget.record(1);
 
   matchPool.candidates.unshift(created);
+  matchPool.existingSourceUrlsByCandidate[created.id] = [signal.source_url];
   return { action: 'created' };
 }
 
 export async function stepDiscoveryScan(
   store: DiscoveryStore,
   scanId: number,
-  options: { maxPagesOverride?: number } = {}
+  options: {
+    maxPagesOverride?: number;
+    preloadedScan?: DiscoveryScan;
+    preloadedSettings?: DiscoverySettings;
+    preloadedSources?: DiscoverySource[];
+    initialBudget?: SubrequestBudget;
+    initialLogMessage?: string;
+  } = {}
 ): Promise<ScanExecutionResult> {
-  const scan = await store.getScanById(scanId);
+  const budget = options.initialBudget ?? new SubrequestBudget(1);
+
+  let scan = options.preloadedScan ?? null;
+  if (!scan) {
+    scan = await store.getScanById(scanId);
+    budget.record(1);
+  }
   if (!scan) {
     throw new Error('Tarama kaydı bulunamadı.');
   }
   if (scan.status === 'completed') {
-    return { scan, message: scan.summary || 'Tarama zaten tamamlanmış.' };
+    return {
+      scan,
+      message: scan.summary || 'Tarama zaten tamamlanmış.',
+      subrequestsUsed: budget.spent,
+    };
+  }
+
+  // Protect against concurrent /step calls on an actively running scan
+  if (!options.preloadedScan && scan.status === 'running') {
+    const ageMs = Date.now() - new Date(scan.updated_at).getTime();
+    if (ageMs < 60 * 1000) {
+      return {
+        conflict: true,
+        scan,
+        message: `Tarama #${scan.id} adımı şu anda başka bir istek tarafından işleniyor.`,
+        subrequestsUsed: budget.spent,
+      };
+    }
   }
 
   const chunkStartMs = Date.now();
-  await store.updateScan(scan.id, { status: 'running' });
-
-  const settings: DiscoverySettings = await store.getSettings();
-  const maxPagesChunk = Math.min(
-    Math.max(options.maxPagesOverride ?? settings.max_pages_per_chunk, 1),
-    10
-  );
+  const logsBuffer: PendingLogEntry[] = [];
+  if (options.initialLogMessage) {
+    logsBuffer.push({
+      scan_id: scan.id,
+      level: 'info',
+      message: options.initialLogMessage,
+    });
+  }
 
   const cursor: ScanCursorState = {
     queue: [...(scan.cursor_state.queue || [])],
+    pending_signals: [...(scan.cursor_state.pending_signals || [])],
     visited_urls: [...(scan.cursor_state.visited_urls || [])],
     touched_source_ids: [...(scan.cursor_state.touched_source_ids || [])],
     failed_source_ids: [...(scan.cursor_state.failed_source_ids || [])],
+    robots_cache: { ...(scan.cursor_state.robots_cache || {}) },
   };
 
   const visitedSet = new Set(cursor.visited_urls);
@@ -476,17 +618,24 @@ export async function stepDiscoveryScan(
     }
   }
 
-  const allSources = await store.listSources();
-  const knownDomains = new Set<string>();
-  for (const s of allSources) {
-    const dom = canonicalDomainFromUrl(s.base_url);
-    if (dom) knownDomains.add(dom);
+  // Hydrate persistent robots cache across Worker invocations
+  const robotsCache = new Map<string, RobotsPolicy>();
+  for (const [origin, disallowedPrefixes] of Object.entries(cursor.robots_cache || {})) {
+    robotsCache.set(origin, { disallowedPrefixes });
   }
 
-  const matchPool = await store.findCandidateMatchPool();
-  const robotsCache = new Map<string, RobotsPolicy>();
   const reachabilityCache = new Map<string, boolean>();
+  const reachabilityAttempts = { count: 0 };
   const lastDomainHit = new Map<string, number>();
+  const deferredSourceUpdates = new Map<
+    number,
+    {
+      last_scanned_at: string;
+      last_success_at?: string;
+      last_error: string | null;
+      error_count: number;
+    }
+  >();
 
   let pagesProcessed = 0;
   let candidatesFound = scan.candidates_found;
@@ -494,15 +643,96 @@ export async function stepDiscoveryScan(
   let duplicatesSkipped = scan.duplicates_skipped;
   let newSourcesDiscovered = scan.new_sources_discovered;
   let errorsCount = scan.errors_count;
+  let pausedReason: string | null = null;
 
   try {
-    while (cursor.queue.length > 0 && pagesProcessed < maxPagesChunk) {
+    // Acquire running lock if resuming from paused/stale state
+    if (scan.status !== 'running') {
+      await store.updateScan(scan.id, { status: 'running' });
+      budget.record(1);
+    }
+
+    let settings = options.preloadedSettings ?? null;
+    let allSources = options.preloadedSources ?? null;
+    if (!settings || !allSources) {
+      const [loadedSettings, loadedSources] = await Promise.all([
+        settings ? Promise.resolve(settings) : store.getSettings(),
+        allSources ? Promise.resolve(allSources) : store.listSources(),
+      ]);
+      if (!settings) budget.record(1);
+      if (!allSources) budget.record(1);
+      settings = loadedSettings;
+      allSources = loadedSources;
+    }
+
+    const maxPagesChunk = Math.min(
+      Math.max(options.maxPagesOverride ?? settings.max_pages_per_chunk, 1),
+      HARD_MAX_PAGES_PER_CHUNK
+    );
+
+    const knownDomains = new Set<string>();
+    for (const s of allSources) {
+      const dom = canonicalDomainFromUrl(s.base_url);
+      if (dom) knownDomains.add(dom);
+    }
+
+    const matchPool = await store.findCandidateMatchPool();
+    budget.record(3);
+
+    const drainPendingSignals = async () => {
+      while ((cursor.pending_signals?.length || 0) > 0 && budget.canSpendWork(3)) {
+        const nextSig = cursor.pending_signals!.shift()!;
+        try {
+          const outcome = await processPendingSignal(
+            store,
+            scan.id,
+            nextSig,
+            matchPool,
+            reachabilityCache,
+            settings.request_timeout_ms,
+            budget,
+            logsBuffer,
+            reachabilityAttempts
+          );
+          if (outcome.action === 'created') candidatesFound += 1;
+          else if (outcome.action === 'updated') candidatesUpdated += 1;
+          else duplicatesSkipped += 1;
+        } catch (err) {
+          // Put signal back if DB call failed or budget became tight so nothing is lost
+          cursor.pending_signals!.unshift(nextSig);
+          const msg = err instanceof Error ? err.message : String(err);
+          errorsCount += 1;
+          pausedReason = `Aday kaydı sırasında duraklatıldı (${msg}); kaldığı yerden devam ettirilebilir.`;
+          logsBuffer.push({
+            scan_id: scan.id,
+            source_id: nextSig.source_id,
+            level: 'warn',
+            url: nextSig.signal.source_url,
+            message: pausedReason,
+          });
+          return false;
+        }
+      }
+      return true;
+    };
+
+    // Phase 1: Drain any pending extracted signals left over from an earlier chunk first
+    const drainOk = await drainPendingSignals();
+
+    // Phase 2: Process pages from queue while budget and chunk cap allow
+    while (
+      drainOk &&
+      cursor.queue.length > 0 &&
+      (cursor.pending_signals?.length || 0) === 0 &&
+      pagesProcessed < maxPagesChunk &&
+      budget.canSpendWork(6)
+    ) {
       const task = cursor.queue.shift()!;
       if (visitedSet.has(task.url)) continue;
 
       const checkUrl = validateExternalCrawlUrl(task.url);
       if (!checkUrl.ok) {
-        await store.appendScanLog({
+        logsBuffer.push({
           scan_id: scan.id,
           source_id: task.source_id,
           level: 'warn',
@@ -512,22 +742,32 @@ export async function stepDiscoveryScan(
         continue;
       }
 
-      visitedSet.add(task.url);
-
-      // Per-domain polite delay (capped so chunks finish within Worker limits)
+      // Polite per-domain delay (bounded for Worker responsiveness)
       const dom = checkUrl.url.hostname.toLowerCase();
       const prevHit = lastDomainHit.get(dom);
       if (prevHit && settings.per_domain_delay_ms > 0) {
-        const waitMs = Math.min(Math.max(settings.per_domain_delay_ms - (Date.now() - prevHit), 0), 750);
+        const waitMs = Math.min(Math.max(settings.per_domain_delay_ms - (Date.now() - prevHit), 0), 600);
         if (waitMs > 0) await sleep(waitMs);
       }
       lastDomainHit.set(dom, Date.now());
 
-      // Check robots.txt before crawling directory / page (except direct search pattern probe)
+      // Check robots.txt using persisted cache first
       if (task.kind !== 'search_query') {
-        const policy = await fetchRobotsPolicy(task.url, robotsCache, Math.min(settings.request_timeout_ms, 3000));
+        const origin = checkUrl.url.origin;
+        if (!robotsCache.has(origin) && !budget.canSpendWork(5)) {
+          cursor.queue.unshift(task);
+          pausedReason = 'Subrequest bütçe sınırı nedeniyle duraklatıldı; kaldığı yerden devam ettirilebilir.';
+          break;
+        }
+        const policy = await fetchRobotsPolicy(
+          task.url,
+          robotsCache,
+          Math.min(settings.request_timeout_ms, 3000),
+          () => budget.trySpendWork(1)
+        );
         if (!isPathAllowedByRobots(policy, checkUrl.url.pathname)) {
-          await store.appendScanLog({
+          visitedSet.add(task.url);
+          logsBuffer.push({
             scan_id: scan.id,
             source_id: task.source_id,
             level: 'warn',
@@ -538,27 +778,43 @@ export async function stepDiscoveryScan(
         }
       }
 
-      pagesProcessed += 1;
-      if (task.source_id != null) {
-        touchedSourceSet.add(task.source_id);
+      if (!budget.canSpendWork(3)) {
+        cursor.queue.unshift(task);
+        pausedReason = 'Subrequest bütçe sınırı nedeniyle duraklatıldı; kaldığı yerden devam ettirilebilir.';
+        break;
       }
 
       const fetchRes = await safeFetchExternal(task.url, {
         timeoutMs: settings.request_timeout_ms,
+        onSubrequest: () => budget.trySpendWork(1),
       });
+
+      if (fetchRes.error === 'SUBREQUEST_BUDGET_EXHAUSTED') {
+        // Page was NOT fetched; put it back in queue and never count it as processed
+        cursor.queue.unshift(task);
+        pausedReason = 'Subrequest bütçe sınırı nedeniyle duraklatıldı; kaldığı yerden devam ettirilebilir.';
+        break;
+      }
+
+      // Page was genuinely fetched: mark visited & count as processed
+      visitedSet.add(task.url);
+      pagesProcessed += 1;
+      if (task.source_id != null) {
+        touchedSourceSet.add(task.source_id);
+      }
 
       if (!fetchRes.ok) {
         errorsCount += 1;
         if (task.source_id != null && task.kind === 'source_seed') {
           failedSourceSet.add(task.source_id);
           const existingSrc = allSources.find((s) => s.id === task.source_id);
-          await store.updateSource(task.source_id, {
+          deferredSourceUpdates.set(task.source_id, {
             last_scanned_at: new Date().toISOString(),
             last_error: fetchRes.error || `HTTP ${fetchRes.status}`,
             error_count: (existingSrc?.error_count ?? 0) + 1,
           });
         }
-        await store.appendScanLog({
+        logsBuffer.push({
           scan_id: scan.id,
           source_id: task.source_id,
           level: fetchRes.blockedByChallenge ? 'warn' : 'error',
@@ -568,9 +824,8 @@ export async function stepDiscoveryScan(
         continue;
       }
 
-      // Successful fetch
       if (task.source_id != null && task.kind === 'source_seed') {
-        await store.updateSource(task.source_id, {
+        deferredSourceUpdates.set(task.source_id, {
           last_scanned_at: new Date().toISOString(),
           last_success_at: new Date().toISOString(),
           last_error: null,
@@ -591,7 +846,7 @@ export async function stepDiscoveryScan(
       if (task.kind === 'search_query') {
         const searchHits = extractDuckDuckGoDiscoveryLinks(fetchRes.body);
         for (const hit of searchHits) {
-          if (!visitedSet.has(hit.url)) {
+          if (!visitedSet.has(hit.url) && !cursor.queue.some((q) => q.url === hit.url)) {
             cursor.queue.push({
               kind: 'detail_page',
               source_id: null,
@@ -601,7 +856,7 @@ export async function stepDiscoveryScan(
             });
           }
         }
-        await store.appendScanLog({
+        logsBuffer.push({
           scan_id: scan.id,
           level: 'info',
           url: task.url,
@@ -624,9 +879,7 @@ export async function stepDiscoveryScan(
         detailLinks = smResult.urls;
       } else if (task.kind === 'detail_page') {
         const single = extractCandidateFromDetailHtml(fetchRes.body, fetchRes.finalUrl);
-        if (single) {
-          extractedCandidates.push(single);
-        }
+        if (single) extractedCandidates.push(single);
       } else {
         const indexResult = parseDirectoryIndexHtml(fetchRes.body, fetchRes.finalUrl);
         extractedCandidates = indexResult.candidates;
@@ -654,11 +907,13 @@ export async function stepDiscoveryScan(
         }
       }
 
-      // Register newly discovered potential Metin2 sources (always requires admin approval!)
+      // Save newly discovered potential sources (within budget, max 2 per chunk)
       if (settings.discover_new_sources && potentialSources.length > 0) {
+        let addedSrc = 0;
         for (const pSrc of potentialSources) {
-          const dom = canonicalDomainFromUrl(pSrc.url);
-          if (!dom || knownDomains.has(dom)) continue;
+          if (addedSrc >= 2 || !budget.canSpendWork(3)) break;
+          const domFound = canonicalDomainFromUrl(pSrc.url);
+          if (!domFound || knownDomains.has(domFound)) continue;
           const valid = validateExternalCrawlUrl(pSrc.url);
           if (!valid.ok) continue;
 
@@ -674,11 +929,13 @@ export async function stepDiscoveryScan(
             discovered_from_url: fetchRes.finalUrl,
             notes: `Tarama sırasında otomatik keşfedildi (${task.source_name}).`,
           });
+          budget.record(1);
+          addedSrc += 1;
 
           if (createdSrc.created) {
-            knownDomains.add(dom);
+            knownDomains.add(domFound);
             newSourcesDiscovered += 1;
-            await store.appendScanLog({
+            logsBuffer.push({
               scan_id: scan.id,
               source_id: createdSrc.source.id,
               level: 'info',
@@ -689,146 +946,205 @@ export async function stepDiscoveryScan(
         }
       }
 
-      // Process extracted server candidates
+      // Queue extracted candidates into persistent pending_signals and drain within budget
       for (const sig of extractedCandidates) {
-        const outcome = await processExtractedSignal(
-          store,
-          scan.id,
-          sig,
-          task,
-          matchPool,
-          reachabilityCache,
-          settings.request_timeout_ms
-        );
-        if (outcome.action === 'created') candidatesFound += 1;
-        else if (outcome.action === 'updated') candidatesUpdated += 1;
-        else duplicatesSkipped += 1;
+        cursor.pending_signals!.push({
+          signal: sig,
+          source_id: task.source_id,
+          source_name: task.source_name,
+          reliability_score: task.reliability_score,
+        });
       }
 
-      await store.appendScanLog({
+      logsBuffer.push({
         scan_id: scan.id,
         source_id: task.source_id,
         level: 'info',
         url: fetchRes.finalUrl,
         message: `Sayfa işlendi (${task.source_name}): ${extractedCandidates.length} aday sinyali, ${detailLinks.length} detay bağlantısı.`,
       });
+
+      const okDrain = await drainPendingSignals();
+      if (!okDrain) break;
     }
-
-    const nextCursor: ScanCursorState = {
-      queue: cursor.queue,
-      visited_urls: [...visitedSet].slice(-250),
-      touched_source_ids: [...touchedSourceSet],
-      failed_source_ids: [...failedSourceSet],
-    };
-
-    const elapsedChunk = Date.now() - chunkStartMs;
-    const totalDuration = scan.duration_ms + elapsedChunk;
-    const totalPages = scan.pages_checked + pagesProcessed;
-    const isFinished = nextCursor.queue.length === 0;
-
-    const summaryText = isFinished
-      ? `Tarama tamamlandı: ${touchedSourceSet.size} kaynak, ${totalPages} sayfa tarandı; ${candidatesFound} yeni aday, ${candidatesUpdated} güncelleme, ${duplicatesSkipped} mükerrer/bastırılmış atlandı.`
-      : `Adım tamamlandı (${totalPages} sayfa işlendi, kuyrukta ${nextCursor.queue.length} sayfa kaldı).`;
-
-    const updatedScan = (await store.updateScan(scan.id, {
-      status: isFinished ? 'completed' : 'paused',
-      cursor_state: nextCursor,
-      completed_at: isFinished ? new Date().toISOString() : null,
-      duration_ms: totalDuration,
-      sources_checked: touchedSourceSet.size,
-      pages_checked: totalPages,
-      candidates_found: candidatesFound,
-      candidates_updated: candidatesUpdated,
-      duplicates_skipped: duplicatesSkipped,
-      new_sources_discovered: newSourcesDiscovered,
-      errors_count: errorsCount,
-      summary: summaryText,
-      notification_read: !isFinished,
-    }))!;
-
-    if (isFinished) {
-      await store.appendScanLog({
-        scan_id: scan.id,
-        level: 'info',
-        message: summaryText,
-      });
-    }
-
-    return { scan: updatedScan, message: summaryText };
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'Tarama sırasında beklenmeyen hata oluştu.';
-    await store.appendScanLog({
+    const errMsg = err instanceof Error ? err.message : 'Beklenmeyen hata.';
+    errorsCount += 1;
+    pausedReason = `Tarama güvenli şekilde duraklatıldı (${errMsg}); kaldığı yerden devam ettirilebilir.`;
+    logsBuffer.push({
       scan_id: scan.id,
-      level: 'error',
-      message: errMsg,
+      level: 'warn',
+      message: pausedReason,
     });
-    const failedScan = (await store.updateScan(scan.id, {
-      status: 'failed',
-      completed_at: new Date().toISOString(),
-      duration_ms: scan.duration_ms + (Date.now() - chunkStartMs),
-      errors_count: errorsCount + 1,
-      summary: `Tarama hata ile durdu: ${errMsg}`,
-      notification_read: false,
-    }))!;
-    return { scan: failedScan, message: failedScan.summary || errMsg };
   }
+
+  // Persist robots_cache cleanly into cursor_state (capped at 25 origins)
+  const serializedRobots: Record<string, string[]> = {};
+  for (const [origin, policy] of [...robotsCache.entries()].slice(-25)) {
+    serializedRobots[origin] = policy.disallowedPrefixes;
+  }
+
+  const nextCursor: ScanCursorState = {
+    queue: cursor.queue,
+    pending_signals: cursor.pending_signals || [],
+    visited_urls: [...visitedSet].slice(-250),
+    touched_source_ids: [...touchedSourceSet],
+    failed_source_ids: [...failedSourceSet],
+    robots_cache: serializedRobots,
+  };
+
+  // Flush deferred source health updates using reserved finalize budget
+  for (const [sourceId, patch] of deferredSourceUpdates.entries()) {
+    if (budget.remainingTotal <= 2) break;
+    try {
+      await store.updateSource(sourceId, patch);
+      budget.record(1);
+    } catch {
+      // ignore non-fatal source stat update error during finalize
+    }
+  }
+
+  const totalPages = scan.pages_checked + pagesProcessed;
+  const elapsedChunk = Date.now() - chunkStartMs;
+  const totalDuration = scan.duration_ms + elapsedChunk;
+  const remainingQueue = nextCursor.queue.length;
+  const remainingSignals = nextCursor.pending_signals?.length || 0;
+  const isFinished = remainingQueue === 0 && remainingSignals === 0 && !pausedReason;
+
+  const summaryText = isFinished
+    ? `Tarama tamamlandı: ${touchedSourceSet.size} kaynak, ${totalPages} sayfa işlendi; ${candidatesFound} yeni aday, ${candidatesUpdated} güncelleme, ${duplicatesSkipped} mükerrer/bastırılmış atlandı.`
+    : pausedReason
+      ? `${pausedReason} (${totalPages} sayfa işlendi, ${remainingQueue} sayfa ve ${remainingSignals} aday sinyali kuyrukta).`
+      : `Parça tamamlandı (${totalPages} sayfa işlendi; kuyrukta ${remainingQueue} sayfa, ${remainingSignals} aday sinyali bekliyor).`;
+
+  if (isFinished) {
+    logsBuffer.push({
+      scan_id: scan.id,
+      level: 'info',
+      message: summaryText,
+    });
+  }
+
+  // Single batched log insert (1 DB request instead of N!)
+  if (logsBuffer.length > 0 && budget.remainingTotal >= 2) {
+    try {
+      await store.appendScanLogs(logsBuffer.slice(0, 30));
+      budget.record(1);
+    } catch {
+      // never block updateScan if log flush fails
+    }
+  }
+
+  const updatedScan = (await store.updateScan(scan.id, {
+    status: isFinished ? 'completed' : 'paused',
+    cursor_state: nextCursor,
+    completed_at: isFinished ? new Date().toISOString() : null,
+    duration_ms: totalDuration,
+    sources_checked: touchedSourceSet.size,
+    pages_checked: totalPages,
+    candidates_found: candidatesFound,
+    candidates_updated: candidatesUpdated,
+    duplicates_skipped: duplicatesSkipped,
+    new_sources_discovered: newSourcesDiscovered,
+    errors_count: errorsCount,
+    summary: summaryText,
+    notification_read: !isFinished,
+  }))!;
+  budget.record(1);
+
+  return {
+    scan: updatedScan,
+    message: summaryText,
+    subrequestsUsed: budget.spent,
+  };
 }
 
 export async function runCronDiscoveryScan(
   store: DiscoveryStore
-): Promise<{ skipped?: boolean; reason?: string; scan?: DiscoveryScan }> {
+): Promise<{ skipped?: boolean; reason?: string; scan?: DiscoveryScan; subrequestsUsed?: number }> {
+  const budget = new SubrequestBudget(0);
   const readiness = await store.checkSchemaReady();
+  budget.record(1);
   if (!readiness.ready) {
-    return { skipped: true, reason: readiness.diagnostic || 'Keşif tabloları hazır değil.' };
+    return {
+      skipped: true,
+      reason: readiness.diagnostic || 'Keşif tabloları hazır değil.',
+      subrequestsUsed: budget.spent,
+    };
   }
 
   const settings = await store.getSettings();
+  budget.record(1);
   if (!settings.cron_enabled) {
-    return { skipped: true, reason: 'Otomatik günlük tarama (Cron) ayarlardan devre dışı bırakılmış.' };
+    return {
+      skipped: true,
+      reason: 'Otomatik günlük tarama (Cron) ayarlardan devre dışı bırakılmış.',
+      subrequestsUsed: budget.spent,
+    };
   }
 
-  // If a paused scan remains from an earlier run, resume it; otherwise start a fresh cron scan
+  // Resume any paused scan first so multi-chunk scans complete cleanly across invocations
   const recent = await store.listScans(5);
-  const paused = recent.find((s) => s.status === 'paused' && s.cursor_state.queue.length > 0);
+  budget.record(1);
+  const paused = recent.find(
+    (s) =>
+      s.status === 'paused' &&
+      ((s.cursor_state.queue?.length || 0) > 0 ||
+        (s.cursor_state.pending_signals?.length || 0) > 0)
+  );
+
   const result = await startDiscoveryScan(store, {
     scanType: paused ? 'resume' : 'cron',
     triggerSource: 'cloudflare_cron',
     resumeScanId: paused?.id,
+    initialSpentSubrequests: budget.spent,
   });
 
   if (result.conflict) {
-    return { skipped: true, reason: result.message, scan: result.scan };
+    return {
+      skipped: true,
+      reason: result.message,
+      scan: result.scan,
+      subrequestsUsed: result.subrequestsUsed,
+    };
   }
-  return { scan: result.scan };
+  return { scan: result.scan, subrequestsUsed: result.subrequestsUsed };
 }
 
 export async function recheckSingleCandidate(
   store: DiscoveryStore,
   candidateId: number
 ): Promise<{ candidate: DiscoveryCandidate; checkedUrls: string[]; notes: string }> {
+  const budget = new SubrequestBudget(2, 30, 3);
   const existing = await store.getCandidateWithSources(candidateId);
+  budget.record(2);
   if (!existing) {
     throw new Error('Keşif adayı bulunamadı.');
   }
 
   const settings = await store.getSettings();
+  budget.record(1);
   const urlsToTry: string[] = [];
   if (existing.promotion_url) urlsToTry.push(existing.promotion_url);
   for (const s of existing.sources || []) {
     if (s.source_url && !urlsToTry.includes(s.source_url)) {
       urlsToTry.push(s.source_url);
     }
-    if (urlsToTry.length >= 3) break;
+    if (urlsToTry.length >= 2) break;
   }
 
   let latestSignal: ExtractedCandidateSignal | null = null;
   const checkedUrls: string[] = [];
 
   for (const url of urlsToTry) {
+    if (!budget.canSpendWork(2)) break;
     const valid = validateExternalCrawlUrl(url);
     if (!valid.ok) continue;
     checkedUrls.push(url);
-    const res = await safeFetchExternal(url, { timeoutMs: settings.request_timeout_ms });
+    const res = await safeFetchExternal(url, {
+      timeoutMs: settings.request_timeout_ms,
+      onSubrequest: () => budget.trySpendWork(1),
+    });
     if (!res.ok) continue;
     const sig = extractCandidateFromDetailHtml(res.body, res.finalUrl);
     if (sig) {
@@ -838,7 +1154,9 @@ export async function recheckSingleCandidate(
   }
 
   const targetWebsite = latestSignal?.website_url || existing.website_url;
-  const websiteReachable = await verifyWebsiteReachability(targetWebsite, 3500);
+  const websiteReachable = budget.canSpendWork(2)
+    ? await verifyWebsiteReachability(targetWebsite, 3000, () => budget.trySpendWork(1))
+    : false;
 
   let conflicts = [...existing.conflicts];
   let nextTags = [...existing.server_tags];

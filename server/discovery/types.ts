@@ -114,11 +114,20 @@ export interface ScanCursorTask {
   query?: string;
 }
 
+export interface PendingSignalTask {
+  signal: ExtractedCandidateSignal;
+  source_id: number | null;
+  source_name: string;
+  reliability_score: number;
+}
+
 export interface ScanCursorState {
   queue: ScanCursorTask[];
+  pending_signals?: PendingSignalTask[];
   visited_urls: string[];
   touched_source_ids: number[];
   failed_source_ids: number[];
+  robots_cache?: Record<string, string[]>;
   pending_before_scan?: number;
 }
 
@@ -251,6 +260,7 @@ export interface DiscoveryStore {
   findCandidateMatchPool(): Promise<{
     candidates: DiscoveryCandidate[];
     publishedServers: Array<{ id: number; name: string; slug: string; website_url: string; discord_url: string }>;
+    existingSourceUrlsByCandidate: Record<number, string[]>;
   }>;
   createCandidate(
     data: Omit<DiscoveryCandidate, 'id' | 'created_at' | 'updated_at' | 'sources' | 'published_server_slug'>
@@ -309,5 +319,15 @@ export interface DiscoveryStore {
     message: string;
     details?: Record<string, unknown>;
   }): Promise<void>;
+  appendScanLogs(
+    entries: Array<{
+      scan_id: number;
+      source_id?: number | null;
+      level: 'info' | 'warn' | 'error';
+      url?: string | null;
+      message: string;
+      details?: Record<string, unknown>;
+    }>
+  ): Promise<void>;
   listScanLogs(scanId: number, limit?: number): Promise<DiscoveryScanLog[]>;
 }

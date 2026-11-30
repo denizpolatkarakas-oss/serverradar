@@ -611,7 +611,7 @@ function seedInitialData(): void {
       INSERT INTO discovery_settings (
         id, cron_enabled, cron_schedule, max_sources_per_scan, max_pages_per_source,
         max_pages_per_chunk, request_timeout_ms, per_domain_delay_ms, discover_new_sources, search_patterns
-      ) VALUES (1, 1, '0 3 * * *', 6, 8, 6, 6000, 450, 1, ?)
+      ) VALUES (1, 1, '0 3 * * *', 6, 8, 2, 6000, 450, 1, ?)
     `).run(
       JSON.stringify([
         'Metin2 yeni server açılış',

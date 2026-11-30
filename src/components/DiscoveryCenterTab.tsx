@@ -7,6 +7,7 @@ import {
   Eye,
   FileText,
   Globe,
+  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -18,7 +19,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, formatDateTimeTr } from '../lib/api.ts';
 import type {
@@ -123,6 +124,7 @@ export function DiscoveryCenterTab({
   // Active scan loop state
   const [scanBusy, setScanBusy] = useState(false);
   const [activeScan, setActiveScan] = useState<DiscoveryScan | null>(null);
+  const pauseRequestedRef = useRef(false);
 
   // Candidate detail modal
   const [selectedCandidate, setSelectedCandidate] = useState<DiscoveryCandidate | null>(null);
@@ -198,8 +200,13 @@ export function DiscoveryCenterTab({
       setScans(scanRes.scans);
 
       const runningOrPaused =
-        scanRes.scans.find((s) => s.status === 'running' || (s.status === 'paused' && s.cursor_state?.queue?.length > 0)) ||
-        null;
+        scanRes.scans.find(
+          (s) =>
+            s.status === 'running' ||
+            (s.status === 'paused' &&
+              ((s.cursor_state?.queue?.length || 0) > 0 ||
+                (s.cursor_state?.pending_signals?.length || 0) > 0))
+        ) || null;
       setActiveScan(runningOrPaused);
     } catch (err) {
       setBannerMsg({
@@ -218,13 +225,16 @@ export function DiscoveryCenterTab({
   const runChunkLoop = async (initialScan: DiscoveryScan, autoContinue = true) => {
     let current = initialScan;
     setActiveScan(current);
+    pauseRequestedRef.current = false;
     let safetySteps = 0;
 
     while (
       autoContinue &&
+      !pauseRequestedRef.current &&
       current.status === 'paused' &&
-      (current.cursor_state?.queue?.length || 0) > 0 &&
-      safetySteps < 15
+      ((current.cursor_state?.queue?.length || 0) > 0 ||
+        (current.cursor_state?.pending_signals?.length || 0) > 0) &&
+      safetySteps < 30
     ) {
       safetySteps += 1;
       const stepRes = await apiRequest<{ scan: DiscoveryScan; message: string }>(
@@ -244,6 +254,7 @@ export function DiscoveryCenterTab({
   ) => {
     setScanBusy(true);
     setBannerMsg(null);
+    pauseRequestedRef.current = false;
     try {
       const res = await apiRequest<{ scan: DiscoveryScan; message: string }>(
         '/api/admin/discovery/scans',
@@ -888,26 +899,44 @@ export function DiscoveryCenterTab({
               <RefreshCw className={`w-3.5 h-3.5 ${scanBusy ? 'animate-spin' : ''}`} />
               <span>
                 {scanBusy
-                  ? 'Gerçek internet kaynakları taranıyor...'
+                  ? 'Parçalı keşif taraması çalışıyor (her adım Worker subrequest bütçesiyle korunur)...'
                   : `Duraklatılmış Tarama (#${activeScan?.id})`}
               </span>
             </div>
             {activeScan && (
               <div className="text-xs text-[#9A958C] font-mono-tabular">
                 {activeScan.pages_checked} sayfa işlendi • {activeScan.candidates_found} yeni aday •{' '}
-                {activeScan.cursor_state?.queue?.length || 0} sayfa kuyrukta bekliyor
+                {activeScan.candidates_updated} güncelleme •{' '}
+                {activeScan.cursor_state?.queue?.length || 0} sayfa kuyrukta
+                {(activeScan.cursor_state?.pending_signals?.length || 0) > 0
+                  ? ` • ${activeScan.cursor_state?.pending_signals?.length} aday sinyali sırada`
+                  : ''}
               </div>
             )}
           </div>
-          {!scanBusy && activeScan && activeScan.status === 'paused' && (
+          {scanBusy ? (
             <button
               type="button"
-              onClick={() => handleStartScan('resume', undefined, activeScan.id)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+              onClick={() => {
+                pauseRequestedRef.current = true;
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-semibold cursor-pointer"
             >
-              <Play className="w-3.5 h-3.5" />
-              <span>Taramayı Sürdür</span>
+              <Pause className="w-3.5 h-3.5" />
+              <span>Bu Adımdan Sonra Duraklat</span>
             </button>
+          ) : (
+            activeScan &&
+            activeScan.status === 'paused' && (
+              <button
+                type="button"
+                onClick={() => handleStartScan('resume', undefined, activeScan.id)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Taramayı Sürdür</span>
+              </button>
+            )
           )}
         </div>
       )}
@@ -1355,16 +1384,18 @@ export function DiscoveryCenterTab({
                         </td>
                         <td className="py-3 px-4 align-top text-right">
                           <div className="inline-flex gap-1.5">
-                            {sc.status === 'paused' && (sc.cursor_state?.queue?.length || 0) > 0 && (
-                              <button
-                                type="button"
-                                disabled={scanBusy}
-                                onClick={() => handleStartScan('resume', undefined, sc.id)}
-                                className="px-2.5 py-1.5 rounded bg-[#D4AF37] text-[#08090D] font-semibold cursor-pointer"
-                              >
-                                Devam Et
-                              </button>
-                            )}
+                            {sc.status === 'paused' &&
+                              ((sc.cursor_state?.queue?.length || 0) > 0 ||
+                                (sc.cursor_state?.pending_signals?.length || 0) > 0) && (
+                                <button
+                                  type="button"
+                                  disabled={scanBusy}
+                                  onClick={() => handleStartScan('resume', undefined, sc.id)}
+                                  className="px-2.5 py-1.5 rounded bg-[#D4AF37] text-[#08090D] font-semibold cursor-pointer"
+                                >
+                                  Devam Et
+                                </button>
+                              )}
                             <button
                               type="button"
                               onClick={() => handleOpenScanLogs(sc)}
@@ -1458,12 +1489,12 @@ export function DiscoveryCenterTab({
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#9A958C] mb-1">Max Sayfa / Adım</label>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Max Sayfa / Adım (Worker Güvenli)</label>
                 <input
                   type="number"
                   min={1}
-                  max={10}
-                  value={settingsDraft.max_pages_per_chunk ?? 6}
+                  max={3}
+                  value={Math.min(3, settingsDraft.max_pages_per_chunk ?? 2)}
                   onChange={(e) =>
                     setSettingsDraft((p) => ({ ...p, max_pages_per_chunk: Number(e.target.value) }))
                   }

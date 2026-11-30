@@ -149,7 +149,7 @@ function mapSettings(row: Record<string, unknown>): DiscoverySettings {
     cron_schedule: String(row.cron_schedule || '0 3 * * *'),
     max_sources_per_scan: Number(row.max_sources_per_scan ?? 6),
     max_pages_per_source: Number(row.max_pages_per_source ?? 8),
-    max_pages_per_chunk: Number(row.max_pages_per_chunk ?? 6),
+    max_pages_per_chunk: Number(row.max_pages_per_chunk ?? 2),
     request_timeout_ms: Number(row.request_timeout_ms ?? 6000),
     per_domain_delay_ms: Number(row.per_domain_delay_ms ?? 450),
     discover_new_sources: Boolean(row.discover_new_sources ?? true),
@@ -386,9 +386,19 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
       const sRows = db
         .prepare('SELECT id, name, slug, website_url, discord_url FROM servers LIMIT 500')
         .all() as Array<{ id: number; name: string; slug: string; website_url: string; discord_url: string }>;
+      const csRows = db
+        .prepare('SELECT candidate_id, source_url FROM discovery_candidate_sources LIMIT 2000')
+        .all() as Array<{ candidate_id: number; source_url: string }>;
+      const existingSourceUrlsByCandidate: Record<number, string[]> = {};
+      for (const cs of csRows) {
+        const cid = Number(cs.candidate_id);
+        if (!existingSourceUrlsByCandidate[cid]) existingSourceUrlsByCandidate[cid] = [];
+        existingSourceUrlsByCandidate[cid].push(String(cs.source_url));
+      }
       return {
         candidates: cRows.map(mapCandidate),
         publishedServers: sRows,
+        existingSourceUrlsByCandidate,
       };
     },
 
@@ -616,7 +626,7 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
       return { serverId, slug: uniqueSlug };
     },
 
-    async getActiveRunningScan(staleAfterMs = 5 * 60 * 1000) {
+    async getActiveRunningScan(staleAfterMs = 60 * 1000) {
       const row = db
         .prepare("SELECT * FROM discovery_scans WHERE status = 'running' ORDER BY id DESC LIMIT 1")
         .get() as Record<string, unknown> | undefined;
@@ -626,7 +636,7 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
       if (ageMs > staleAfterMs) {
         db.prepare(
           "UPDATE discovery_scans SET status = 'paused', summary = ?, updated_at = datetime('now') WHERE id = ?"
-        ).run('Önceki tarama zaman aşımına uğradı; devam ettirilebilir.', scan.id);
+        ).run('Önceki tarama kesintiye uğradığı için duraklatıldı; kaldığı yerden devam ettirilebilir.', scan.id);
         return null;
       }
       return scan;
@@ -708,6 +718,24 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         input.message.slice(0, 500),
         JSON.stringify(input.details ?? {})
       );
+    },
+
+    async appendScanLogs(entries) {
+      if (entries.length === 0) return;
+      const stmt = db.prepare(`
+        INSERT INTO discovery_scan_logs (scan_id, source_id, level, url, message, details)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      for (const input of entries) {
+        stmt.run(
+          input.scan_id,
+          input.source_id ?? null,
+          input.level,
+          input.url ?? null,
+          input.message.slice(0, 500),
+          JSON.stringify(input.details ?? {})
+        );
+      }
     },
 
     async listScanLogs(scanId, limit = 100) {
