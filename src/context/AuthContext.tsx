@@ -1,5 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiRequest, setAuthToken } from '../lib/api.ts';
+import {
+  ApiError,
+  apiRequest,
+  getAuthToken,
+  setAuthToken,
+  setUnauthorizedHandler,
+} from '../lib/api.ts';
 import type { UserProfile } from '../types/index.ts';
 
 interface BootstrapStatus {
@@ -50,13 +56,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setBootstrapStatus(status);
     } catch {
       // Keep default state on transient failure
-    } finally {
-      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    refreshBootstrap();
+    setUnauthorizedHandler(() => {
+      setAuthToken(null);
+      setUser(null);
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+
+    const initializeAuth = async () => {
+      try {
+        const token = getAuthToken();
+        const mePromise = token
+          ? apiRequest<{ user: UserProfile }>('/api/auth/me')
+              .then((res) => {
+                if (active) setUser(res.user);
+              })
+              .catch((err) => {
+                if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+                  setAuthToken(null);
+                  if (active) setUser(null);
+                }
+              })
+          : Promise.resolve();
+
+        await Promise.all([refreshBootstrap(), mePromise]);
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    initializeAuth();
+    return () => {
+      active = false;
+    };
   }, [refreshBootstrap]);
 
   const login = useCallback(async (email: string, password: string) => {

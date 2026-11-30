@@ -59,8 +59,9 @@ export function createApiApp(
     c.set('runtime', runtime);
 
     const header = c.req.header('authorization');
-    if (runtime.store && header && header.startsWith('Bearer ')) {
-      const token = header.slice(7).trim();
+    const bearerMatch = header?.match(/^Bearer\s+(.+)$/i);
+    if (runtime.store && bearerMatch?.[1]) {
+      const token = bearerMatch[1].trim();
       const payload = verifyToken(token, runtime.sessionSecret);
       if (payload) {
         try {

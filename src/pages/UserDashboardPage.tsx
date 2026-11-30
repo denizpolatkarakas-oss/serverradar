@@ -21,11 +21,23 @@ import type {
 type UserTab = 'submissions' | 'submit' | 'campaigns' | 'profile';
 
 export function UserDashboardPage() {
-  const { user, logout, updateLocalUser } = useAuth();
+  const { user, loading: authLoading, logout, updateLocalUser } = useAuth();
   const { search, navigate, setSeoMeta } = useRouter();
   const initialTab = (new URLSearchParams(search).get('tab') as UserTab) || 'submissions';
 
   const [tab, setTab] = useState<UserTab>(initialTab);
+
+  useEffect(() => {
+    const nextTab = new URLSearchParams(search).get('tab');
+    if (
+      nextTab === 'submissions' ||
+      nextTab === 'submit' ||
+      nextTab === 'campaigns' ||
+      nextTab === 'profile'
+    ) {
+      setTab(nextTab);
+    }
+  }, [search]);
   const [submissions, setSubmissions] = useState<ServerSubmission[]>([]);
   const [campaigns, setCampaigns] = useState<AdvertisingCampaign[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
@@ -65,13 +77,13 @@ export function UserDashboardPage() {
   }, [setSeoMeta]);
 
   useEffect(() => {
-    if (!user) {
+    if (!authLoading && !user) {
       navigate('/giris');
-    } else {
+    } else if (user) {
       setProfName(user.full_name);
       setProfDiscord(user.discord_tag || '');
     }
-  }, [user, navigate]);
+  }, [authLoading, user, navigate]);
 
   const loadDashboardData = useCallback(async () => {
     if (!user) return;
@@ -88,19 +100,32 @@ export function UserDashboardPage() {
       setCampaigns(campRes.campaigns);
       setPayments(campRes.payments);
       setCategories(catRes.categories);
-      if (catRes.categories.length > 0 && !srvType) {
-        setSrvType(catRes.categories[0].name);
+      if (catRes.categories.length > 0) {
+        setSrvType((prev) => prev || catRes.categories[0].name);
       }
-    } catch {
-      // Errors handled silently in UI
+    } catch (err) {
+      setSrvMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Panel verileri yüklenemedi.',
+      });
     } finally {
       setLoading(false);
     }
-  }, [user, srvType]);
+  }, [user]);
 
   useEffect(() => {
     loadDashboardData();
   }, [loadDashboardData]);
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#08090D] py-20 px-4">
+        <div className="max-w-4xl mx-auto rounded-xl bg-[#101218] border border-white/[0.08] p-10 text-center text-sm text-[#9A958C]">
+          Oturum doğrulanıyor...
+        </div>
+      </div>
+    );
+  }
 
   if (!user) return null;
 

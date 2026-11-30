@@ -2,12 +2,33 @@ import crypto from 'node:crypto';
 
 let ephemeralSessionSecret: string | null = null;
 
+export function resolveSessionSecret(
+  explicitSecret?: string,
+  fallbackMaterial?: string
+): string | undefined {
+  const override = explicitSecret?.trim();
+  if (override && override.length >= 16) return override;
+  const material = fallbackMaterial?.trim();
+  if (material && material.length >= 16) {
+    return crypto
+      .createHmac('sha256', 'serverradar-session-signing-v1')
+      .update(material)
+      .digest('hex');
+  }
+  return undefined;
+}
+
 function getSessionSecret(secretOverride?: string): string {
   const override = secretOverride?.trim();
   if (override && override.length >= 16) return override;
-  const configured =
-    typeof process !== 'undefined' ? process.env?.SESSION_SECRET?.trim() : undefined;
-  if (configured && configured.length >= 16) return configured;
+
+  const procEnv = typeof process !== 'undefined' ? process.env : undefined;
+  const resolvedFromProc = resolveSessionSecret(
+    procEnv?.SESSION_SECRET,
+    procEnv?.SUPABASE_SECRET_KEY
+  );
+  if (resolvedFromProc) return resolvedFromProc;
+
   if (!ephemeralSessionSecret) {
     ephemeralSessionSecret = crypto.randomBytes(32).toString('hex');
   }

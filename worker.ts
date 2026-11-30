@@ -1,5 +1,6 @@
 import type { ExecutionContext } from 'hono';
 import { createApiApp } from './server/api.ts';
+import { resolveSessionSecret } from './server/auth.ts';
 import { createSupabaseStore } from './server/store-supabase.ts';
 import { isSupabaseConfigured, type SupabaseRuntimeEnv } from './server/supabase.ts';
 
@@ -40,7 +41,10 @@ const apiApp = createApiApp((c) => {
   return {
     store: configured ? createSupabaseStore(() => supabaseEnv) : null,
     supabaseConfigured: configured,
-    sessionSecret: readEnvValue(env, 'SESSION_SECRET'),
+    sessionSecret: resolveSessionSecret(
+      readEnvValue(env, 'SESSION_SECRET'),
+      supabaseEnv.SUPABASE_SECRET_KEY
+    ),
     adminPasscode: readEnvValue(env, 'ADMIN_PASSCODE'),
     isProduction: readEnvValue(env, 'NODE_ENV') !== 'development',
     clientIp,

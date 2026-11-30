@@ -50,7 +50,7 @@ type AdminTab =
   | 'community';
 
 export function AdminDashboardPage() {
-  const { user, logout, bootstrapStatus } = useAuth();
+  const { user, loading: authLoading, logout, bootstrapStatus } = useAuth();
   const { navigate, setSeoMeta } = useRouter();
   const [tab, setTab] = useState<AdminTab>('analytics');
   const [loading, setLoading] = useState(true);
@@ -163,6 +163,16 @@ export function AdminDashboardPage() {
   useEffect(() => {
     loadAllAdminData();
   }, [loadAllAdminData]);
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#08090D] py-20 px-4">
+        <div className="max-w-md mx-auto rounded-xl bg-[#101218] border border-white/[0.08] p-8 text-center text-sm text-[#9A958C]">
+          Oturum doğrulanıyor...
+        </div>
+      </div>
+    );
+  }
 
   if (!user || user.role !== 'admin') {
     return (

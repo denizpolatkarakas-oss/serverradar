@@ -3,6 +3,7 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './server/api.ts';
+import { resolveSessionSecret } from './server/auth.ts';
 import { getStore } from './server/store.ts';
 import { isSupabaseConfigured } from './server/supabase.ts';
 
@@ -20,7 +21,10 @@ const apiApp = createApiApp((c) => {
   return {
     store,
     supabaseConfigured: isSupabaseConfigured(),
-    sessionSecret: process.env.SESSION_SECRET?.trim(),
+    sessionSecret: resolveSessionSecret(
+      process.env.SESSION_SECRET,
+      process.env.SUPABASE_SECRET_KEY
+    ),
     adminPasscode: process.env.ADMIN_PASSCODE?.trim(),
     isProduction,
     clientIp,

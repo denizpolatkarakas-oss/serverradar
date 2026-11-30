@@ -1,11 +1,51 @@
+const AUTH_TOKEN_STORAGE_KEY = 'serverradar_auth_token';
+
 let inMemoryToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
 
 export function setAuthToken(token: string | null): void {
-  inMemoryToken = token;
+  const clean = token && token.trim() ? token.trim() : null;
+  inMemoryToken = clean;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (clean) {
+        window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, clean);
+      } else {
+        window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
 }
 
 export function getAuthToken(): string | null {
-  return inMemoryToken;
+  if (inMemoryToken) return inMemoryToken;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const stored = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+      if (stored && stored.trim()) {
+        inMemoryToken = stored.trim();
+        return inMemoryToken;
+      }
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
+  return null;
 }
 
 export async function apiRequest<T>(
@@ -16,8 +56,9 @@ export async function apiRequest<T>(
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  const token = getAuthToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
 
   const res = await fetch(url, {
@@ -27,11 +68,14 @@ export async function apiRequest<T>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && token && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     const errMsg =
       typeof data?.error === 'string'
         ? data.error
         : `İstek başarısız oldu (${res.status}).`;
-    throw new Error(errMsg);
+    throw new ApiError(errMsg, res.status);
   }
   return data as T;
 }

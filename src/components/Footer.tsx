@@ -1,7 +1,9 @@
+import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 
 export function Footer() {
   const { navigate } = useRouter();
+  const { user } = useAuth();
 
   return (
     <footer className="bg-[#06070A] border-t border-white/[0.07] text-[#9A958C]">
@@ -52,7 +54,7 @@ export function Footer() {
               <li>
                 <button
                   type="button"
-                  onClick={() => navigate('/giris')}
+                  onClick={() => navigate(user ? '/panel?tab=submit' : '/giris')}
                   className="hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   Sunucu Ekle
