@@ -1,0 +1,1287 @@
+import crypto from 'node:crypto';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
+import {
+  hashPassword,
+  hashVisitorIdentifier,
+  sanitizeSafeUrl,
+  signToken,
+  verifyPassword,
+  verifyToken,
+} from './auth.ts';
+import type { AuthUserRecord, DataStore } from './store-types.ts';
+
+export interface ApiRuntimeContext {
+  store: DataStore | null;
+  supabaseConfigured: boolean;
+  sessionSecret?: string;
+  adminPasscode?: string;
+  isProduction: boolean;
+  clientIp: string;
+}
+
+type HonoVariables = {
+  runtime: ApiRuntimeContext;
+  user?: AuthUserRecord;
+};
+
+type ApiAppEnv = {
+  Variables: HonoVariables;
+};
+
+function sanitizeErrorMessage(err: unknown): string {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  return rawMsg
+    .replace(/https?:\/\/[^\s'"]+/gi, '[URL]')
+    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/g, '[KEY]');
+}
+
+async function readBody(c: Context<ApiAppEnv>): Promise<Record<string, unknown>> {
+  try {
+    const text = await c.req.text();
+    if (!text.trim()) return {};
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function createApiApp(
+  resolveContext: (c: Context) => ApiRuntimeContext
+): Hono<ApiAppEnv> {
+  const app = new Hono<ApiAppEnv>();
+
+  // Track vote cooldowns in memory per visitor hash + server id
+  const voteCooldowns = new Map<string, number>();
+
+  app.use('/api/*', async (c, next) => {
+    const runtime = resolveContext(c);
+    c.set('runtime', runtime);
+
+    const header = c.req.header('authorization');
+    if (runtime.store && header && header.startsWith('Bearer ')) {
+      const token = header.slice(7).trim();
+      const payload = verifyToken(token, runtime.sessionSecret);
+      if (payload) {
+        try {
+          const userRow = await runtime.store.findUserById(payload.uid);
+          if (userRow && userRow.status === 'active') {
+            c.set('user', userRow);
+          }
+        } catch (err) {
+          console.error('Oturum kullanıcısı doğrulanamadı:', sanitizeErrorMessage(err));
+        }
+      }
+    }
+
+    await next();
+  });
+
+  const requireStore: MiddlewareHandler<ApiAppEnv> = async (c, next) => {
+    const runtime = c.get('runtime');
+    if (!runtime.store) {
+      return c.json(
+        {
+          error:
+            'Supabase ortam değişkenleri (SUPABASE_URL, SUPABASE_SECRET_KEY) henüz yapılandırılmadı.',
+        },
+        503
+      );
+    }
+    await next();
+  };
+
+  const requireAuth: MiddlewareHandler<ApiAppEnv> = async (c, next) => {
+    const user = c.get('user');
+    if (!user) {
+      return c.json({ error: 'Bu işlem için giriş yapmanız gerekmektedir.' }, 401);
+    }
+    await next();
+  };
+
+  const requireAdmin: MiddlewareHandler<ApiAppEnv> = async (c, next) => {
+    const user = c.get('user');
+    if (!user) {
+      return c.json({ error: 'Yönetici oturumu bulunamadı.' }, 401);
+    }
+    if (user.role !== 'admin') {
+      return c.json({ error: 'Bu alana yalnızca yöneticiler erişebilir.' }, 403);
+    }
+    await next();
+  };
+
+  const getStoreOrThrow = (c: Context<ApiAppEnv>): DataStore => {
+    const store = c.get('runtime').store;
+    if (!store) {
+      throw new Error('Veritabanı bağlantısı yapılandırılmadı.');
+    }
+    return store;
+  };
+
+  // -------------------- HEALTH CHECK --------------------
+
+  app.get('/api/health', async (c) => {
+    const runtime = c.get('runtime');
+    if (!runtime.store) {
+      return c.json(
+        {
+          ok: false,
+          backendMode: 'unconfigured',
+          supabaseConfigured: false,
+          diagnostic: 'SUPABASE_URL ve SUPABASE_SECRET_KEY Worker secrets tanımlı değil.',
+        },
+        503
+      );
+    }
+
+    try {
+      const [adminCount] = await Promise.all([
+        runtime.store.getAdminCount(),
+        runtime.store.listCategories(),
+        runtime.store.listActivePackages(),
+      ]);
+      const envPasscodeSet = Boolean(runtime.adminPasscode?.trim());
+      return c.json({
+        ok: true,
+        backendMode: runtime.store.mode,
+        supabaseConfigured: runtime.supabaseConfigured,
+        needsAdminSetup: adminCount === 0 && !envPasscodeSet,
+      });
+    } catch (err) {
+      const safeMsg = sanitizeErrorMessage(err);
+      console.error('Sağlık kontrolü veritabanı hatası:', safeMsg);
+      return c.json(
+        {
+          ok: false,
+          backendMode: runtime.store.mode,
+          supabaseConfigured: runtime.supabaseConfigured,
+          diagnostic: safeMsg,
+        },
+        503
+      );
+    }
+  });
+
+  // -------------------- AUTH ROUTES --------------------
+
+  app.get('/api/auth/bootstrap-status', requireStore, async (c) => {
+    const runtime = c.get('runtime');
+    const store = getStoreOrThrow(c);
+    const adminCount = await store.getAdminCount();
+    const envPasscodeSet = Boolean(runtime.adminPasscode?.trim());
+    return c.json({
+      needsAdminSetup: adminCount === 0 && !envPasscodeSet,
+      hasAdmin: adminCount > 0 || envPasscodeSet,
+      supabaseConfigured: runtime.supabaseConfigured,
+      backendMode: store.mode,
+    });
+  });
+
+  app.post('/api/auth/bootstrap-admin', requireStore, async (c) => {
+    const runtime = c.get('runtime');
+    const store = getStoreOrThrow(c);
+    const adminCount = await store.getAdminCount();
+    const envPasscodeSet = Boolean(runtime.adminPasscode?.trim());
+    if (adminCount > 0 || envPasscodeSet) {
+      return c.json({ error: 'Yönetici kurulumu zaten tamamlanmış.' }, 403);
+    }
+
+    const body = await readBody(c);
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const cleanUsername = String(body.username || '').trim();
+    const cleanFullName = String(body.full_name || '').trim();
+    const cleanPass = String(body.password || '');
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return c.json({ error: 'Geçerli bir e-posta adresi giriniz.' }, 400);
+    }
+    if (cleanUsername.length < 3 || cleanFullName.length < 2) {
+      return c.json({ error: 'Kullanıcı adı ve ad soyad alanlarını eksiksiz doldurunuz.' }, 400);
+    }
+    if (cleanPass.length < 8) {
+      return c.json({ error: 'Yönetici şifresi en az 8 karakter olmalıdır.' }, 400);
+    }
+
+    const conflict = await store.findUserConflict(cleanEmail, cleanUsername);
+    if (conflict) {
+      return c.json({ error: 'Bu e-posta veya kullanıcı adı zaten kayıtlı.' }, 409);
+    }
+
+    const user = await store.createUser({
+      email: cleanEmail,
+      username: cleanUsername,
+      full_name: cleanFullName,
+      password_hash: hashPassword(cleanPass),
+      role: 'admin',
+    });
+
+    const token = signToken(user.id, user.role, 60 * 60 * 24, runtime.sessionSecret);
+    return c.json({ token, user }, 201);
+  });
+
+  app.post('/api/auth/register', requireStore, async (c) => {
+    const runtime = c.get('runtime');
+    const store = getStoreOrThrow(c);
+    const body = await readBody(c);
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const cleanUsername = String(body.username || '').trim();
+    const cleanFullName = String(body.full_name || '').trim();
+    const cleanPass = String(body.password || '');
+    const cleanDiscord = body.discord_tag ? String(body.discord_tag).trim().slice(0, 48) : null;
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return c.json({ error: 'Geçerli bir e-posta adresi giriniz.' }, 400);
+    }
+    if (
+      cleanUsername.length < 3 ||
+      cleanUsername.length > 24 ||
+      !/^[a-zA-Z0-9_.-]+$/.test(cleanUsername)
+    ) {
+      return c.json(
+        { error: 'Kullanıcı adı 3-24 karakter arasında ve alfanümerik olmalıdır.' },
+        400
+      );
+    }
+    if (cleanFullName.length < 2) {
+      return c.json({ error: 'Ad Soyad alanı en az 2 karakter olmalıdır.' }, 400);
+    }
+    if (cleanPass.length < 8) {
+      return c.json({ error: 'Şifre en az 8 karakter olmalıdır.' }, 400);
+    }
+
+    const conflict = await store.findUserConflict(cleanEmail, cleanUsername);
+    if (conflict) {
+      return c.json({ error: 'Bu e-posta adresi veya kullanıcı adı zaten kullanılıyor.' }, 409);
+    }
+
+    const user = await store.createUser({
+      email: cleanEmail,
+      username: cleanUsername,
+      full_name: cleanFullName,
+      password_hash: hashPassword(cleanPass),
+      role: 'user',
+      discord_tag: cleanDiscord,
+    });
+
+    const token = signToken(user.id, user.role, 60 * 60 * 24, runtime.sessionSecret);
+    return c.json({ token, user }, 201);
+  });
+
+  app.post('/api/auth/login', requireStore, async (c) => {
+    const runtime = c.get('runtime');
+    const store = getStoreOrThrow(c);
+    const body = await readBody(c);
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const cleanPass = String(body.password || '');
+
+    if (!cleanEmail || !cleanPass) {
+      return c.json({ error: 'E-posta ve şifre gereklidir.' }, 400);
+    }
+
+    const row = await store.findUserByEmailWithHash(cleanEmail);
+
+    const envAdminPass = runtime.adminPasscode?.trim();
+    if (envAdminPass && cleanPass === envAdminPass) {
+      if (row && row.role === 'admin') {
+        if (row.status !== 'active') {
+          return c.json({ error: 'Hesabınız askıya alınmıştır.' }, 403);
+        }
+        const { password_hash: _ph, ...safeUser } = row;
+        return c.json({
+          token: signToken(safeUser.id, safeUser.role, 60 * 60 * 24, runtime.sessionSecret),
+          user: safeUser,
+        });
+      }
+      if (!row) {
+        const adminCount = await store.getAdminCount();
+        if (adminCount === 0) {
+          const username = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || 'yonetici';
+          const created = await store.createUser({
+            email: cleanEmail,
+            username,
+            full_name: 'Platform Yöneticisi',
+            password_hash: hashPassword(envAdminPass),
+            role: 'admin',
+          });
+          return c.json({
+            token: signToken(created.id, created.role, 60 * 60 * 24, runtime.sessionSecret),
+            user: created,
+          });
+        }
+      }
+    }
+
+    if (!row || !row.password_hash || !verifyPassword(cleanPass, row.password_hash)) {
+      return c.json({ error: 'E-posta adresi veya şifre hatalı.' }, 401);
+    }
+
+    if (row.status !== 'active') {
+      return c.json(
+        { error: 'Hesabınız askıya alınmıştır. Destek ile iletişime geçiniz.' },
+        403
+      );
+    }
+
+    const { password_hash: _ph, ...safeUser } = row;
+    const token = signToken(safeUser.id, safeUser.role, 60 * 60 * 24, runtime.sessionSecret);
+    return c.json({ token, user: safeUser });
+  });
+
+  app.get('/api/auth/me', requireStore, requireAuth, (c) => {
+    return c.json({ user: c.get('user') });
+  });
+
+  app.patch('/api/auth/profile', requireStore, requireAuth, async (c) => {
+    const store = getStoreOrThrow(c);
+    const userId = c.get('user')!.id;
+    const body = await readBody(c);
+    const cleanFullName = String(body.full_name || '').trim();
+    const cleanDiscord = body.discord_tag ? String(body.discord_tag).trim().slice(0, 48) : null;
+
+    if (cleanFullName.length < 2) {
+      return c.json({ error: 'Ad Soyad en az 2 karakter olmalıdır.' }, 400);
+    }
+
+    let nextPasswordHash: string | undefined;
+    if (body.new_password) {
+      const passStr = String(body.new_password);
+      if (passStr.length < 8) {
+        return c.json({ error: 'Yeni şifre en az 8 karakter olmalıdır.' }, 400);
+      }
+      const storedHash = await store.getUserPasswordHash(userId);
+      if (
+        !body.current_password ||
+        !storedHash ||
+        !verifyPassword(String(body.current_password), storedHash)
+      ) {
+        return c.json({ error: 'Mevcut şifreniz doğrulanamadı.' }, 400);
+      }
+      nextPasswordHash = hashPassword(passStr);
+    }
+
+    const updated = await store.updateUserProfile(userId, {
+      full_name: cleanFullName,
+      discord_tag: cleanDiscord,
+      password_hash: nextPasswordHash,
+    });
+    return c.json({ user: updated });
+  });
+
+  app.post('/api/auth/password-reset-request', requireStore, async (c) => {
+    const runtime = c.get('runtime');
+    const store = getStoreOrThrow(c);
+    const body = await readBody(c);
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    if (!cleanEmail) {
+      return c.json({ error: 'E-posta adresi gereklidir.' }, 400);
+    }
+
+    const user = await store.findUserByEmailWithHash(cleanEmail);
+    if (!user) {
+      return c.json({
+        message: 'Eğer bu e-posta adresine kayıtlı bir hesap varsa sıfırlama kodu oluşturuldu.',
+      });
+    }
+
+    const resetCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const tokenHash = crypto.createHash('sha256').update(resetCode).digest('hex');
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+    await store.createPasswordReset(user.id, tokenHash, expiresAt);
+
+    return c.json({
+      message: 'Şifre sıfırlama kodu oluşturuldu (15 dakika geçerli).',
+      localPreviewCode: !runtime.isProduction ? resetCode : undefined,
+    });
+  });
+
+  app.post('/api/auth/password-reset-confirm', requireStore, async (c) => {
+    const store = getStoreOrThrow(c);
+    const body = await readBody(c);
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const cleanCode = String(body.code || '').trim().toUpperCase();
+    const cleanPass = String(body.new_password || '');
+
+    if (!cleanEmail || !cleanCode || cleanPass.length < 8) {
+      return c.json(
+        { error: 'E-posta, doğrulama kodu ve en az 8 karakterli yeni şifre gereklidir.' },
+        400
+      );
+    }
+
+    const user = await store.findUserByEmailWithHash(cleanEmail);
+    if (!user) {
+      return c.json({ error: 'Geçersiz sıfırlama bilgisi.' }, 400);
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(cleanCode).digest('hex');
+    const resetRow = await store.findLatestPasswordReset(user.id, tokenHash);
+
+    if (!resetRow || resetRow.used || new Date(resetRow.expires_at).getTime() < Date.now()) {
+      return c.json({ error: 'Sıfırlama kodu geçersiz veya süresi dolmuş.' }, 400);
+    }
+
+    await store.completePasswordReset(resetRow.id, user.id, hashPassword(cleanPass));
+    return c.json({
+      message: 'Şifreniz başarıyla güncellendi. Yeni şifrenizle giriş yapabilirsiniz.',
+    });
+  });
+
+  // -------------------- PUBLIC CONTENT & DIRECTORY --------------------
+
+  app.get('/api/home', requireStore, async (c) => {
+    const data = await getStoreOrThrow(c).getHomeData();
+    return c.json(data);
+  });
+
+  app.get('/api/categories', requireStore, async (c) => {
+    const categories = await getStoreOrThrow(c).listCategories();
+    return c.json({ categories });
+  });
+
+  app.get('/api/servers', requireStore, async (c) => {
+    const q = String(c.req.query('q') || '').trim();
+    const type = String(c.req.query('type') || '').trim();
+    const status = String(c.req.query('status') || '').trim();
+    const dateFilter = String(c.req.query('dateFilter') || 'all').trim();
+    const sort = String(c.req.query('sort') || 'featured').trim();
+    const page = Math.max(1, Number(c.req.query('page') || 1));
+    const limit = Math.min(24, Math.max(1, Number(c.req.query('limit') || 9)));
+
+    const result = await getStoreOrThrow(c).listServers({
+      q,
+      type,
+      status,
+      dateFilter,
+      sort,
+      page,
+      limit,
+    });
+    return c.json(result);
+  });
+
+  app.get('/api/servers/:slug', requireStore, async (c) => {
+    const slug = String(c.req.param('slug') || '').trim();
+    const result = await getStoreOrThrow(c).getServerBySlug(slug);
+    if (!result) {
+      return c.json({ error: 'Sunucu bulunamadı.' }, 404);
+    }
+    return c.json(result);
+  });
+
+  app.post('/api/servers/:id/vote', requireStore, async (c) => {
+    const runtime = c.get('runtime');
+    const serverId = Number(c.req.param('id'));
+    if (!Number.isInteger(serverId) || serverId <= 0) {
+      return c.json({ error: 'Geçersiz sunucu kimliği.' }, 400);
+    }
+
+    const visitorHash = hashVisitorIdentifier(
+      runtime.clientIp,
+      String(c.req.header('user-agent') || 'browser')
+    );
+    const key = `${visitorHash}:${String(serverId)}`;
+    const lastVoted = voteCooldowns.get(key) || 0;
+    const cooldownMs = 12 * 60 * 60 * 1000;
+    if (Date.now() - lastVoted < cooldownMs) {
+      return c.json({ error: 'Bu sunucuya son 12 saat içinde zaten oy verdiniz.' }, 429);
+    }
+
+    const result = await getStoreOrThrow(c).voteServer(serverId);
+    if (!result) {
+      return c.json({ error: 'Sunucu bulunamadı.' }, 404);
+    }
+
+    if (voteCooldowns.size > 5000) {
+      voteCooldowns.clear();
+    }
+    voteCooldowns.set(key, Date.now());
+    return c.json({ votes: result.votes, message: 'Oyunuz kaydedildi.' });
+  });
+
+  app.get('/api/packages', requireStore, async (c) => {
+    const packages = await getStoreOrThrow(c).listActivePackages();
+    return c.json({ packages });
+  });
+
+  app.post('/api/contact', requireStore, async (c) => {
+    const body = await readBody(c);
+    const cleanName = String(body.name || '').trim();
+    const cleanEmail = String(body.email || '').trim();
+    const cleanSubject = String(body.subject || '').trim();
+    const cleanMessage = String(body.message || '').trim();
+
+    if (
+      cleanName.length < 2 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) ||
+      cleanMessage.length < 10
+    ) {
+      return c.json(
+        { error: 'Lütfen adınız, geçerli e-posta adresiniz ve mesajınızı eksiksiz doldurun.' },
+        400
+      );
+    }
+
+    await getStoreOrThrow(c).createContactMessage({
+      name: cleanName,
+      email: cleanEmail,
+      subject: cleanSubject || 'Genel İletişim',
+      message: cleanMessage,
+    });
+
+    return c.json(
+      { message: 'Mesajınız başarıyla iletildi. En kısa sürede dönüş yapılacaktır.' },
+      201
+    );
+  });
+
+  // -------------------- ANALYTICS TRACKING --------------------
+
+  app.post('/api/analytics/pageview', requireStore, async (c) => {
+    const runtime = c.get('runtime');
+    const body = await readBody(c);
+    const cleanPath = String(body.path || '/').slice(0, 200);
+    const cleanType = String(body.page_type || 'static').slice(0, 40);
+    const srvId =
+      body.server_id != null &&
+      Number.isInteger(Number(body.server_id)) &&
+      Number(body.server_id) > 0
+        ? Number(body.server_id)
+        : null;
+    const visitorHash = hashVisitorIdentifier(
+      runtime.clientIp,
+      String(c.req.header('user-agent') || 'browser')
+    );
+
+    const ok = await getStoreOrThrow(c).recordPageView({
+      path: cleanPath,
+      page_type: cleanType,
+      server_id: srvId,
+      visitor_hash: visitorHash,
+    });
+
+    if (!ok) {
+      return c.json({ error: 'Sunucu bulunamadı.' }, 404);
+    }
+
+    return c.json({ recorded: true });
+  });
+
+  app.post('/api/analytics/ad-event', requireStore, async (c) => {
+    const runtime = c.get('runtime');
+    const body = await readBody(c);
+    const campId = Number(body.campaign_id);
+    const eventType = body.event_type;
+    if (
+      !Number.isInteger(campId) ||
+      campId <= 0 ||
+      (eventType !== 'impression' && eventType !== 'click')
+    ) {
+      return c.json({ error: 'Geçersiz reklam etkinliği.' }, 400);
+    }
+
+    const visitorHash = hashVisitorIdentifier(
+      runtime.clientIp,
+      String(c.req.header('user-agent') || 'browser')
+    );
+
+    const ok = await getStoreOrThrow(c).recordAdEvent({
+      campaign_id: campId,
+      event_type: eventType,
+      visitor_hash: visitorHash,
+    });
+    if (!ok) {
+      return c.json({ error: 'Kampanya bulunamadı.' }, 404);
+    }
+
+    return c.json({ recorded: true });
+  });
+
+  // -------------------- USER DASHBOARD ROUTES --------------------
+
+  app.get('/api/user/submissions', requireStore, requireAuth, async (c) => {
+    const submissions = await getStoreOrThrow(c).listUserSubmissions(c.get('user')!.id);
+    return c.json({ submissions });
+  });
+
+  app.post('/api/user/submissions', requireStore, requireAuth, async (c) => {
+    const body = await readBody(c);
+    const name = String(body.name || '').trim();
+    const serverType = String(body.server_type || '').trim();
+    const levelRange = String(body.level_range || '1-105').trim();
+    const openingDate = String(body.opening_date || '').trim();
+    const status = (['online', 'upcoming', 'closed'].includes(String(body.status))
+      ? String(body.status)
+      : 'upcoming') as 'online' | 'upcoming' | 'closed';
+    const shortDesc = String(body.short_description || '').trim();
+    const desc = String(body.description || '').trim();
+    const coverImage =
+      sanitizeSafeUrl(String(body.cover_image || ''), true) ||
+      '/src/assets/images/server_cover_dragon_1796015545008.jpg';
+    const logoVariant = String(body.logo_variant || 'dragon').trim();
+    const websiteUrl = sanitizeSafeUrl(String(body.website_url || ''));
+    const discordUrl = sanitizeSafeUrl(String(body.discord_url || ''));
+
+    if (name.length < 3 || !serverType || shortDesc.length < 15 || desc.length < 30 || !openingDate) {
+      return c.json(
+        {
+          error:
+            'Sunucu adı, türü, açılış tarihi, kısa açıklama (min 15) ve detaylı tanıtım (min 30) zorunludur.',
+        },
+        400
+      );
+    }
+    if (!websiteUrl || !discordUrl) {
+      return c.json(
+        {
+          error:
+            'Web sitesi ve Discord davet bağlantıları geçerli https:// veya http:// adresleri olmalıdır.',
+        },
+        400
+      );
+    }
+
+    const rawRates =
+      body.rates && typeof body.rates === 'object' ? (body.rates as Record<string, unknown>) : {};
+    const rates = {
+      exp: String(rawRates.exp || '%100').slice(0, 20),
+      drop: String(rawRates.drop || '%100').slice(0, 20),
+      yang: String(rawRates.yang || '%100').slice(0, 20),
+    };
+
+    const screenshotsInput = Array.isArray(body.screenshots) ? body.screenshots : [];
+    const safeScreenshots = screenshotsInput
+      .map((u: unknown) => sanitizeSafeUrl(String(u || ''), true))
+      .filter((u: string | null): u is string => Boolean(u))
+      .slice(0, 6);
+
+    const rawSocial =
+      body.social_links && typeof body.social_links === 'object'
+        ? (body.social_links as Record<string, unknown>)
+        : {};
+    const socialLinks: Record<string, string> = {};
+    if (rawSocial.youtube) {
+      const yt = sanitizeSafeUrl(String(rawSocial.youtube));
+      if (yt) socialLinks.youtube = yt;
+    }
+    if (rawSocial.instagram) {
+      const ig = sanitizeSafeUrl(String(rawSocial.instagram));
+      if (ig) socialLinks.instagram = ig;
+    }
+
+    const submission = await getStoreOrThrow(c).createUserSubmission(c.get('user')!.id, {
+      name,
+      server_type: serverType,
+      level_range: levelRange,
+      opening_date: openingDate,
+      status,
+      rates,
+      short_description: shortDesc,
+      description: desc,
+      cover_image: coverImage,
+      logo_variant: logoVariant,
+      screenshots: safeScreenshots.length ? safeScreenshots : [coverImage],
+      website_url: websiteUrl,
+      discord_url: discordUrl,
+      social_links: socialLinks,
+    });
+
+    return c.json({ submission }, 201);
+  });
+
+  app.put('/api/user/submissions/:id', requireStore, requireAuth, async (c) => {
+    const subId = Number(c.req.param('id'));
+    if (!Number.isInteger(subId) || subId <= 0) {
+      return c.json({ error: 'Geçersiz başvuru kimliği.' }, 400);
+    }
+
+    const body = await readBody(c);
+    const name = body.name !== undefined ? String(body.name).trim() : undefined;
+    const serverType = body.server_type !== undefined ? String(body.server_type).trim() : undefined;
+    const levelRange = body.level_range !== undefined ? String(body.level_range).trim() : undefined;
+    const openingDate = body.opening_date !== undefined ? String(body.opening_date).trim() : undefined;
+    const status = ['online', 'upcoming', 'closed'].includes(String(body.status))
+      ? (String(body.status) as 'online' | 'upcoming' | 'closed')
+      : undefined;
+    const shortDesc =
+      body.short_description !== undefined ? String(body.short_description).trim() : undefined;
+    const desc = body.description !== undefined ? String(body.description).trim() : undefined;
+    const coverImage =
+      body.cover_image !== undefined
+        ? sanitizeSafeUrl(String(body.cover_image), true) || undefined
+        : undefined;
+    const websiteUrl =
+      body.website_url !== undefined ? sanitizeSafeUrl(String(body.website_url)) : undefined;
+    const discordUrl =
+      body.discord_url !== undefined ? sanitizeSafeUrl(String(body.discord_url)) : undefined;
+
+    if (
+      (websiteUrl !== undefined && !websiteUrl) ||
+      (discordUrl !== undefined && !discordUrl) ||
+      (name !== undefined && name.length < 3) ||
+      (shortDesc !== undefined && shortDesc.length < 15) ||
+      (desc !== undefined && desc.length < 30)
+    ) {
+      return c.json(
+        { error: 'Lütfen tüm zorunlu sunucu alanlarını geçerli biçimde doldurun.' },
+        400
+      );
+    }
+
+    const rawRates =
+      body.rates && typeof body.rates === 'object'
+        ? (body.rates as Record<string, unknown>)
+        : undefined;
+    const rates = rawRates
+      ? {
+          exp: String(rawRates.exp || '%100').slice(0, 20),
+          drop: String(rawRates.drop || '%100').slice(0, 20),
+          yang: String(rawRates.yang || '%100').slice(0, 20),
+        }
+      : undefined;
+
+    const updated = await getStoreOrThrow(c).updateUserSubmission(subId, c.get('user')!.id, {
+      name,
+      server_type: serverType,
+      level_range: levelRange,
+      opening_date: openingDate,
+      status,
+      short_description: shortDesc,
+      description: desc,
+      cover_image: coverImage,
+      website_url: websiteUrl ?? undefined,
+      discord_url: discordUrl ?? undefined,
+      rates,
+    });
+
+    if (!updated) {
+      return c.json({ error: 'Başvuru bulunamadı.' }, 404);
+    }
+
+    return c.json({ submission: updated });
+  });
+
+  app.get('/api/user/campaigns', requireStore, requireAuth, async (c) => {
+    const result = await getStoreOrThrow(c).listUserCampaignsAndPayments(c.get('user')!.id);
+    return c.json(result);
+  });
+
+  app.post('/api/user/campaigns', requireStore, requireAuth, async (c) => {
+    const user = c.get('user')!;
+    const body = await readBody(c);
+    const packageId = Number(body.package_id);
+    const serverName = String(body.server_name || '').trim();
+    const bannerTitle = String(body.banner_title || '').trim();
+    const bannerSubtitle = String(body.banner_subtitle || '').trim();
+    const bannerImage =
+      sanitizeSafeUrl(String(body.banner_image || ''), true) ||
+      '/src/assets/images/ad_banner_chronicle_1796015546126.jpg';
+    const targetUrl = sanitizeSafeUrl(String(body.target_url || ''));
+    const senderName = String(body.sender_name || user.full_name).trim();
+    const referenceCode = String(body.reference_code || '').trim();
+    const paymentMethod = ['bank_transfer', 'eft'].includes(String(body.payment_method))
+      ? String(body.payment_method)
+      : 'bank_transfer';
+
+    if (!Number.isInteger(packageId) || packageId <= 0) {
+      return c.json({ error: 'Seçilen reklam paketi bulunamadı.' }, 400);
+    }
+
+    if (serverName.length < 2 || bannerTitle.length < 4 || !targetUrl || referenceCode.length < 4) {
+      return c.json(
+        {
+          error:
+            'Sunucu adı, afiş başlığı, geçerli hedef bağlantı (https://) ve ödeme dekont/referans kodu zorunludur.',
+        },
+        400
+      );
+    }
+
+    const serverId =
+      body.server_id != null &&
+      Number.isInteger(Number(body.server_id)) &&
+      Number(body.server_id) > 0
+        ? Number(body.server_id)
+        : null;
+
+    const created = await getStoreOrThrow(c).createUserCampaignAndPayment(user.id, {
+      package_id: packageId,
+      server_id: serverId,
+      server_name: serverName,
+      banner_title: bannerTitle,
+      banner_subtitle: bannerSubtitle,
+      banner_image: bannerImage,
+      target_url: targetUrl,
+      sender_name: senderName,
+      reference_code: referenceCode,
+      payment_method: paymentMethod,
+    });
+
+    if (!created) {
+      return c.json({ error: 'Seçilen reklam paketi bulunamadı.' }, 400);
+    }
+
+    return c.json(
+      {
+        message:
+          'Reklam talebiniz ve ödeme bildiriminiz kaydedildi. Yönetici onayının ardından kampanyanız yayına alınacaktır.',
+        campaignId: created.campaignId,
+      },
+      201
+    );
+  });
+
+  // -------------------- ADMIN PANEL ROUTES --------------------
+
+  app.get('/api/admin/analytics', requireStore, requireAuth, requireAdmin, async (c) => {
+    const analytics = await getStoreOrThrow(c).getAdminAnalytics();
+    return c.json(analytics);
+  });
+
+  app.get('/api/admin/submissions', requireStore, requireAuth, requireAdmin, async (c) => {
+    const submissions = await getStoreOrThrow(c).listAdminSubmissions();
+    return c.json({ submissions });
+  });
+
+  app.post('/api/admin/submissions/:id/review', requireStore, requireAuth, requireAdmin, async (c) => {
+    const subId = Number(c.req.param('id'));
+    const body = await readBody(c);
+    const action = body.action;
+    if (!Number.isInteger(subId) || subId <= 0 || (action !== 'approve' && action !== 'reject')) {
+      return c.json({ error: 'Geçersiz inceleme işlemi.' }, 400);
+    }
+
+    const cleanNote = body.admin_note ? String(body.admin_note).trim() : null;
+    const result = await getStoreOrThrow(c).reviewSubmission(
+      subId,
+      c.get('user')!.id,
+      action,
+      cleanNote
+    );
+    if (result.notFound) {
+      return c.json({ error: 'Başvuru bulunamadı.' }, 404);
+    }
+
+    if (action === 'approve') {
+      return c.json({
+        message: 'Sunucu başvurusu onaylandı ve yayına alındı.',
+        approvedServerId: result.approvedServerId,
+      });
+    }
+
+    return c.json({ message: 'Başvuru reddedildi.' });
+  });
+
+  app.get('/api/admin/servers', requireStore, requireAuth, requireAdmin, async (c) => {
+    const servers = await getStoreOrThrow(c).listAdminServers();
+    return c.json({ servers });
+  });
+
+  app.post('/api/admin/servers', requireStore, requireAuth, requireAdmin, async (c) => {
+    const body = await readBody(c);
+    const name = String(body.name || '').trim();
+    const serverType = String(body.server_type || '').trim();
+    const levelRange = String(body.level_range || '1-105').trim();
+    const openingDate = String(body.opening_date || new Date().toISOString()).trim();
+    const status = (['online', 'upcoming', 'closed'].includes(String(body.status))
+      ? String(body.status)
+      : 'online') as 'online' | 'upcoming' | 'closed';
+    const shortDesc = String(body.short_description || '').trim();
+    const desc = String(body.description || '').trim();
+    const coverImage =
+      sanitizeSafeUrl(String(body.cover_image || ''), true) ||
+      '/src/assets/images/server_cover_dragon_1796015545008.jpg';
+    const websiteUrl = sanitizeSafeUrl(String(body.website_url || ''));
+    const discordUrl = sanitizeSafeUrl(String(body.discord_url || ''));
+
+    if (name.length < 2 || !serverType || !websiteUrl || !discordUrl) {
+      return c.json(
+        { error: 'Sunucu adı, türü ve geçerli website/Discord adresleri zorunludur.' },
+        400
+      );
+    }
+
+    const rawRates =
+      body.rates && typeof body.rates === 'object' ? (body.rates as Record<string, unknown>) : {};
+    const rates = {
+      exp: String(rawRates.exp || '%100'),
+      drop: String(rawRates.drop || '%100'),
+      yang: String(rawRates.yang || '%100'),
+    };
+
+    const server = await getStoreOrThrow(c).createAdminServer(c.get('user')!.id, {
+      name,
+      server_type: serverType,
+      level_range: levelRange,
+      opening_date: openingDate,
+      status,
+      rates,
+      short_description: shortDesc || `${name} Metin2 Private Server`,
+      description: desc || shortDesc || `${name} resmi tanıtım sayfası.`,
+      cover_image: coverImage,
+      logo_variant: String(body.logo_variant || 'dragon'),
+      screenshots: [coverImage],
+      website_url: websiteUrl,
+      discord_url: discordUrl,
+      social_links: {},
+      is_featured: Boolean(body.is_featured),
+      is_sponsored: Boolean(body.is_sponsored),
+    });
+
+    return c.json({ server }, 201);
+  });
+
+  app.put('/api/admin/servers/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz sunucu kimliği.' }, 400);
+    }
+
+    const body = await readBody(c);
+    const status = ['online', 'upcoming', 'closed'].includes(String(body.status))
+      ? (String(body.status) as 'online' | 'upcoming' | 'closed')
+      : undefined;
+    const coverImage =
+      body.cover_image !== undefined
+        ? sanitizeSafeUrl(String(body.cover_image), true) || undefined
+        : undefined;
+    const websiteUrl =
+      body.website_url !== undefined
+        ? sanitizeSafeUrl(String(body.website_url)) || undefined
+        : undefined;
+    const discordUrl =
+      body.discord_url !== undefined
+        ? sanitizeSafeUrl(String(body.discord_url)) || undefined
+        : undefined;
+
+    const rawRates =
+      body.rates && typeof body.rates === 'object'
+        ? (body.rates as Record<string, unknown>)
+        : undefined;
+    const rates = rawRates
+      ? {
+          exp: String(rawRates.exp || '%100'),
+          drop: String(rawRates.drop || '%100'),
+          yang: String(rawRates.yang || '%100'),
+        }
+      : undefined;
+
+    const updated = await getStoreOrThrow(c).updateAdminServer(id, {
+      name: body.name !== undefined ? String(body.name).trim() : undefined,
+      server_type: body.server_type !== undefined ? String(body.server_type).trim() : undefined,
+      level_range: body.level_range !== undefined ? String(body.level_range).trim() : undefined,
+      opening_date: body.opening_date !== undefined ? String(body.opening_date).trim() : undefined,
+      status,
+      short_description:
+        body.short_description !== undefined ? String(body.short_description).trim() : undefined,
+      description: body.description !== undefined ? String(body.description).trim() : undefined,
+      is_featured: body.is_featured !== undefined ? Boolean(body.is_featured) : undefined,
+      is_sponsored: body.is_sponsored !== undefined ? Boolean(body.is_sponsored) : undefined,
+      cover_image: coverImage,
+      website_url: websiteUrl,
+      discord_url: discordUrl,
+      rates,
+    });
+
+    if (!updated) {
+      return c.json({ error: 'Sunucu bulunamadı.' }, 404);
+    }
+
+    return c.json({ server: updated });
+  });
+
+  app.delete('/api/admin/servers/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz sunucu kimliği.' }, 400);
+    }
+    await getStoreOrThrow(c).deleteServer(id);
+    return c.json({ deleted: true });
+  });
+
+  app.delete('/api/admin/demo-servers', requireStore, requireAuth, requireAdmin, async (c) => {
+    await getStoreOrThrow(c).clearDemoData();
+    return c.json({ message: 'Örnek vitrin verileri temizlendi.' });
+  });
+
+  // Categories CRUD
+  app.post('/api/admin/categories', requireStore, requireAuth, requireAdmin, async (c) => {
+    const body = await readBody(c);
+    const name = String(body.name || '').trim();
+    const description = String(body.description || '').trim();
+    const sortOrder = Number(body.sort_order || 10);
+    if (name.length < 2) {
+      return c.json({ error: 'Kategori adı en az 2 karakter olmalıdır.' }, 400);
+    }
+    const category = await getStoreOrThrow(c).createCategory({
+      name,
+      description,
+      sort_order: sortOrder,
+    });
+    return c.json({ category }, 201);
+  });
+
+  app.put('/api/admin/categories/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    const body = await readBody(c);
+    const name = String(body.name || '').trim();
+    const description = String(body.description || '').trim();
+    const sortOrder = Number(body.sort_order || 0);
+    if (!Number.isInteger(id) || id <= 0 || name.length < 2) {
+      return c.json({ error: 'Kategori adı geçersiz.' }, 400);
+    }
+    const category = await getStoreOrThrow(c).updateCategory(id, {
+      name,
+      description,
+      sort_order: sortOrder,
+    });
+    if (!category) {
+      return c.json({ error: 'Kategori bulunamadı.' }, 404);
+    }
+    return c.json({ category });
+  });
+
+  app.delete('/api/admin/categories/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz kategori kimliği.' }, 400);
+    }
+    await getStoreOrThrow(c).deleteCategory(id);
+    return c.json({ deleted: true });
+  });
+
+  // Packages CRUD
+  app.get('/api/admin/packages', requireStore, requireAuth, requireAdmin, async (c) => {
+    const packages = await getStoreOrThrow(c).listAdminPackages();
+    return c.json({ packages });
+  });
+
+  app.put('/api/admin/packages/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz paket kimliği.' }, 400);
+    }
+
+    const body = await readBody(c);
+    const priceTl = body.price_tl !== undefined ? Number(body.price_tl) : undefined;
+    if (priceTl !== undefined && (!Number.isFinite(priceTl) || priceTl < 0)) {
+      return c.json({ error: 'Geçerli bir TL fiyatı giriniz.' }, 400);
+    }
+
+    const features = Array.isArray(body.features)
+      ? body.features.map((f: unknown) => String(f).trim()).filter(Boolean)
+      : undefined;
+
+    const updated = await getStoreOrThrow(c).updatePackage(id, {
+      name: body.name !== undefined ? String(body.name).trim() : undefined,
+      price_tl: priceTl,
+      duration_days:
+        body.duration_days !== undefined ? Math.max(1, Number(body.duration_days)) : undefined,
+      description: body.description !== undefined ? String(body.description).trim() : undefined,
+      features,
+      is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+    });
+
+    if (!updated) {
+      return c.json({ error: 'Paket bulunamadı.' }, 404);
+    }
+
+    return c.json({ package: updated });
+  });
+
+  // Campaigns & Banners Management
+  app.get('/api/admin/campaigns', requireStore, requireAuth, requireAdmin, async (c) => {
+    const campaigns = await getStoreOrThrow(c).listAdminCampaigns();
+    return c.json({ campaigns });
+  });
+
+  app.post('/api/admin/campaigns', requireStore, requireAuth, requireAdmin, async (c) => {
+    const body = await readBody(c);
+    const packageId = Number(body.package_id);
+    const serverName = String(body.server_name || '').trim();
+    const bannerTitle = String(body.banner_title || '').trim();
+    const bannerSubtitle = String(body.banner_subtitle || '').trim();
+    const bannerImage =
+      sanitizeSafeUrl(String(body.banner_image || ''), true) ||
+      '/src/assets/images/ad_banner_chronicle_1796015546126.jpg';
+    const targetUrl = sanitizeSafeUrl(String(body.target_url || ''), true) || '/sunucular';
+    const status = ['active', 'paused', 'pending_payment'].includes(String(body.status))
+      ? String(body.status)
+      : 'active';
+
+    if (!Number.isInteger(packageId) || packageId <= 0 || !serverName || !bannerTitle) {
+      return c.json({ error: 'Paket, sunucu adı ve afiş başlığı zorunludur.' }, 400);
+    }
+
+    const created = await getStoreOrThrow(c).createAdminCampaign(c.get('user')!.id, {
+      package_id: packageId,
+      server_name: serverName,
+      banner_title: bannerTitle,
+      banner_subtitle: bannerSubtitle,
+      banner_image: bannerImage,
+      target_url: targetUrl,
+      status,
+    });
+
+    if (!created) {
+      return c.json({ error: 'Paket, sunucu adı ve afiş başlığı zorunludur.' }, 400);
+    }
+
+    return c.json({ id: created.id }, 201);
+  });
+
+  app.patch('/api/admin/campaigns/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz kampanya kimliği.' }, 400);
+    }
+
+    const body = await readBody(c);
+    const status = ['pending_payment', 'active', 'paused', 'rejected', 'expired'].includes(
+      String(body.status)
+    )
+      ? String(body.status)
+      : undefined;
+    const bannerTitle = body.banner_title !== undefined ? String(body.banner_title).trim() : undefined;
+    const bannerSubtitle =
+      body.banner_subtitle !== undefined ? String(body.banner_subtitle).trim() : undefined;
+    const bannerImage =
+      body.banner_image !== undefined
+        ? sanitizeSafeUrl(String(body.banner_image), true) || undefined
+        : undefined;
+    const targetUrl =
+      body.target_url !== undefined
+        ? sanitizeSafeUrl(String(body.target_url), true) || undefined
+        : undefined;
+
+    const updated = await getStoreOrThrow(c).updateAdminCampaign(id, {
+      status,
+      banner_title: bannerTitle,
+      banner_subtitle: bannerSubtitle,
+      banner_image: bannerImage,
+      target_url: targetUrl,
+    });
+
+    if (!updated) {
+      return c.json({ error: 'Kampanya bulunamadı.' }, 404);
+    }
+
+    return c.json({ updated: true });
+  });
+
+  // Manual Payments Management
+  app.get('/api/admin/payments', requireStore, requireAuth, requireAdmin, async (c) => {
+    const payments = await getStoreOrThrow(c).listAdminPayments();
+    return c.json({ payments });
+  });
+
+  app.post('/api/admin/payments/:id/verify', requireStore, requireAuth, requireAdmin, async (c) => {
+    const paymentId = Number(c.req.param('id'));
+    const body = await readBody(c);
+    const action = body.action;
+    if (
+      !Number.isInteger(paymentId) ||
+      paymentId <= 0 ||
+      (action !== 'approve' && action !== 'reject')
+    ) {
+      return c.json({ error: 'Geçersiz ödeme doğrulama işlemi.' }, 400);
+    }
+
+    const cleanNote = body.admin_note ? String(body.admin_note).trim() : null;
+    const result = await getStoreOrThrow(c).verifyPayment(
+      paymentId,
+      c.get('user')!.id,
+      action,
+      cleanNote
+    );
+    if (!result.ok) {
+      return c.json({ error: 'Ödeme kaydı bulunamadı.' }, 404);
+    }
+
+    return c.json({
+      message:
+        action === 'approve'
+          ? 'Ödeme onaylandı ve reklam kampanyası aktifleştirildi.'
+          : 'Ödeme kaydı reddedildi.',
+    });
+  });
+
+  // Users Management
+  app.get('/api/admin/users', requireStore, requireAuth, requireAdmin, async (c) => {
+    const users = await getStoreOrThrow(c).listUsers();
+    return c.json({ users });
+  });
+
+  app.patch('/api/admin/users/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const targetId = String(c.req.param('id') || '').trim();
+    if (!targetId) {
+      return c.json({ error: 'Geçersiz kullanıcı kimliği.' }, 400);
+    }
+    if (targetId === String(c.get('user')!.id)) {
+      return c.json(
+        { error: 'Kendi yönetici rolünüzü veya durumunuzu değiştiremezsiniz.' },
+        400
+      );
+    }
+
+    const body = await readBody(c);
+    const role = body.role === 'admin' ? 'admin' : body.role === 'user' ? 'user' : undefined;
+    const status =
+      body.status === 'suspended' ? 'suspended' : body.status === 'active' ? 'active' : undefined;
+
+    const updated = await getStoreOrThrow(c).updateAdminUser(targetId, { role, status });
+    if (!updated) {
+      return c.json({ error: 'Kullanıcı bulunamadı.' }, 404);
+    }
+
+    return c.json({ user: updated });
+  });
+
+  // Announcements & Contact Messages
+  app.get('/api/admin/announcements', requireStore, requireAuth, requireAdmin, async (c) => {
+    const announcements = await getStoreOrThrow(c).listAnnouncements();
+    return c.json({ announcements });
+  });
+
+  app.post('/api/admin/announcements', requireStore, requireAuth, requireAdmin, async (c) => {
+    const body = await readBody(c);
+    const title = String(body.title || '').trim();
+    const summary = String(body.summary || '').trim();
+    const category = String(body.category || 'Duyuru').trim();
+    if (title.length < 3 || summary.length < 10) {
+      return c.json({ error: 'Duyuru başlığı ve özeti gereklidir.' }, 400);
+    }
+    const announcement = await getStoreOrThrow(c).createAnnouncement({
+      title,
+      summary,
+      category,
+    });
+    return c.json({ announcement }, 201);
+  });
+
+  app.delete('/api/admin/announcements/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz duyuru kimliği.' }, 400);
+    }
+    await getStoreOrThrow(c).deleteAnnouncement(id);
+    return c.json({ deleted: true });
+  });
+
+  app.get('/api/admin/contact-messages', requireStore, requireAuth, requireAdmin, async (c) => {
+    const messages = await getStoreOrThrow(c).listContactMessages();
+    return c.json({ messages });
+  });
+
+  // Catch-all 404 for unknown /api/* routes so they never return SPA HTML
+  app.all('/api/*', (c) => {
+    return c.json({ error: 'API uç noktası bulunamadı.' }, 404);
+  });
+
+  app.onError((err, c) => {
+    console.error('API Hatası:', sanitizeErrorMessage(err));
+    return c.json({ error: 'Sunucu işlemi sırasında bir veritabanı hatası oluştu.' }, 500);
+  });
+
+  return app;
+}

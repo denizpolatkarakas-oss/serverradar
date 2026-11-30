@@ -2,8 +2,11 @@ import crypto from 'node:crypto';
 
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 
-function getSessionSecret(): string {
-  const configured = process.env.SESSION_SECRET?.trim();
+function getSessionSecret(secretOverride?: string): string {
+  const override = secretOverride?.trim();
+  if (override && override.length >= 16) return override;
+  const configured =
+    typeof process !== 'undefined' ? process.env?.SESSION_SECRET?.trim() : undefined;
   return configured && configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
 }
 
@@ -37,7 +40,8 @@ export interface TokenPayload {
 export function signToken(
   userId: string | number,
   role: 'user' | 'admin',
-  ttlSeconds = 60 * 60 * 24
+  ttlSeconds = 60 * 60 * 24,
+  secretOverride?: string
 ): string {
   const payload: TokenPayload = {
     uid: userId,
@@ -46,13 +50,13 @@ export function signToken(
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signature = crypto
-    .createHmac('sha256', getSessionSecret())
+    .createHmac('sha256', getSessionSecret(secretOverride))
     .update(encoded)
     .digest('base64url');
   return `${encoded}.${signature}`;
 }
 
-export function verifyToken(token: string): TokenPayload | null {
+export function verifyToken(token: string, secretOverride?: string): TokenPayload | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -60,7 +64,7 @@ export function verifyToken(token: string): TokenPayload | null {
   if (!encoded || !signature) return null;
 
   const expectedSig = crypto
-    .createHmac('sha256', getSessionSecret())
+    .createHmac('sha256', getSessionSecret(secretOverride))
     .update(encoded)
     .digest('base64url');
 

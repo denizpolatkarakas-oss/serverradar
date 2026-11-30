@@ -6,7 +6,7 @@ import type {
   EntityId,
   ServerSubmissionInput,
 } from './store-types.ts';
-import { getSupabaseServerClient } from './supabase.ts';
+import { getSupabaseServerClient, type SupabaseRuntimeEnv } from './supabase.ts';
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (raw == null) return fallback;
@@ -155,53 +155,55 @@ function getIsoWeekKey(date: Date): string {
   return `${date.getUTCFullYear()}-W${String(weekNum).padStart(2, '0')}`;
 }
 
-async function getUniqueSlug(baseName: string, table: 'servers' | 'categories'): Promise<string> {
-  const supabase = getSupabaseServerClient();
-  const base = slugifyTr(baseName);
-  let candidate = base;
-  let counter = 2;
-  while (true) {
-    const res = await supabase
-      .from(table)
-      .select('id')
-      .eq('slug', candidate)
-      .maybeSingle();
-    if (res.error) {
-      throw new Error(`Supabase (slug:${table}): ${res.error.message}`);
+export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStore {
+  const client = () => getSupabaseServerClient(getEnv?.());
+
+  async function getUniqueSlug(baseName: string, table: 'servers' | 'categories'): Promise<string> {
+    const supabase = client();
+    const base = slugifyTr(baseName);
+    let candidate = base;
+    let counter = 2;
+    while (true) {
+      const res = await supabase
+        .from(table)
+        .select('id')
+        .eq('slug', candidate)
+        .maybeSingle();
+      if (res.error) {
+        throw new Error(`Supabase (slug:${table}): ${res.error.message}`);
+      }
+      if (!res.data) return candidate;
+      candidate = `${base}-${counter}`;
+      counter += 1;
     }
-    if (!res.data) return candidate;
-    candidate = `${base}-${counter}`;
-    counter += 1;
   }
-}
 
-async function fetchUsersMap(
-  userIds: string[]
-): Promise<Map<string, { username: string; email: string }>> {
-  const uniqueIds = [...new Set(userIds.filter(Boolean))];
-  const map = new Map<string, { username: string; email: string }>();
-  if (uniqueIds.length === 0) return map;
+  async function fetchUsersMap(
+    userIds: string[]
+  ): Promise<Map<string, { username: string; email: string }>> {
+    const uniqueIds = [...new Set(userIds.filter(Boolean))];
+    const map = new Map<string, { username: string; email: string }>();
+    if (uniqueIds.length === 0) return map;
 
-  const supabase = getSupabaseServerClient();
-  const data = assertOk(
-    await supabase.from('users').select('id, username, email').in('id', uniqueIds),
-    'usersMap'
-  );
-  for (const row of data || []) {
-    map.set(String(row.id), {
-      username: String(row.username),
-      email: String(row.email),
-    });
+    const supabase = client();
+    const data = assertOk(
+      await supabase.from('users').select('id, username, email').in('id', uniqueIds),
+      'usersMap'
+    );
+    for (const row of data || []) {
+      map.set(String(row.id), {
+        username: String(row.username),
+        email: String(row.email),
+      });
+    }
+    return map;
   }
-  return map;
-}
 
-export function createSupabaseStore(): DataStore {
   return {
     mode: 'supabase',
 
     async getAdminCount() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const res = await supabase
         .from('users')
         .select('id', { count: 'exact' })
@@ -214,7 +216,7 @@ export function createSupabaseStore(): DataStore {
     async findUserById(id: EntityId) {
       const cleanId = String(id).trim();
       if (!cleanId) return null;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const data = assertOk(
         await supabase
           .from('users')
@@ -227,7 +229,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async findUserByEmailWithHash(email: string) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const data = assertOk(
         await supabase
           .from('users')
@@ -245,7 +247,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async findUserConflict(email: string, username: string) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const [byEmail, byUsername] = await Promise.all([
         supabase.from('users').select('id').eq('email', email).limit(1).maybeSingle(),
         supabase.from('users').select('id').eq('username', username).limit(1).maybeSingle(),
@@ -258,7 +260,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async createUser(input) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const data = assertOk(
         await supabase
           .from('users')
@@ -279,7 +281,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async updateUserProfile(userId, input) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const patch: Record<string, unknown> = {
         full_name: input.full_name,
         discord_tag: input.discord_tag,
@@ -300,7 +302,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async getUserPasswordHash(userId) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const data = assertOk(
         await supabase.from('users').select('password_hash').eq('id', String(userId)).maybeSingle(),
         'getUserPasswordHash'
@@ -309,7 +311,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async createPasswordReset(userId, tokenHash, expiresAt) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       assertOk(
         await supabase.from('password_resets').insert({
           user_id: String(userId),
@@ -322,7 +324,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async findLatestPasswordReset(userId, tokenHash) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const data = assertOk(
         await supabase
           .from('password_resets')
@@ -343,7 +345,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async completePasswordReset(resetId, userId, passwordHash) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       assertOk(
         await supabase
           .from('users')
@@ -361,7 +363,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async getHomeData() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const [
         featuredRows,
         recentRows,
@@ -511,7 +513,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listCategories() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const [catRes, srvRes] = await Promise.all([
         supabase
           .from('categories')
@@ -536,7 +538,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listServers({ q, type, status, dateFilter, sort, page, limit }) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const applyFilters = (builder: any): any => {
@@ -655,7 +657,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async getServerBySlug(slug) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const row = assertOk(
         await supabase.from('servers').select('*').eq('slug', slug).maybeSingle(),
         'getServerBySlug'
@@ -685,7 +687,7 @@ export function createSupabaseStore(): DataStore {
     async voteServer(serverId) {
       const idNum = toPositiveInt(serverId);
       if (!idNum) return null;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const existing = assertOk(
         await supabase.from('servers').select('id, votes').eq('id', idNum).maybeSingle(),
         'voteServer:get'
@@ -706,7 +708,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listActivePackages() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
@@ -721,7 +723,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async createContactMessage(input) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       assertOk(
         await supabase.from('contact_messages').insert({
           name: input.name,
@@ -734,7 +736,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async recordPageView({ path, page_type, server_id, visitor_hash }) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       let srvId: number | null = null;
       if (server_id != null) {
         srvId = toPositiveInt(server_id);
@@ -768,7 +770,7 @@ export function createSupabaseStore(): DataStore {
     async recordAdEvent({ campaign_id, event_type, visitor_hash }) {
       const campId = toPositiveInt(campaign_id);
       if (!campId) return false;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const existing = assertOk(
         await supabase.from('advertising_campaigns').select('id').eq('id', campId).maybeSingle(),
         'recordAdEvent:campaign'
@@ -787,7 +789,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listUserSubmissions(userId) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
@@ -801,7 +803,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async createUserSubmission(userId, input: ServerSubmissionInput) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const catRow = assertOk(
         await supabase.from('categories').select('id').eq('name', input.server_type).maybeSingle(),
         'createUserSubmission:cat'
@@ -841,7 +843,7 @@ export function createSupabaseStore(): DataStore {
     async updateUserSubmission(subId, userId, input) {
       const idNum = toPositiveInt(subId);
       if (!idNum) return null;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const existing = assertOk(
         await supabase
           .from('server_submissions')
@@ -920,7 +922,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listUserCampaignsAndPayments(userId) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const uid = String(userId);
       const [campRes, payRes] = await Promise.all([
         supabase
@@ -1001,7 +1003,7 @@ export function createSupabaseStore(): DataStore {
     async createUserCampaignAndPayment(userId, input) {
       const pkgId = toPositiveInt(input.package_id);
       if (!pkgId) return null;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const pkg = assertOk(
         await supabase
           .from('advertising_packages')
@@ -1055,7 +1057,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async getAdminAnalytics() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const now = Date.now();
       const ago1d = now - 86400000;
       const ago7d = now - 7 * 86400000;
@@ -1271,7 +1273,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listAdminSubmissions() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
@@ -1295,7 +1297,7 @@ export function createSupabaseStore(): DataStore {
     async reviewSubmission(subId, adminId, action, adminNote) {
       const idNum = toPositiveInt(subId);
       if (!idNum) return { notFound: true };
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const sub = assertOk(
         await supabase.from('server_submissions').select('*').eq('id', idNum).maybeSingle(),
         'reviewSubmission:get'
@@ -1376,7 +1378,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listAdminServers() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
@@ -1390,7 +1392,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async createAdminServer(adminId, input) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const catRow = assertOk(
         await supabase.from('categories').select('id').eq('name', input.server_type).maybeSingle(),
         'createAdminServer:cat'
@@ -1432,7 +1434,7 @@ export function createSupabaseStore(): DataStore {
     async updateAdminServer(id, input) {
       const idNum = toPositiveInt(id);
       if (!idNum) return null;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const existing = assertOk(
         await supabase.from('servers').select('*').eq('id', idNum).maybeSingle(),
         'updateAdminServer:get'
@@ -1473,12 +1475,12 @@ export function createSupabaseStore(): DataStore {
     async deleteServer(id) {
       const idNum = toPositiveInt(id);
       if (!idNum) return;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       assertOk(await supabase.from('servers').delete().eq('id', idNum), 'deleteServer');
     },
 
     async clearDemoData() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       assertOk(await supabase.from('servers').delete().eq('is_demo', true), 'clearDemoData:servers');
       assertOk(
         await supabase.from('advertising_campaigns').delete().eq('is_demo', true),
@@ -1487,7 +1489,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async createCategory({ name, description, sort_order }) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const slug = await getUniqueSlug(name, 'categories');
       const created = assertOk(
         await supabase
@@ -1507,7 +1509,7 @@ export function createSupabaseStore(): DataStore {
     async updateCategory(id, { name, description, sort_order }) {
       const idNum = toPositiveInt(id);
       if (!idNum) return null;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const updated = assertOk(
         await supabase
           .from('categories')
@@ -1528,12 +1530,12 @@ export function createSupabaseStore(): DataStore {
     async deleteCategory(id) {
       const idNum = toPositiveInt(id);
       if (!idNum) return;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       assertOk(await supabase.from('categories').delete().eq('id', idNum), 'deleteCategory');
     },
 
     async listAdminPackages() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
@@ -1549,7 +1551,7 @@ export function createSupabaseStore(): DataStore {
     async updatePackage(id, input) {
       const idNum = toPositiveInt(id);
       if (!idNum) return null;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const existing = assertOk(
         await supabase.from('advertising_packages').select('*').eq('id', idNum).maybeSingle(),
         'updatePackage:get'
@@ -1579,7 +1581,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listAdminCampaigns() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const [campRes, eventsRes] = await Promise.all([
         supabase
           .from('advertising_campaigns')
@@ -1630,7 +1632,7 @@ export function createSupabaseStore(): DataStore {
     async createAdminCampaign(adminId, input) {
       const pkgId = toPositiveInt(input.package_id);
       if (!pkgId) return null;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const pkg = assertOk(
         await supabase.from('advertising_packages').select('*').eq('id', pkgId).maybeSingle(),
         'createAdminCampaign:pkg'
@@ -1669,7 +1671,7 @@ export function createSupabaseStore(): DataStore {
     async updateAdminCampaign(id, input) {
       const idNum = toPositiveInt(id);
       if (!idNum) return false;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const existing = assertOk(
         await supabase.from('advertising_campaigns').select('*').eq('id', idNum).maybeSingle(),
         'updateAdminCampaign:get'
@@ -1693,7 +1695,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listAdminPayments() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
@@ -1737,7 +1739,7 @@ export function createSupabaseStore(): DataStore {
     async verifyPayment(paymentId, adminId, action, adminNote) {
       const idNum = toPositiveInt(paymentId);
       if (!idNum) return { ok: false };
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const pay = assertOk(
         await supabase.from('payments').select('*').eq('id', idNum).maybeSingle(),
         'verifyPayment:get'
@@ -1811,7 +1813,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listUsers() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
@@ -1829,7 +1831,7 @@ export function createSupabaseStore(): DataStore {
       const existing = await this.findUserById(cleanId);
       if (!existing) return null;
 
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const updated = assertOk(
         await supabase
           .from('users')
@@ -1846,7 +1848,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listAnnouncements() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
@@ -1863,7 +1865,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async createAnnouncement({ title, summary, category }) {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const created = assertOk(
         await supabase
           .from('announcements')
@@ -1887,7 +1889,7 @@ export function createSupabaseStore(): DataStore {
     async deleteAnnouncement(id) {
       const idNum = toPositiveInt(id);
       if (!idNum) return;
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       assertOk(
         await supabase.from('announcements').delete().eq('id', idNum),
         'deleteAnnouncement'
@@ -1895,7 +1897,7 @@ export function createSupabaseStore(): DataStore {
     },
 
     async listContactMessages() {
-      const supabase = getSupabaseServerClient();
+      const supabase = client();
       const rows =
         assertOk(
           await supabase
