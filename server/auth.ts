@@ -1,13 +1,17 @@
 import crypto from 'node:crypto';
 
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+let ephemeralSessionSecret: string | null = null;
 
 function getSessionSecret(secretOverride?: string): string {
   const override = secretOverride?.trim();
   if (override && override.length >= 16) return override;
   const configured =
     typeof process !== 'undefined' ? process.env?.SESSION_SECRET?.trim() : undefined;
-  return configured && configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
+  if (configured && configured.length >= 16) return configured;
+  if (!ephemeralSessionSecret) {
+    ephemeralSessionSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralSessionSecret;
 }
 
 export function hashPassword(password: string): string {
