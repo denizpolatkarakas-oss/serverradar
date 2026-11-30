@@ -10,17 +10,26 @@ import {
 } from './auth.ts';
 import { registerDiscoveryRoutes } from './discovery/routes.ts';
 import type { DiscoveryStore } from './discovery/types.ts';
+import {
+  isSafeStorageKey,
+  validateAdImageFile,
+  type AdMediaStorageAdapter,
+} from './storage-shared.ts';
 import type { AuthUserRecord, DataStore } from './store-types.ts';
 
 export interface ApiRuntimeContext {
   store: DataStore | null;
   discoveryStore?: DiscoveryStore | null;
+  mediaStorage?: AdMediaStorageAdapter | null;
   supabaseConfigured: boolean;
   sessionSecret?: string;
   adminPasscode?: string;
   isProduction: boolean;
   clientIp: string;
 }
+
+const BOT_USER_AGENT_RE =
+  /(bot|crawler|spider|slurp|bingpreview|facebookexternalhit|headless|lighthouse|wget|curl|python-requests|axios|node-fetch|postmanruntime|insomnia)/i;
 
 type HonoVariables = {
   runtime: ApiRuntimeContext;
@@ -56,6 +65,8 @@ export function createApiApp(
 
   // Track vote cooldowns in memory per visitor hash + server id
   const voteCooldowns = new Map<string, number>();
+  // Track ad event dedupe windows per visitor + campaign + event + device + slot
+  const adEventCooldowns = new Map<string, number>();
 
   app.use('*', async (c, next) => {
     const runtime = resolveContext(c);
@@ -508,6 +519,60 @@ export function createApiApp(
     return c.json({ packages });
   });
 
+  app.get('/api/bank-settings', requireStore, async (c) => {
+    const settings = await getStoreOrThrow(c).getBankSettings();
+    return c.json({ settings });
+  });
+
+  app.get('/api/ads/placements', requireStore, async (c) => {
+    const rawDev = String(c.req.query('device') || 'all');
+    const device = rawDev === 'desktop' || rawDev === 'mobile' ? rawDev : 'all';
+    const placements = await getStoreOrThrow(c).listPublicPlacements(device);
+    return c.json({ placements });
+  });
+
+  app.get('/api/ads/media/:key', requireStore, async (c) => {
+    const storageKey = String(c.req.param('key') || '').trim();
+    if (!isSafeStorageKey(storageKey)) {
+      return c.json({ error: 'Geçersiz görsel anahtarı.' }, 400);
+    }
+
+    const store = getStoreOrThrow(c);
+    const asset = await store.getAdMediaAssetByKey(storageKey);
+    if (!asset) {
+      return c.json({ error: 'Görsel bulunamadı.' }, 404);
+    }
+
+    if (asset.approval_status !== 'approved') {
+      const user = c.get('user');
+      const isOwner = user && asset.user_id != null && String(user.id) === String(asset.user_id);
+      const isAdmin = user?.role === 'admin';
+      if (!isOwner && !isAdmin) {
+        return c.json({ error: 'Bu görsele erişim yetkiniz bulunmamaktadır.' }, 403);
+      }
+    }
+
+    const mediaStorage = c.get('runtime').mediaStorage;
+    if (!mediaStorage) {
+      return c.json({ error: 'Görsel depolama bağdaştırıcısı yapılandırılmadı.' }, 503);
+    }
+
+    const obj = await mediaStorage.getObject(storageKey);
+    if (!obj) {
+      return c.json({ error: 'Görsel dosyası depolama alanında bulunamadı.' }, 404);
+    }
+
+    return new Response(new Uint8Array(obj.data), {
+      status: 200,
+      headers: {
+        'Content-Type': asset.mime_type || obj.mimeType || 'application/octet-stream',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control':
+          asset.approval_status === 'approved' ? 'public, max-age=86400' : 'private, no-store',
+      },
+    });
+  });
+
   app.post('/api/contact', requireStore, async (c) => {
     const body = await readBody(c);
     const cleanName = String(body.name || '').trim();
@@ -573,30 +638,52 @@ export function createApiApp(
 
   app.post('/api/analytics/ad-event', requireStore, async (c) => {
     const runtime = c.get('runtime');
+    const ua = String(c.req.header('user-agent') || '');
+    if (!ua || BOT_USER_AGENT_RE.test(ua)) {
+      return c.json({ recorded: false, ignored: 'bot' });
+    }
+
     const body = await readBody(c);
-    const campId = Number(body.campaign_id);
     const eventType = body.event_type;
-    if (
-      !Number.isInteger(campId) ||
-      campId <= 0 ||
-      (eventType !== 'impression' && eventType !== 'click')
-    ) {
+    if (eventType !== 'impression' && eventType !== 'click') {
       return c.json({ error: 'Geçersiz reklam etkinliği.' }, 400);
     }
 
-    const visitorHash = hashVisitorIdentifier(
-      runtime.clientIp,
-      String(c.req.header('user-agent') || 'browser')
-    );
+    const campId = body.campaign_id != null ? Number(body.campaign_id) : 0;
+    const placementSlot =
+      typeof body.placement_slot === 'string' ? body.placement_slot.trim().slice(0, 48) : null;
+    const deviceType = body.device_type === 'mobile' ? 'mobile' : 'desktop';
+
+    if (!Number.isInteger(campId) || campId <= 0) {
+      if (placementSlot) {
+        return c.json({ recorded: false, ignored: 'standalone_placement' });
+      }
+      return c.json({ error: 'Geçersiz reklam etkinliği.' }, 400);
+    }
+
+    const visitorHash = hashVisitorIdentifier(runtime.clientIp, ua || 'browser');
+    const dedupeKey = `${visitorHash}:${campId}:${eventType}:${deviceType}:${placementSlot || ''}`;
+    const windowMs = eventType === 'impression' ? 30 * 60 * 1000 : 10 * 1000;
+    const lastSeen = adEventCooldowns.get(dedupeKey) || 0;
+    if (Date.now() - lastSeen < windowMs) {
+      return c.json({ recorded: false, deduped: true });
+    }
 
     const ok = await getStoreOrThrow(c).recordAdEvent({
       campaign_id: campId,
       event_type: eventType,
       visitor_hash: visitorHash,
+      device_type: deviceType,
+      placement_slot: placementSlot,
     });
     if (!ok) {
       return c.json({ error: 'Kampanya bulunamadı.' }, 404);
     }
+
+    if (adEventCooldowns.size > 10000) {
+      adEventCooldowns.clear();
+    }
+    adEventCooldowns.set(dedupeKey, Date.now());
 
     return c.json({ recorded: true });
   });
@@ -765,6 +852,65 @@ export function createApiApp(
     return c.json({ submission: updated });
   });
 
+  async function handleAdImageUpload(c: Context<ApiAppEnv>, isAdminUpload: boolean) {
+    const mediaStorage = c.get('runtime').mediaStorage;
+    if (!mediaStorage) {
+      return c.json({ error: 'Görsel depolama alanı yapılandırılmadı.' }, 503);
+    }
+    let formData: FormData;
+    try {
+      formData = await c.req.formData();
+    } catch {
+      return c.json({ error: 'Geçersiz dosya yükleme isteği (multipart/form-data bekleniyor).' }, 400);
+    }
+
+    const rawFile = formData.get('file');
+    if (
+      !rawFile ||
+      typeof rawFile !== 'object' ||
+      typeof (rawFile as Blob).arrayBuffer !== 'function'
+    ) {
+      return c.json({ error: 'Lütfen yüklenecek bir afiş görseli seçin.' }, 400);
+    }
+
+    const fileLike = rawFile as Blob & { name?: string };
+    const buffer = new Uint8Array(await fileLike.arrayBuffer());
+    const originalFilename = (fileLike.name || 'banner.png')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 120);
+    const validation = validateAdImageFile(buffer, fileLike.type || '', originalFilename);
+
+    if (!validation.ok) {
+      return c.json({ error: validation.error }, 400);
+    }
+
+    const { file: validatedFile } = validation;
+    await mediaStorage.putObject(validatedFile.storageKey, buffer, validatedFile.mimeType);
+    const asset = await getStoreOrThrow(c).createAdMediaAsset({
+      user_id: c.get('user')!.id,
+      storage_key: validatedFile.storageKey,
+      storage_provider: mediaStorage.provider,
+      mime_type: validatedFile.mimeType,
+      byte_size: buffer.byteLength,
+      original_filename: originalFilename,
+      approval_status: isAdminUpload ? 'approved' : 'pending',
+    });
+
+    return c.json(
+      {
+        asset: {
+          ...asset,
+          url: `/api/ads/media/${asset.storage_key}`,
+        },
+      },
+      201
+    );
+  }
+
+  app.post('/api/user/ad-uploads', requireStore, requireAuth, async (c) => {
+    return handleAdImageUpload(c, false);
+  });
+
   app.get('/api/user/campaigns', requireStore, requireAuth, async (c) => {
     const result = await getStoreOrThrow(c).listUserCampaignsAndPayments(c.get('user')!.id);
     return c.json(result);
@@ -772,30 +918,50 @@ export function createApiApp(
 
   app.post('/api/user/campaigns', requireStore, requireAuth, async (c) => {
     const user = c.get('user')!;
+    const store = getStoreOrThrow(c);
     const body = await readBody(c);
     const packageId = Number(body.package_id);
     const serverName = String(body.server_name || '').trim();
     const bannerTitle = String(body.banner_title || '').trim();
     const bannerSubtitle = String(body.banner_subtitle || '').trim();
-    const bannerImage =
-      sanitizeSafeUrl(String(body.banner_image || ''), true) ||
-      '/src/assets/images/ad_banner_chronicle_1796015546126.jpg';
     const targetUrl = sanitizeSafeUrl(String(body.target_url || ''));
     const senderName = String(body.sender_name || user.full_name).trim();
     const referenceCode = String(body.reference_code || '').trim();
     const paymentMethod = ['bank_transfer', 'eft'].includes(String(body.payment_method))
       ? String(body.payment_method)
       : 'bank_transfer';
+    const deviceTarget = ['desktop', 'mobile', 'all'].includes(String(body.device_target))
+      ? (String(body.device_target) as 'desktop' | 'mobile' | 'all')
+      : 'all';
+    const placementSlot =
+      typeof body.placement_slot === 'string' && body.placement_slot.trim()
+        ? body.placement_slot.trim().slice(0, 48)
+        : null;
+
+    let imageAssetId: number | null = null;
+    let bannerImage = sanitizeSafeUrl(String(body.banner_image || ''), true);
+
+    if (body.image_asset_id != null && Number.isInteger(Number(body.image_asset_id)) && Number(body.image_asset_id) > 0) {
+      imageAssetId = Number(body.image_asset_id);
+      const asset = await store.getAdMediaAssetById(imageAssetId);
+      if (!asset) {
+        return c.json({ error: 'Yüklenen afiş görseli bulunamadı.' }, 400);
+      }
+      if (asset.user_id != null && String(asset.user_id) !== String(user.id) && user.role !== 'admin') {
+        return c.json({ error: 'Bu afiş görselini kullanma yetkiniz yok.' }, 403);
+      }
+      bannerImage = `/api/ads/media/${asset.storage_key}`;
+    }
 
     if (!Number.isInteger(packageId) || packageId <= 0) {
       return c.json({ error: 'Seçilen reklam paketi bulunamadı.' }, 400);
     }
 
-    if (serverName.length < 2 || bannerTitle.length < 4 || !targetUrl || referenceCode.length < 4) {
+    if (serverName.length < 2 || bannerTitle.length < 4 || !targetUrl || !bannerImage || senderName.length < 2) {
       return c.json(
         {
           error:
-            'Sunucu adı, afiş başlığı, geçerli hedef bağlantı (https://) ve ödeme dekont/referans kodu zorunludur.',
+            'Sunucu adı, afiş başlığı, afiş görseli, geçerli hedef bağlantı (https://) ve gönderen adı zorunludur.',
         },
         400
       );
@@ -808,7 +974,7 @@ export function createApiApp(
         ? Number(body.server_id)
         : null;
 
-    const created = await getStoreOrThrow(c).createUserCampaignAndPayment(user.id, {
+    const created = await store.createUserCampaignAndPayment(user.id, {
       package_id: packageId,
       server_id: serverId,
       server_name: serverName,
@@ -819,6 +985,9 @@ export function createApiApp(
       sender_name: senderName,
       reference_code: referenceCode,
       payment_method: paymentMethod,
+      image_asset_id: imageAssetId,
+      device_target: deviceTarget,
+      placement_slot: placementSlot,
     });
 
     if (!created) {
@@ -828,11 +997,23 @@ export function createApiApp(
     return c.json(
       {
         message:
-          'Reklam talebiniz ve ödeme bildiriminiz kaydedildi. Yönetici onayının ardından kampanyanız yayına alınacaktır.',
+          'Reklam talebiniz ve ödeme bildiriminiz kaydedildi. Yönetici onayının ardından 7 günlük kampanyanız yayına alınacaktır.',
         campaignId: created.campaignId,
       },
       201
     );
+  });
+
+  app.patch('/api/user/campaigns/:id/cancel', requireStore, requireAuth, async (c) => {
+    const campaignId = Number(c.req.param('id'));
+    if (!Number.isInteger(campaignId) || campaignId <= 0) {
+      return c.json({ error: 'Geçersiz kampanya kimliği.' }, 400);
+    }
+    const ok = await getStoreOrThrow(c).cancelUserCampaign(c.get('user')!.id, campaignId);
+    if (!ok) {
+      return c.json({ error: 'Yalnızca beklemedeki kampanyalar iptal edilebilir.' }, 400);
+    }
+    return c.json({ cancelled: true, message: 'Reklam talebi ve ödeme bildirimi iptal edildi.' });
   });
 
   // -------------------- ADMIN PANEL ROUTES --------------------
@@ -1079,8 +1260,7 @@ export function createApiApp(
     const updated = await getStoreOrThrow(c).updatePackage(id, {
       name: body.name !== undefined ? String(body.name).trim() : undefined,
       price_tl: priceTl,
-      duration_days:
-        body.duration_days !== undefined ? Math.max(1, Number(body.duration_days)) : undefined,
+      duration_days: 7,
       description: body.description !== undefined ? String(body.description).trim() : undefined,
       features,
       is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
@@ -1091,6 +1271,11 @@ export function createApiApp(
     }
 
     return c.json({ package: updated });
+  });
+
+  // Admin Image Upload for Banners & Placements
+  app.post('/api/admin/ad-uploads', requireStore, requireAuth, requireAdmin, async (c) => {
+    return handleAdImageUpload(c, true);
   });
 
   // Campaigns & Banners Management
@@ -1112,6 +1297,17 @@ export function createApiApp(
     const status = ['active', 'paused', 'pending_payment'].includes(String(body.status))
       ? String(body.status)
       : 'active';
+    const imageAssetId =
+      body.image_asset_id != null && Number.isInteger(Number(body.image_asset_id))
+        ? Number(body.image_asset_id)
+        : null;
+    const deviceTarget = ['desktop', 'mobile', 'all'].includes(String(body.device_target))
+      ? (String(body.device_target) as 'desktop' | 'mobile' | 'all')
+      : 'all';
+    const placementSlot =
+      typeof body.placement_slot === 'string' && body.placement_slot.trim()
+        ? body.placement_slot.trim().slice(0, 48)
+        : null;
 
     if (!Number.isInteger(packageId) || packageId <= 0 || !serverName || !bannerTitle) {
       return c.json({ error: 'Paket, sunucu adı ve afiş başlığı zorunludur.' }, 400);
@@ -1125,6 +1321,9 @@ export function createApiApp(
       banner_image: bannerImage,
       target_url: targetUrl,
       status,
+      image_asset_id: imageAssetId,
+      device_target: deviceTarget,
+      placement_slot: placementSlot,
     });
 
     if (!created) {
@@ -1157,6 +1356,11 @@ export function createApiApp(
       body.target_url !== undefined
         ? sanitizeSafeUrl(String(body.target_url), true) || undefined
         : undefined;
+    const imageApprovalStatus = ['pending', 'approved', 'rejected'].includes(
+      String(body.image_approval_status)
+    )
+      ? (String(body.image_approval_status) as 'pending' | 'approved' | 'rejected')
+      : undefined;
 
     const updated = await getStoreOrThrow(c).updateAdminCampaign(id, {
       status,
@@ -1164,6 +1368,20 @@ export function createApiApp(
       banner_subtitle: bannerSubtitle,
       banner_image: bannerImage,
       target_url: targetUrl,
+      image_approval_status: imageApprovalStatus,
+      image_rejection_reason:
+        body.image_rejection_reason !== undefined
+          ? String(body.image_rejection_reason || '')
+          : undefined,
+      rejection_reason:
+        body.rejection_reason !== undefined ? String(body.rejection_reason || '') : undefined,
+      device_target: ['desktop', 'mobile', 'all'].includes(String(body.device_target))
+        ? (String(body.device_target) as 'desktop' | 'mobile' | 'all')
+        : undefined,
+      placement_slot:
+        body.placement_slot !== undefined
+          ? (body.placement_slot ? String(body.placement_slot).trim() : null)
+          : undefined,
     });
 
     if (!updated) {
@@ -1171,6 +1389,33 @@ export function createApiApp(
     }
 
     return c.json({ updated: true });
+  });
+
+  app.post('/api/admin/campaigns/:id/review', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    const body = await readBody(c);
+    const action = body.action;
+    if (
+      !Number.isInteger(id) ||
+      id <= 0 ||
+      (action !== 'approve' && action !== 'reject' && action !== 'pause' && action !== 'activate')
+    ) {
+      return c.json({ error: 'Geçersiz kampanya inceleme işlemi.' }, 400);
+    }
+
+    const reason = body.reason ? String(body.reason).trim() : null;
+    const result = await getStoreOrThrow(c).reviewAdminCampaign(id, c.get('user')!.id, action, reason);
+    if (!result.ok) {
+      return c.json({ error: result.error || 'İşlem başarısız oldu.' }, 400);
+    }
+
+    const messages: Record<string, string> = {
+      approve: 'Kampanya ve afiş görseli onaylandı.',
+      activate: 'Kampanya tekrar aktifleştirildi.',
+      pause: 'Kampanya duraklatıldı.',
+      reject: 'Kampanya reddedildi.',
+    };
+    return c.json({ ok: true, message: messages[action] });
   });
 
   // Manual Payments Management
@@ -1186,12 +1431,13 @@ export function createApiApp(
     if (
       !Number.isInteger(paymentId) ||
       paymentId <= 0 ||
-      (action !== 'approve' && action !== 'reject')
+      (action !== 'approve' && action !== 'reject' && action !== 'cancel')
     ) {
       return c.json({ error: 'Geçersiz ödeme doğrulama işlemi.' }, 400);
     }
 
-    const cleanNote = body.admin_note ? String(body.admin_note).trim() : null;
+    const rawReason = body.rejection_reason ?? body.admin_note;
+    const cleanNote = rawReason ? String(rawReason).trim() : null;
     const result = await getStoreOrThrow(c).verifyPayment(
       paymentId,
       c.get('user')!.id,
@@ -1205,10 +1451,96 @@ export function createApiApp(
     return c.json({
       message:
         action === 'approve'
-          ? 'Ödeme onaylandı ve reklam kampanyası aktifleştirildi.'
-          : 'Ödeme kaydı reddedildi.',
+          ? 'Ödeme onaylandı ve 7 günlük reklam kampanyası yayına alındı.'
+          : action === 'cancel'
+            ? 'Ödeme kaydı iptal edildi.'
+            : 'Ödeme kaydı reddedildi.',
     });
   });
+
+  // Bank & IBAN Settings
+  app.get('/api/admin/bank-settings', requireStore, requireAuth, requireAdmin, async (c) => {
+    const settings = await getStoreOrThrow(c).getBankSettings();
+    return c.json({ settings });
+  });
+
+  app.put('/api/admin/bank-settings', requireStore, requireAuth, requireAdmin, async (c) => {
+    const body = await readBody(c);
+    const bankName = String(body.bank_name || '').trim();
+    const accountHolder = String(body.account_holder || '').trim();
+    const iban = String(body.iban || '').replace(/\s+/g, ' ').trim().toUpperCase();
+    const paymentDescription = String(body.payment_description || '').trim();
+    const instructions = String(body.instructions || '').trim();
+
+    if (!bankName || !accountHolder || !iban) {
+      return c.json({ error: 'Banka adı, hesap sahibi ve IBAN alanları zorunludur.' }, 400);
+    }
+
+    const settings = await getStoreOrThrow(c).updateBankSettings(c.get('user')!.id, {
+      bank_name: bankName,
+      account_holder: accountHolder,
+      iban,
+      payment_description: paymentDescription,
+      instructions,
+    });
+    return c.json({ settings, message: 'Banka ve IBAN ayarları güncellendi.' });
+  });
+
+  // Ad Placements Management
+  app.get('/api/admin/placements', requireStore, requireAuth, requireAdmin, async (c) => {
+    const placements = await getStoreOrThrow(c).listAdminPlacements();
+    return c.json({ placements });
+  });
+
+  const handleUpdatePlacement = async (c: Context<ApiAppEnv>) => {
+    const slotOrId = String(c.req.param('slotOrId') || '').trim();
+    if (!slotOrId) {
+      return c.json({ error: 'Geçersiz yerleşim alanı kimliği.' }, 400);
+    }
+    const body = await readBody(c);
+    const imageUrl =
+      body.image_url !== undefined
+        ? body.image_url === ''
+          ? ''
+          : sanitizeSafeUrl(String(body.image_url), true) ?? ''
+        : undefined;
+    const targetUrl =
+      body.target_url !== undefined
+        ? body.target_url === ''
+          ? ''
+          : sanitizeSafeUrl(String(body.target_url), true) ?? ''
+        : undefined;
+
+    const updated = await getStoreOrThrow(c).updateAdPlacement(slotOrId, {
+      is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+      campaign_id:
+        body.campaign_id !== undefined
+          ? body.campaign_id === null || body.campaign_id === ''
+            ? null
+            : Number(body.campaign_id)
+          : undefined,
+      title: body.title !== undefined ? String(body.title).trim() : undefined,
+      subtitle: body.subtitle !== undefined ? String(body.subtitle).trim() : undefined,
+      image_url: imageUrl,
+      target_url: targetUrl,
+      starts_at:
+        body.starts_at !== undefined ? (body.starts_at ? String(body.starts_at) : null) : undefined,
+      ends_at:
+        body.ends_at !== undefined ? (body.ends_at ? String(body.ends_at) : null) : undefined,
+      popup_cooldown_hours:
+        body.popup_cooldown_hours !== undefined ? Number(body.popup_cooldown_hours) : undefined,
+      status: ['active', 'inactive', 'expired'].includes(String(body.status))
+        ? (String(body.status) as 'active' | 'inactive' | 'expired')
+        : undefined,
+    });
+    if (!updated) {
+      return c.json({ error: 'Reklam yerleşim alanı bulunamadı.' }, 404);
+    }
+    return c.json({ placement: updated, message: 'Reklam yerleşim alanı güncellendi.' });
+  };
+
+  app.put('/api/admin/placements/:slotOrId', requireStore, requireAuth, requireAdmin, handleUpdatePlacement);
+  app.patch('/api/admin/placements/:slotOrId', requireStore, requireAuth, requireAdmin, handleUpdatePlacement);
 
   // Users Management
   app.get('/api/admin/users', requireStore, requireAuth, requireAdmin, async (c) => {

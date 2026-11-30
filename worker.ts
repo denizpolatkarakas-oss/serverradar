@@ -3,6 +3,11 @@ import { createApiApp } from './server/api.ts';
 import { resolveSessionSecret } from './server/auth.ts';
 import { runCronDiscoveryScan } from './server/discovery/engine.ts';
 import { createSupabaseDiscoveryStore } from './server/discovery/repo-supabase.ts';
+import {
+  createR2MediaStorage,
+  createSupabaseMediaStorage,
+  type R2BucketLike,
+} from './server/storage-supabase.ts';
 import { createSupabaseStore } from './server/store-supabase.ts';
 import { isSupabaseConfigured, type SupabaseRuntimeEnv } from './server/supabase.ts';
 
@@ -10,6 +15,7 @@ export interface WorkerEnv extends SupabaseRuntimeEnv {
   ASSETS: {
     fetch(request: Request): Promise<Response>;
   };
+  AD_BANNERS_BUCKET?: R2BucketLike;
   SESSION_SECRET?: string;
   ADMIN_PASSCODE?: string;
   NODE_ENV?: string;
@@ -49,9 +55,16 @@ const apiApp = createApiApp((c) => {
     c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
     'unknown';
 
+  const mediaStorage = env?.AD_BANNERS_BUCKET
+    ? createR2MediaStorage(env.AD_BANNERS_BUCKET)
+    : configured
+      ? createSupabaseMediaStorage(() => supabaseEnv)
+      : null;
+
   return {
     store: configured ? createSupabaseStore(() => supabaseEnv) : null,
     discoveryStore: configured ? createSupabaseDiscoveryStore(() => supabaseEnv) : null,
+    mediaStorage,
     supabaseConfigured: configured,
     sessionSecret: resolveSessionSecret(
       readEnvValue(env, 'SESSION_SECRET'),
@@ -94,13 +107,22 @@ export default {
       return;
     }
     const discoveryStore = createSupabaseDiscoveryStore(() => supabaseEnv);
+    const dataStore = createSupabaseStore(() => supabaseEnv);
     ctx.waitUntil(
-      runCronDiscoveryScan(discoveryStore).catch((err) => {
-        console.error(
-          'Zamanlanmış keşif hatası:',
-          err instanceof Error ? err.message : String(err)
-        );
-      })
+      Promise.allSettled([
+        runCronDiscoveryScan(discoveryStore).catch((err) => {
+          console.error(
+            'Zamanlanmış keşif hatası:',
+            err instanceof Error ? err.message : String(err)
+          );
+        }),
+        dataStore.expireEndedAds().catch((err) => {
+          console.error(
+            'Zamanlanmış reklam süresi sonlandırma hatası:',
+            err instanceof Error ? err.message : String(err)
+          );
+        }),
+      ])
     );
   },
 };

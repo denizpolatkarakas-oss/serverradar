@@ -217,8 +217,8 @@ export function AnalyticsCharts({ analytics }: TrafficChartProps) {
           })}
         </div>
 
-        <div className="mt-4 flex items-center justify-between text-xs text-[#A8A298]">
-          <div className="flex items-center gap-4">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[#A8A298]">
+          <div className="flex flex-wrap items-center gap-4">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-sm bg-[#D4AF37]" />
               <span>Gösterim ({analytics.adImpressions})</span>
@@ -226,6 +226,9 @@ export function AnalyticsCharts({ analytics }: TrafficChartProps) {
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" />
               <span>Tıklama ({analytics.adClicks})</span>
+            </span>
+            <span className="font-mono-tabular text-[11px] text-[#9A958C]">
+              Masaüstü: {analytics.desktopAdImpressions ?? 0} · Mobil: {analytics.mobileAdImpressions ?? 0}
             </span>
           </div>
           <span className="font-mono-tabular text-[#E8C966]">CTR: %{analytics.ctrPercent}</span>

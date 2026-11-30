@@ -1,4 +1,4 @@
-export type EntityId = string | number;
+export type EntityId = number | string;
 
 export interface AuthUserRecord {
   id: EntityId;
@@ -13,6 +13,16 @@ export interface AuthUserRecord {
 
 export interface AuthUserWithHash extends AuthUserRecord {
   password_hash: string;
+}
+
+export interface ServerListFilters {
+  q: string;
+  type: string;
+  status: string;
+  dateFilter: string;
+  sort: string;
+  page: number;
+  limit: number;
 }
 
 export interface ServerSubmissionInput {
@@ -30,6 +40,62 @@ export interface ServerSubmissionInput {
   website_url: string;
   discord_url: string;
   social_links: Record<string, string>;
+}
+
+export interface BankSettingsRecord {
+  id: number;
+  bank_name: string;
+  account_holder: string;
+  iban: string;
+  payment_description: string;
+  instructions: string;
+  updated_at: string;
+  updated_by?: EntityId | null;
+}
+
+export type AdPlacementSlotKey =
+  | 'desktop_left'
+  | 'desktop_right'
+  | 'desktop_top'
+  | 'desktop_popup'
+  | 'mobile_top'
+  | 'mobile_inline'
+  | 'mobile_popup';
+
+export interface AdPlacementRecord {
+  id: number;
+  slot_key: AdPlacementSlotKey;
+  name: string;
+  device_type: 'desktop' | 'mobile';
+  is_active: boolean;
+  campaign_id: number | null;
+  title: string;
+  subtitle: string;
+  image_url: string;
+  target_url: string;
+  starts_at: string | null;
+  ends_at: string | null;
+  popup_cooldown_hours: number;
+  status: 'active' | 'inactive' | 'expired';
+  updated_at: string;
+  // Enriched fields if linked to a campaign
+  campaign_server_name?: string;
+  campaign_title?: string;
+  campaign_subtitle?: string;
+  campaign_image?: string;
+  campaign_target_url?: string;
+}
+
+export interface AdMediaAssetRecord {
+  id: number;
+  user_id: EntityId | null;
+  storage_key: string;
+  storage_provider: 'supabase_storage' | 'local_fs' | 'r2';
+  mime_type: 'image/jpeg' | 'image/png' | 'image/webp';
+  byte_size: number;
+  original_filename: string;
+  approval_status: 'pending' | 'approved' | 'rejected';
+  created_at: string;
 }
 
 export interface DataStore {
@@ -53,25 +119,22 @@ export interface DataStore {
     input: { full_name: string; discord_tag: string | null; password_hash?: string }
   ): Promise<AuthUserRecord>;
   getUserPasswordHash(userId: EntityId): Promise<string | null>;
+
+  // Password Resets
   createPasswordReset(userId: EntityId, tokenHash: string, expiresAt: string): Promise<void>;
   findLatestPasswordReset(
     userId: EntityId,
     tokenHash: string
-  ): Promise<{ id: EntityId; expires_at: string; used: boolean } | null>;
-  completePasswordReset(resetId: EntityId, userId: EntityId, passwordHash: string): Promise<void>;
+  ): Promise<{ id: number; expires_at: string; used: boolean } | null>;
+  completePasswordReset(resetId: number, userId: EntityId, passwordHash: string): Promise<void>;
 
-  // Public Read & Tracking
+  // Public Catalog
   getHomeData(): Promise<Record<string, unknown>>;
   listCategories(): Promise<Array<Record<string, unknown>>>;
-  listServers(params: {
-    q: string;
-    type: string;
-    status: string;
-    dateFilter: string;
-    sort: string;
-    page: number;
-    limit: number;
-  }): Promise<{ servers: Array<Record<string, unknown>>; pagination: Record<string, number> }>;
+  listServers(filters: ServerListFilters): Promise<{
+    servers: Array<Record<string, unknown>>;
+    pagination: { page: number; limit: number; total: number; totalPages: number };
+  }>;
   getServerBySlug(slug: string): Promise<{
     server: Record<string, unknown>;
     related: Array<Record<string, unknown>>;
@@ -84,6 +147,8 @@ export interface DataStore {
     subject: string;
     message: string;
   }): Promise<void>;
+
+  // Analytics
   recordPageView(input: {
     path: string;
     page_type: string;
@@ -94,9 +159,11 @@ export interface DataStore {
     campaign_id: EntityId;
     event_type: 'impression' | 'click';
     visitor_hash: string;
+    device_type?: 'desktop' | 'mobile';
+    placement_slot?: string | null;
   }): Promise<boolean>;
 
-  // User Dashboard
+  // User Submissions & Campaigns
   listUserSubmissions(userId: EntityId): Promise<Array<Record<string, unknown>>>;
   createUserSubmission(
     userId: EntityId,
@@ -122,12 +189,63 @@ export interface DataStore {
       banner_image: string;
       target_url: string;
       sender_name: string;
-      reference_code: string;
+      reference_code?: string;
       payment_method: string;
+      image_asset_id?: number | null;
+      device_target?: 'all' | 'desktop' | 'mobile';
+      placement_slot?: string | null;
     }
-  ): Promise<{ campaignId: EntityId } | null>;
+  ): Promise<{ campaignId: number } | null>;
+  cancelUserCampaign(userId: EntityId, campaignId: EntityId): Promise<boolean>;
 
-  // Admin Panel
+  // Ad Media Assets & Storage
+  createAdMediaAsset(input: {
+    user_id: EntityId | null;
+    storage_key: string;
+    storage_provider: 'supabase_storage' | 'local_fs' | 'r2';
+    mime_type: 'image/jpeg' | 'image/png' | 'image/webp';
+    byte_size: number;
+    original_filename: string;
+    approval_status?: 'pending' | 'approved' | 'rejected';
+  }): Promise<AdMediaAssetRecord>;
+  getAdMediaAssetByKey(storageKey: string): Promise<AdMediaAssetRecord | null>;
+  getAdMediaAssetById(id: EntityId): Promise<AdMediaAssetRecord | null>;
+
+  // Bank Settings
+  getBankSettings(): Promise<BankSettingsRecord>;
+  updateBankSettings(
+    adminId: EntityId,
+    input: {
+      bank_name: string;
+      account_holder: string;
+      iban: string;
+      payment_description: string;
+      instructions: string;
+    }
+  ): Promise<BankSettingsRecord>;
+
+  // Ad Placements & Expiration
+  expireEndedAds(): Promise<{ expiredCampaigns: number; expiredPlacements: number }>;
+  listPublicPlacements(deviceType?: 'desktop' | 'mobile' | 'all'): Promise<AdPlacementRecord[]>;
+  listAdminPlacements(): Promise<AdPlacementRecord[]>;
+  updateAdPlacement(
+    slotOrId: EntityId,
+    input: Partial<{
+      is_active: boolean;
+      campaign_id: number | null;
+      title: string;
+      subtitle: string;
+      image_url: string;
+      target_url: string;
+      starts_at: string | null;
+      ends_at: string | null;
+      popup_cooldown_hours: number;
+      status: 'active' | 'inactive' | 'expired';
+      device_type: 'desktop' | 'mobile';
+    }>
+  ): Promise<AdPlacementRecord | null>;
+
+  // Admin Analytics & Management
   getAdminAnalytics(): Promise<Record<string, unknown>>;
   listAdminSubmissions(): Promise<Array<Record<string, unknown>>>;
   reviewSubmission(
@@ -135,7 +253,7 @@ export interface DataStore {
     adminId: EntityId,
     action: 'approve' | 'reject',
     adminNote: string | null
-  ): Promise<{ approvedServerId?: EntityId; notFound?: boolean }>;
+  ): Promise<{ approvedServerId?: number; notFound?: boolean }>;
   listAdminServers(): Promise<Array<Record<string, unknown>>>;
   createAdminServer(
     adminId: EntityId,
@@ -143,7 +261,7 @@ export interface DataStore {
   ): Promise<Record<string, unknown>>;
   updateAdminServer(
     id: EntityId,
-    input: Partial<ServerSubmissionInput> & { is_featured?: boolean; is_sponsored?: boolean }
+    input: Partial<ServerSubmissionInput & { is_featured: boolean; is_sponsored: boolean }>
   ): Promise<Record<string, unknown> | null>;
   deleteServer(id: EntityId): Promise<void>;
   clearDemoData(): Promise<void>;
@@ -180,8 +298,11 @@ export interface DataStore {
       banner_image: string;
       target_url: string;
       status: string;
+      image_asset_id?: number | null;
+      device_target?: 'all' | 'desktop' | 'mobile';
+      placement_slot?: string | null;
     }
-  ): Promise<{ id: EntityId } | null>;
+  ): Promise<{ id: number } | null>;
   updateAdminCampaign(
     id: EntityId,
     input: {
@@ -190,13 +311,24 @@ export interface DataStore {
       banner_subtitle?: string;
       banner_image?: string;
       target_url?: string;
+      image_approval_status?: 'pending' | 'approved' | 'rejected';
+      image_rejection_reason?: string | null;
+      rejection_reason?: string | null;
+      device_target?: 'all' | 'desktop' | 'mobile';
+      placement_slot?: string | null;
     }
   ): Promise<boolean>;
+  reviewAdminCampaign(
+    id: EntityId,
+    adminId: EntityId,
+    action: 'approve' | 'reject' | 'pause' | 'activate',
+    reason?: string | null
+  ): Promise<{ ok: boolean; error?: string }>;
   listAdminPayments(): Promise<Array<Record<string, unknown>>>;
   verifyPayment(
     paymentId: EntityId,
     adminId: EntityId,
-    action: 'approve' | 'reject',
+    action: 'approve' | 'reject' | 'cancel',
     adminNote: string | null
   ): Promise<{ ok: boolean }>;
   listUsers(): Promise<AuthUserRecord[]>;

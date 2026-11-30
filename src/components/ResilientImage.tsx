@@ -1,11 +1,13 @@
 import { Shield } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { getAuthToken } from '../lib/api.ts';
 
 interface ResilientImageProps {
   src: string;
   alt: string;
   className?: string;
   fallbackTitle?: string;
+  useBearerAuth?: boolean;
 }
 
 export function ResilientImage({
@@ -13,10 +15,57 @@ export function ResilientImage({
   alt,
   className = '',
   fallbackTitle,
+  useBearerAuth = false,
 }: ResilientImageProps) {
   const [failed, setFailed] = useState(false);
+  const [resolvedSrc, setResolvedSrc] = useState<string>(src);
 
-  if (!src || failed) {
+  useEffect(() => {
+    setFailed(false);
+    if (!src) {
+      setResolvedSrc('');
+      return;
+    }
+
+    const shouldFetchWithBearer =
+      useBearerAuth && src.startsWith('/api/ads/media/') && Boolean(getAuthToken());
+
+    if (!shouldFetchWithBearer) {
+      setResolvedSrc(src);
+      return;
+    }
+
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    const token = getAuthToken();
+
+    fetch(src, {
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Image load failed');
+        const blob = await res.blob();
+        objectUrl = URL.createObjectURL(blob);
+        if (!cancelled) {
+          setResolvedSrc(objectUrl);
+          setFailed(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFailed(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [src, useBearerAuth]);
+
+  if (!src || !resolvedSrc || failed) {
     return (
       <div
         className={`flex flex-col items-center justify-center bg-gradient-to-br from-[#121622] via-[#0B0D14] to-[#1A1114] text-[#9A958C] border border-white/[0.06] ${className}`}
@@ -35,7 +84,7 @@ export function ResilientImage({
 
   return (
     <img
-      src={src}
+      src={resolvedSrc}
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}

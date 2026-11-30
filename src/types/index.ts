@@ -4,7 +4,7 @@ export type UserStatus = 'active' | 'suspended';
 export type ServerStatus = 'online' | 'upcoming' | 'closed';
 export type SubmissionApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type CampaignStatus = 'pending_payment' | 'active' | 'paused' | 'rejected' | 'expired';
-export type PaymentStatus = 'pending' | 'approved' | 'rejected';
+export type PaymentStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
 
 export interface UserProfile {
   id: EntityId;
@@ -117,15 +117,39 @@ export interface AdvertisingCampaign {
   server_id: EntityId | null;
   server_name: string;
   placement: string;
+  placement_slot?: string | null;
+  device_target?: 'all' | 'desktop' | 'mobile';
   banner_title: string;
   banner_subtitle: string;
   banner_image: string;
+  image_asset_id?: number | null;
+  image_approval_status?: 'pending' | 'approved' | 'rejected';
+  image_rejection_reason?: string | null;
+  rejection_reason?: string | null;
   target_url: string;
   status: CampaignStatus;
   starts_at: string | null;
   ends_at: string | null;
   impressions?: number;
   clicks?: number;
+  ctr?: number;
+  desktop_impressions?: number;
+  mobile_impressions?: number;
+  desktop_clicks?: number;
+  mobile_clicks?: number;
+  daily_series?: Array<{
+    date: string;
+    label: string;
+    impressions: number;
+    clicks: number;
+    desktop_impressions: number;
+    mobile_impressions: number;
+  }>;
+  weekly_series?: Array<{
+    week: string;
+    impressions: number;
+    clicks: number;
+  }>;
   is_demo: boolean;
   created_at: string;
 }
@@ -146,8 +170,51 @@ export interface PaymentRecord {
   sender_name: string;
   status: PaymentStatus;
   admin_note: string | null;
+  rejection_reason?: string | null;
   verified_at: string | null;
   created_at: string;
+}
+
+export interface BankSettings {
+  id: number;
+  bank_name: string;
+  account_holder: string;
+  iban: string;
+  payment_description: string;
+  instructions: string;
+  updated_at: string;
+}
+
+export type AdPlacementSlotKey =
+  | 'desktop_left'
+  | 'desktop_right'
+  | 'desktop_top'
+  | 'desktop_popup'
+  | 'mobile_top'
+  | 'mobile_inline'
+  | 'mobile_popup';
+
+export interface AdPlacement {
+  id: number;
+  slot_key: AdPlacementSlotKey;
+  name: string;
+  device_type: 'desktop' | 'mobile';
+  is_active: boolean;
+  campaign_id: number | null;
+  title: string;
+  subtitle: string;
+  image_url: string;
+  target_url: string;
+  starts_at: string | null;
+  ends_at: string | null;
+  popup_cooldown_hours: number;
+  status: 'active' | 'inactive' | 'expired';
+  updated_at: string;
+  campaign_server_name?: string;
+  campaign_title?: string;
+  campaign_subtitle?: string;
+  campaign_image?: string;
+  campaign_target_url?: string;
 }
 
 export interface Announcement {
@@ -178,6 +245,10 @@ export interface AnalyticsOverview {
   serverDetailViews: number;
   adImpressions: number;
   adClicks: number;
+  desktopAdImpressions?: number;
+  mobileAdImpressions?: number;
+  desktopAdClicks?: number;
+  mobileAdClicks?: number;
   ctrPercent: number;
   dailySeries: Array<{
     date: string;
@@ -187,6 +258,8 @@ export interface AnalyticsOverview {
     detailViews: number;
     impressions: number;
     clicks: number;
+    desktopImpressions?: number;
+    mobileImpressions?: number;
   }>;
   weeklySeries: Array<{
     week: string;
@@ -214,6 +287,8 @@ export interface AnalyticsOverview {
     status: CampaignStatus;
     impressions: number;
     clicks: number;
+    desktop_impressions?: number;
+    mobile_impressions?: number;
     ctr: number;
   }>;
 }

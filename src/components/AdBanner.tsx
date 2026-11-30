@@ -1,7 +1,7 @@
 import { ArrowRight, Megaphone } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useRouter } from '../context/RouterContext.tsx';
-import { apiRequest, safeExternalUrl } from '../lib/api.ts';
+import { apiRequest, getClientDeviceType, safeExternalUrl } from '../lib/api.ts';
 import type { AdvertisingCampaign, EntityId } from '../types/index.ts';
 import { ResilientImage } from './ResilientImage.tsx';
 
@@ -19,21 +19,39 @@ export function AdBanner({ campaign }: AdBannerProps) {
     const node = containerRef.current;
     if (!node) return;
 
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && String(impressionTrackedRef.current) !== String(campaign.id)) {
-          impressionTrackedRef.current = campaign.id;
-          apiRequest('/api/analytics/ad-event', {
-            method: 'POST',
-            body: JSON.stringify({ campaign_id: campaign.id, event_type: 'impression' }),
-          }).catch(() => {});
+        const visible = entries.some((e) => e.isIntersecting);
+        if (visible && String(impressionTrackedRef.current) !== String(campaign.id)) {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (String(impressionTrackedRef.current) === String(campaign.id)) return;
+            impressionTrackedRef.current = campaign.id;
+            apiRequest('/api/analytics/ad-event', {
+              method: 'POST',
+              body: JSON.stringify({
+                campaign_id: campaign.id,
+                event_type: 'impression',
+                device_type: getClientDeviceType(),
+                placement_slot: 'homepage_banner',
+              }),
+            }).catch(() => {});
+          }, 400);
+        } else if (!visible && timer) {
+          clearTimeout(timer);
+          timer = null;
         }
       },
       { threshold: 0.4 }
     );
 
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      if (timer) clearTimeout(timer);
+      observer.disconnect();
+    };
   }, [campaign]);
 
   const handleClick = () => {
@@ -43,12 +61,21 @@ export function AdBanner({ campaign }: AdBannerProps) {
     }
     apiRequest('/api/analytics/ad-event', {
       method: 'POST',
-      body: JSON.stringify({ campaign_id: campaign.id, event_type: 'click' }),
+      body: JSON.stringify({
+        campaign_id: campaign.id,
+        event_type: 'click',
+        device_type: getClientDeviceType(),
+        placement_slot: 'homepage_banner',
+      }),
     }).catch(() => {});
 
     const safeTarget = safeExternalUrl(campaign.target_url);
     if (safeTarget) {
-      navigate(safeTarget);
+      if (safeTarget.startsWith('/')) {
+        navigate(safeTarget);
+      } else {
+        window.location.assign(safeTarget);
+      }
     }
   };
 

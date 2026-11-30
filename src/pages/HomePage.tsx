@@ -1,11 +1,13 @@
 import { ArrowRight, Calendar, ChevronRight, Flame, Search, Sparkles, TrendingUp } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { AdBanner } from '../components/AdBanner.tsx';
+import { MobileInlineAd } from '../components/AdPlacements.tsx';
 import { ResilientImage } from '../components/ResilientImage.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, formatDateTr } from '../lib/api.ts';
 import type {
+  AdPlacement,
   AdvertisingCampaign,
   Announcement,
   Category,
@@ -24,7 +26,11 @@ interface HomeData {
   stats: PlatformStats;
 }
 
-export function HomePage() {
+export function HomePage({
+  mobileInlinePlacement,
+}: {
+  mobileInlinePlacement?: AdPlacement;
+} = {}) {
   const { navigate, setSeoMeta } = useRouter();
   const [data, setData] = useState<HomeData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -226,6 +232,7 @@ export function HomePage() {
         {/* Ad Banner Slot */}
         <section aria-label="Sponsorlu Reklam Alanı">
           <AdBanner campaign={activeBanner} />
+          <MobileInlineAd placement={mobileInlinePlacement} />
         </section>
 
         {/* Server Categories */}

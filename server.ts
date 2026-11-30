@@ -6,6 +6,8 @@ import { createApiApp } from './server/api.ts';
 import { resolveSessionSecret } from './server/auth.ts';
 import { createSqliteDiscoveryStore } from './server/discovery/repo-sqlite.ts';
 import { createSupabaseDiscoveryStore } from './server/discovery/repo-supabase.ts';
+import { createLocalMediaStorage } from './server/storage-local.ts';
+import { createSupabaseMediaStorage } from './server/storage-supabase.ts';
 import { getStore } from './server/store.ts';
 import { isSupabaseConfigured } from './server/supabase.ts';
 
@@ -15,6 +17,8 @@ const isProduction = process.env.NODE_ENV === 'production';
 const store = getStore();
 const discoveryStore =
   store.mode === 'supabase' ? createSupabaseDiscoveryStore() : createSqliteDiscoveryStore();
+const mediaStorage =
+  store.mode === 'supabase' ? createSupabaseMediaStorage() : createLocalMediaStorage();
 
 const apiApp = createApiApp((c) => {
   const clientIp =
@@ -25,6 +29,7 @@ const apiApp = createApiApp((c) => {
   return {
     store,
     discoveryStore,
+    mediaStorage,
     supabaseConfigured: isSupabaseConfigured(),
     sessionSecret: resolveSessionSecret(
       process.env.SESSION_SECRET,
@@ -79,7 +84,13 @@ async function startServer() {
         headers.set('x-forwarded-for', req.ip);
       }
 
-      const rawBody = await readRawRequestBody(req);
+      const isUploadRoute =
+        req.originalUrl.startsWith('/api/user/ad-uploads') ||
+        req.originalUrl.startsWith('/api/admin/ad-uploads');
+      const rawBody = await readRawRequestBody(
+        req,
+        isUploadRoute ? 6 * 1024 * 1024 : 1024 * 1024
+      );
       const webReq = new Request(fullUrl, {
         method: req.method,
         headers,
@@ -95,7 +106,7 @@ async function startServer() {
       res.send(buf);
     } catch (err) {
       if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
-        res.status(413).json({ error: 'İstek gövdesi 1MB sınırını aşıyor.' });
+        res.status(413).json({ error: 'İstek gövdesi izin verilen boyut sınırını aşıyor.' });
         return;
       }
       next(err);

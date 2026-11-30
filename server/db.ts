@@ -95,12 +95,24 @@ export function initializeDatabase(): void {
       name TEXT NOT NULL,
       slug TEXT NOT NULL UNIQUE,
       price_tl REAL NOT NULL,
-      duration_days INTEGER NOT NULL DEFAULT 30,
+      duration_days INTEGER NOT NULL DEFAULT 7,
       placement TEXT NOT NULL CHECK (placement IN ('listing_highlight', 'featured_grid', 'premium_spotlight', 'homepage_banner')),
       description TEXT NOT NULL,
       features TEXT NOT NULL DEFAULT '[]',
       is_active INTEGER NOT NULL DEFAULT 1,
       sort_order INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS ad_media_assets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      storage_key TEXT NOT NULL UNIQUE,
+      storage_provider TEXT NOT NULL DEFAULT 'local_fs' CHECK (storage_provider IN ('supabase_storage', 'local_fs', 'r2')),
+      mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+      byte_size INTEGER NOT NULL,
+      original_filename TEXT NOT NULL DEFAULT '',
+      approval_status TEXT NOT NULL DEFAULT 'pending' CHECK (approval_status IN ('pending', 'approved', 'rejected')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS advertising_campaigns (
@@ -118,6 +130,13 @@ export function initializeDatabase(): void {
       starts_at TEXT,
       ends_at TEXT,
       is_demo INTEGER NOT NULL DEFAULT 0,
+      image_asset_id INTEGER REFERENCES ad_media_assets(id) ON DELETE SET NULL,
+      image_approval_status TEXT NOT NULL DEFAULT 'approved' CHECK (image_approval_status IN ('pending', 'approved', 'rejected')),
+      image_rejection_reason TEXT,
+      device_target TEXT NOT NULL DEFAULT 'all' CHECK (device_target IN ('all', 'desktop', 'mobile')),
+      placement_slot TEXT,
+      rejection_reason TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -129,13 +148,43 @@ export function initializeDatabase(): void {
       amount_tl REAL NOT NULL,
       currency TEXT NOT NULL DEFAULT 'TRY',
       payment_method TEXT NOT NULL DEFAULT 'bank_transfer',
-      reference_code TEXT NOT NULL,
+      reference_code TEXT NOT NULL DEFAULT '',
       sender_name TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
       admin_note TEXT,
+      rejection_reason TEXT,
       verified_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
       verified_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS bank_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      bank_name TEXT NOT NULL DEFAULT '',
+      account_holder TEXT NOT NULL DEFAULT '',
+      iban TEXT NOT NULL DEFAULT '',
+      payment_description TEXT NOT NULL DEFAULT '',
+      instructions TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ad_placements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slot_key TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      device_type TEXT NOT NULL CHECK (device_type IN ('desktop', 'mobile')),
+      is_active INTEGER NOT NULL DEFAULT 0,
+      campaign_id INTEGER REFERENCES advertising_campaigns(id) ON DELETE SET NULL,
+      title TEXT NOT NULL DEFAULT '',
+      subtitle TEXT NOT NULL DEFAULT '',
+      image_url TEXT NOT NULL DEFAULT '',
+      target_url TEXT NOT NULL DEFAULT '',
+      starts_at TEXT,
+      ends_at TEXT,
+      popup_cooldown_hours INTEGER NOT NULL DEFAULT 12,
+      status TEXT NOT NULL DEFAULT 'inactive' CHECK (status IN ('active', 'inactive', 'expired')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS page_views (
@@ -152,6 +201,8 @@ export function initializeDatabase(): void {
       campaign_id INTEGER NOT NULL REFERENCES advertising_campaigns(id) ON DELETE CASCADE,
       event_type TEXT NOT NULL CHECK (event_type IN ('impression', 'click')),
       visitor_hash TEXT NOT NULL,
+      device_type TEXT NOT NULL DEFAULT 'desktop' CHECK (device_type IN ('desktop', 'mobile')),
+      placement_slot TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -186,6 +237,7 @@ export function initializeDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_servers_type ON servers(server_type);
     CREATE INDEX IF NOT EXISTS idx_page_views_created ON page_views(created_at);
     CREATE INDEX IF NOT EXISTS idx_ad_events_campaign ON advertisement_events(campaign_id, event_type);
+    CREATE INDEX IF NOT EXISTS idx_ad_media_user ON ad_media_assets(user_id);
 
     CREATE TABLE IF NOT EXISTS discovery_sources (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -316,6 +368,7 @@ export function initializeDatabase(): void {
   `);
 
   migrateSqliteDiscoveryV2Columns();
+  migrateSqliteAdsV2Schema();
   seedInitialData();
 }
 
@@ -336,6 +389,97 @@ function migrateSqliteDiscoveryV2Columns(): void {
       db.exec(`ALTER TABLE discovery_candidates ADD COLUMN ${colName} ${colDef};`);
     }
   }
+}
+
+function migrateSqliteAdsV2Schema(): void {
+  // 1. advertising_campaigns V2 columns
+  const campCols = db.prepare('PRAGMA table_info(advertising_campaigns)').all() as Array<{ name: string }>;
+  const campSet = new Set(campCols.map((c) => c.name));
+  const campAdditions: Array<[string, string]> = [
+    ['image_asset_id', 'INTEGER REFERENCES ad_media_assets(id) ON DELETE SET NULL'],
+    ['image_approval_status', "TEXT NOT NULL DEFAULT 'approved'"],
+    ['image_rejection_reason', 'TEXT'],
+    ['device_target', "TEXT NOT NULL DEFAULT 'all'"],
+    ['placement_slot', 'TEXT'],
+    ['rejection_reason', 'TEXT'],
+    ['updated_at', 'TEXT'],
+  ];
+  for (const [colName, colDef] of campAdditions) {
+    if (!campSet.has(colName)) {
+      db.exec(`ALTER TABLE advertising_campaigns ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+
+  // 2. advertisement_events V2 columns
+  const evCols = db.prepare('PRAGMA table_info(advertisement_events)').all() as Array<{ name: string }>;
+  const evSet = new Set(evCols.map((c) => c.name));
+  if (!evSet.has('device_type')) {
+    db.exec("ALTER TABLE advertisement_events ADD COLUMN device_type TEXT NOT NULL DEFAULT 'desktop';");
+  }
+  if (!evSet.has('placement_slot')) {
+    db.exec('ALTER TABLE advertisement_events ADD COLUMN placement_slot TEXT;');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_ad_events_camp_created ON advertisement_events(campaign_id, created_at);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_ad_events_device ON advertisement_events(campaign_id, event_type, device_type);');
+
+  // 3. payments V2 migration (preserve rows while upgrading status CHECK to include 'cancelled' & adding rejection_reason)
+  const paySchemaRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'")
+    .get() as { sql?: string } | undefined;
+  if (paySchemaRow?.sql && !paySchemaRow.sql.includes("'cancelled'")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec(`
+        BEGIN;
+        CREATE TABLE payments_v2_mig (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id INTEGER NOT NULL REFERENCES advertising_campaigns(id) ON DELETE CASCADE,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          package_id INTEGER NOT NULL REFERENCES advertising_packages(id),
+          amount_tl REAL NOT NULL,
+          currency TEXT NOT NULL DEFAULT 'TRY',
+          payment_method TEXT NOT NULL DEFAULT 'bank_transfer',
+          reference_code TEXT NOT NULL DEFAULT '',
+          sender_name TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+          admin_note TEXT,
+          rejection_reason TEXT,
+          verified_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          verified_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO payments_v2_mig (
+          id, campaign_id, user_id, package_id, amount_tl, currency, payment_method,
+          reference_code, sender_name, status, admin_note, rejection_reason, verified_by, verified_at, created_at
+        )
+        SELECT id, campaign_id, user_id, package_id, amount_tl, currency, payment_method,
+               COALESCE(reference_code, ''), sender_name, status, admin_note, NULL, verified_by, verified_at, created_at
+        FROM payments;
+        DROP TABLE payments;
+        ALTER TABLE payments_v2_mig RENAME TO payments;
+        COMMIT;
+      `);
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } else {
+    const payCols = db.prepare('PRAGMA table_info(payments)').all() as Array<{ name: string }>;
+    const paySet = new Set(payCols.map((c) => c.name));
+    if (!paySet.has('rejection_reason')) {
+      db.exec('ALTER TABLE payments ADD COLUMN rejection_reason TEXT;');
+    }
+  }
+
+  // 4. Enforce 7-day duration across all packages (preserve existing custom prices/names)
+  db.exec('UPDATE advertising_packages SET duration_days = 7 WHERE duration_days != 7;');
+  db.exec(`
+    UPDATE advertising_packages
+    SET features = REPLACE(REPLACE(REPLACE(features, '14 gün', '7 gün'), '21 gün', '7 gün'), '30 gün', '7 gün')
+    WHERE features LIKE '%14 gün%' OR features LIKE '%21 gün%' OR features LIKE '%30 gün%';
+  `);
 }
 
 function seedInitialData(): void {
@@ -367,46 +511,73 @@ function seedInitialData(): void {
         'Standart',
         'standart',
         250,
-        14,
+        7,
         'listing_highlight',
         'Sunucu rehberinde belirgin çerçeve ve öncelikli listeleme sırası.',
-        JSON.stringify(['14 gün liste vurgusu', 'Doğrulanmış sunucu işareti', 'Temel tıklama raporlaması']),
+        JSON.stringify(['7 gün liste vurgusu', 'Doğrulanmış sunucu işareti', 'Masaüstü ve mobil gösterim raporu']),
         1,
       ],
       [
         'Öne Çıkan',
         'one-cikan',
         500,
-        21,
+        7,
         'featured_grid',
         'Ana sayfa öne çıkanlar bölümünde görünürlük ve kategori üst sırası.',
-        JSON.stringify(['21 gün ana sayfa vitrini', 'Kategori filtrelerinde üst sıra', 'Açılış takvimi vurgusu']),
+        JSON.stringify(['7 gün ana sayfa vitrini', 'Kategori filtrelerinde üst sıra', 'Açılış takvimi vurgusu']),
         2,
       ],
       [
         'Premium',
         'premium',
         1000,
-        30,
+        7,
         'premium_spotlight',
-        'Sponsorlu rozet, geniş kart sunumu ve tam ay boyunca maksimum erişim.',
-        JSON.stringify(['30 gün sponsorlu vitrin', 'Detay sayfası galeri desteği', 'Haftalık performans özeti']),
+        'Sponsorlu rozet, geniş kart sunumu ve hafta boyunca maksimum erişim.',
+        JSON.stringify(['7 gün sponsorlu vitrin', 'Detaylı günlük ve haftalık CTR raporu', 'Masaüstü + mobil öncelikli görünüm']),
         3,
       ],
       [
         'Ana Sayfa Sponsorluğu',
         'ana-sayfa-sponsorlugu',
         1500,
-        30,
+        7,
         'homepage_banner',
         'Ana sayfa özel geniş afiş alanı ve en yüksek tıklama dönüşümü.',
-        JSON.stringify(['30 gün geniş afiş alanı', 'En yüksek öncelikli yerleşim', 'Gerçek zamanlı gösterim ve CTR takibi']),
+        JSON.stringify(['7 gün geniş afiş alanı', 'En yüksek öncelikli yerleşim', 'Gerçek zamanlı gösterim ve cihaz bazlı CTR']),
         4,
       ],
     ];
     for (const p of packages) {
       insertPkg.run(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
     }
+  }
+
+  const bankCount = (db.prepare('SELECT COUNT(*) as c FROM bank_settings').get() as { c: number }).c;
+  if (bankCount === 0) {
+    db.prepare(`
+      INSERT INTO bank_settings (id, bank_name, account_holder, iban, payment_description, instructions)
+      VALUES (1, '', '', '', 'ServerRadar 7 Günlük Reklam Paketi', ?)
+    `).run(
+      'Ödemenizi yukarıdaki banka hesabına havale/EFT ile gönderdikten sonra ödeme bildirimi formunu doldurun. Yöneticimiz banka hesabını kontrol ederek kampanyanızı onaylayacaktır.'
+    );
+  }
+
+  const placementSlots: Array<[string, string, 'desktop' | 'mobile']> = [
+    ['desktop_left', 'Masaüstü Sol Dikey Reklam', 'desktop'],
+    ['desktop_right', 'Masaüstü Sağ Dikey Reklam', 'desktop'],
+    ['desktop_top', 'Masaüstü Üst Yatay Banner', 'desktop'],
+    ['desktop_popup', 'Masaüstü Açılış Popup Reklamı', 'desktop'],
+    ['mobile_top', 'Mobil Üst Banner', 'mobile'],
+    ['mobile_inline', 'Mobil İçerik İçi Reklam', 'mobile'],
+    ['mobile_popup', 'Mobil Açılış Popup Reklamı', 'mobile'],
+  ];
+  const insPlace = db.prepare(`
+    INSERT OR IGNORE INTO ad_placements (slot_key, name, device_type, is_active, status, popup_cooldown_hours)
+    VALUES (?, ?, ?, 0, 'inactive', 12)
+  `);
+  for (const [slotKey, name, deviceType] of placementSlots) {
+    insPlace.run(slotKey, name, deviceType);
   }
 
   const srvCount = (db.prepare('SELECT COUNT(*) as c FROM servers').get() as { c: number }).c;
@@ -596,8 +767,8 @@ function seedInitialData(): void {
       db.prepare(`
         INSERT INTO advertising_campaigns (
           user_id, package_id, server_id, server_name, placement, banner_title,
-          banner_subtitle, banner_image, target_url, status, starts_at, ends_at, is_demo
-        ) VALUES (NULL, ?, ?, ?, 'homepage_banner', ?, ?, ?, ?, 'active', datetime('now'), datetime('now', '+30 days'), 1)
+          banner_subtitle, banner_image, target_url, status, starts_at, ends_at, is_demo, image_approval_status, device_target
+        ) VALUES (NULL, ?, ?, ?, 'homepage_banner', ?, ?, ?, ?, 'active', datetime('now'), datetime('now', '+7 days'), 1, 'approved', 'all')
       `).run(
         bannerPkg.id,
         dragonSrv?.id ?? null,

@@ -1,12 +1,18 @@
 import { slugifyTr } from './auth.ts';
 import type {
+  AdMediaAssetRecord,
+  AdPlacementRecord,
+  AdPlacementSlotKey,
   AuthUserRecord,
   AuthUserWithHash,
+  BankSettingsRecord,
   DataStore,
   EntityId,
   ServerSubmissionInput,
 } from './store-types.ts';
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from './supabase.ts';
+
+const FIXED_AD_DURATION_DAYS = 7;
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (raw == null) return fallback;
@@ -35,6 +41,21 @@ function formatPgError(err: PgErrorLike, context: string, status?: number): stri
     .map((p) => (typeof p === 'string' ? p.trim() : ''))
     .filter(Boolean);
   return `Supabase (${context}): ${parts.join(' | ') || 'Bilinmeyen hata'}`;
+}
+
+function isSchemaNotMigratedError(err: PgErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === '42703' ||
+    code === 'PGRST204' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the') ||
+    msg.includes('schema cache')
+  );
 }
 
 function assertOk<T>(
@@ -141,10 +162,61 @@ function formatPackageRow(row: Record<string, unknown>) {
     ...row,
     id: Number(row.id),
     price_tl: Number(row.price_tl),
-    duration_days: Number(row.duration_days),
+    duration_days: FIXED_AD_DURATION_DAYS,
     features: parseJsonSafe<string[]>(row.features, []),
     is_active: Boolean(row.is_active),
     sort_order: Number(row.sort_order || 0),
+  };
+}
+
+function formatPlacementRowSupabase(row: Record<string, unknown>): AdPlacementRecord {
+  const campRel = row.advertising_campaigns as
+    | {
+        server_name?: string;
+        banner_title?: string;
+        banner_subtitle?: string;
+        banner_image?: string;
+        target_url?: string;
+        status?: string;
+        image_approval_status?: string;
+      }
+    | null
+    | undefined;
+  return {
+    id: Number(row.id),
+    slot_key: String(row.slot_key) as AdPlacementSlotKey,
+    name: String(row.name || row.slot_key),
+    device_type: row.device_type === 'mobile' ? 'mobile' : 'desktop',
+    is_active: Boolean(row.is_active),
+    campaign_id: row.campaign_id != null ? Number(row.campaign_id) : null,
+    title: String(row.title || ''),
+    subtitle: String(row.subtitle || ''),
+    image_url: String(row.image_url || ''),
+    target_url: String(row.target_url || ''),
+    starts_at: row.starts_at != null ? String(row.starts_at) : null,
+    ends_at: row.ends_at != null ? String(row.ends_at) : null,
+    popup_cooldown_hours: Number(row.popup_cooldown_hours || 12),
+    status: (String(row.status || 'inactive') as AdPlacementRecord['status']),
+    updated_at: String(row.updated_at || ''),
+    campaign_server_name: campRel?.server_name ? String(campRel.server_name) : undefined,
+    campaign_title: campRel?.banner_title ? String(campRel.banner_title) : undefined,
+    campaign_subtitle: campRel?.banner_subtitle ? String(campRel.banner_subtitle) : undefined,
+    campaign_image: campRel?.banner_image ? String(campRel.banner_image) : undefined,
+    campaign_target_url: campRel?.target_url ? String(campRel.target_url) : undefined,
+  };
+}
+
+function formatAdMediaAssetRow(row: Record<string, unknown>): AdMediaAssetRecord {
+  return {
+    id: Number(row.id),
+    user_id: row.user_id != null ? String(row.user_id) : null,
+    storage_key: String(row.storage_key),
+    storage_provider: String(row.storage_provider) as AdMediaAssetRecord['storage_provider'],
+    mime_type: String(row.mime_type) as AdMediaAssetRecord['mime_type'],
+    byte_size: Number(row.byte_size),
+    original_filename: String(row.original_filename || ''),
+    approval_status: String(row.approval_status) as AdMediaAssetRecord['approval_status'],
+    created_at: String(row.created_at),
   };
 }
 
@@ -197,6 +269,43 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       });
     }
     return map;
+  }
+
+  async function expireEndedSupabaseAds(): Promise<{
+    expiredCampaigns: number;
+    expiredPlacements: number;
+  }> {
+    const supabase = client();
+    const nowIso = new Date().toISOString();
+    let campRes = await supabase
+      .from('advertising_campaigns')
+      .update({ status: 'expired', updated_at: nowIso })
+      .eq('status', 'active')
+      .not('ends_at', 'is', null)
+      .lte('ends_at', nowIso)
+      .select('id');
+    if (isSchemaNotMigratedError(campRes.error)) {
+      campRes = await supabase
+        .from('advertising_campaigns')
+        .update({ status: 'expired' })
+        .eq('status', 'active')
+        .not('ends_at', 'is', null)
+        .lte('ends_at', nowIso)
+        .select('id');
+    }
+
+    const placeRes = await supabase
+      .from('ad_placements')
+      .update({ status: 'expired', is_active: false, updated_at: nowIso })
+      .eq('is_active', true)
+      .not('ends_at', 'is', null)
+      .lte('ends_at', nowIso)
+      .select('id');
+
+    return {
+      expiredCampaigns: Array.isArray(campRes.data) ? campRes.data.length : 0,
+      expiredPlacements: Array.isArray(placeRes.data) ? placeRes.data.length : 0,
+    };
   }
 
   return {
@@ -363,7 +472,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     },
 
     async getHomeData() {
+      await expireEndedSupabaseAds();
       const supabase = client();
+      const nowIso = new Date().toISOString();
       const [
         featuredRows,
         recentRows,
@@ -401,6 +512,8 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .from('advertising_campaigns')
           .select('*, advertising_packages(name)')
           .eq('status', 'active')
+          .eq('image_approval_status', 'approved')
+          .or(`ends_at.is.null,ends_at.gt.${nowIso}`)
           .order('created_at', { ascending: false }),
         supabase
           .from('announcements')
@@ -409,6 +522,16 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .order('published_at', { ascending: false })
           .limit(4),
       ]);
+
+      let resolvedBannersRows = bannersRows;
+      if (isSchemaNotMigratedError(resolvedBannersRows.error)) {
+        resolvedBannersRows = await supabase
+          .from('advertising_campaigns')
+          .select('*, advertising_packages(name)')
+          .eq('status', 'active')
+          .or(`ends_at.is.null,ends_at.gt.${nowIso}`)
+          .order('created_at', { ascending: false });
+      }
 
       const featured = (assertOk(featuredRows, 'home:featured') || []).map((r) =>
         formatServerRow(r as Record<string, unknown>)
@@ -421,7 +544,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       const statRows = assertOk(allStatsRows, 'home:stats') || [];
       const rawCategories = assertOk(categoriesRows, 'home:categories') || [];
-      const rawBanners = assertOk(bannersRows, 'home:banners') || [];
+      const rawBanners = assertOk(resolvedBannersRows, 'home:banners') || [];
       const rawAnnouncements = assertOk(announcementsRows, 'home:announcements') || [];
 
       const typeCountMap = new Map<string, number>();
@@ -767,7 +890,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       return true;
     },
 
-    async recordAdEvent({ campaign_id, event_type, visitor_hash }) {
+    async recordAdEvent({ campaign_id, event_type, visitor_hash, device_type, placement_slot }) {
       const campId = toPositiveInt(campaign_id);
       if (!campId) return false;
       const supabase = client();
@@ -777,14 +900,22 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       if (!existing) return false;
 
-      assertOk(
-        await supabase.from('advertisement_events').insert({
+      const safeDevice = device_type === 'mobile' ? 'mobile' : 'desktop';
+      let insertRes = await supabase.from('advertisement_events').insert({
+        campaign_id: campId,
+        event_type,
+        visitor_hash,
+        device_type: safeDevice,
+        placement_slot: placement_slot ?? null,
+      });
+      if (isSchemaNotMigratedError(insertRes.error)) {
+        insertRes = await supabase.from('advertisement_events').insert({
           campaign_id: campId,
           event_type,
           visitor_hash,
-        }),
-        'recordAdEvent:insert'
-      );
+        });
+      }
+      assertOk(insertRes, 'recordAdEvent:insert');
       return true;
     },
 
@@ -922,6 +1053,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     },
 
     async listUserCampaignsAndPayments(userId) {
+      await expireEndedSupabaseAds();
       const supabase = client();
       const uid = String(userId);
       const [campRes, payRes] = await Promise.all([
@@ -941,31 +1073,113 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       const rawPayments = assertOk(payRes, 'listUserCampaigns:payments') || [];
 
       const campIds = rawCampaigns.map((c) => Number(c.id));
-      const eventCounts = new Map<number, { impressions: number; clicks: number }>();
+      const eventsMap = new Map<
+        number,
+        Array<{ event_type: string; device_type: string; created_at: string }>
+      >();
       if (campIds.length > 0) {
-        const events =
-          assertOk(
-            await supabase
-              .from('advertisement_events')
-              .select('campaign_id, event_type')
-              .in('campaign_id', campIds),
-            'listUserCampaigns:events'
-          ) || [];
+        let evRes: {
+          data: Array<Record<string, unknown>> | null;
+          error: PgErrorLike | null;
+        } = await supabase
+          .from('advertisement_events')
+          .select('campaign_id, event_type, device_type, created_at')
+          .in('campaign_id', campIds);
+        if (isSchemaNotMigratedError(evRes.error)) {
+          evRes = await supabase
+            .from('advertisement_events')
+            .select('campaign_id, event_type, created_at')
+            .in('campaign_id', campIds);
+        }
+        const events = assertOk(evRes, 'listUserCampaigns:events') || [];
         for (const ev of events) {
           const cid = Number(ev.campaign_id);
-          const cur = eventCounts.get(cid) || { impressions: 0, clicks: 0 };
-          if (ev.event_type === 'impression') cur.impressions += 1;
-          else if (ev.event_type === 'click') cur.clicks += 1;
-          eventCounts.set(cid, cur);
+          const list = eventsMap.get(cid) || [];
+          list.push({
+            event_type: String(ev.event_type),
+            device_type: ev.device_type === 'mobile' ? 'mobile' : 'desktop',
+            created_at: String(ev.created_at),
+          });
+          eventsMap.set(cid, list);
         }
       }
 
+      const now = Date.now();
       const campaigns = rawCampaigns.map((c) => {
         const row = c as Record<string, unknown>;
         const pkgRel = row.advertising_packages as { name?: string; price_tl?: number } | null | undefined;
         const { advertising_packages: _omit, ...rest } = row;
         const cid = Number(rest.id);
-        const counts = eventCounts.get(cid) || { impressions: 0, clicks: 0 };
+        const evs = eventsMap.get(cid) || [];
+        let impressions = 0;
+        let clicks = 0;
+        let desktopImpressions = 0;
+        let mobileImpressions = 0;
+        let desktopClicks = 0;
+        let mobileClicks = 0;
+
+        const dailyMap = new Map<
+          string,
+          { impressions: number; clicks: number; desktop_impressions: number; mobile_impressions: number }
+        >();
+        const weeklyMap = new Map<string, { impressions: number; clicks: number }>();
+
+        for (const ev of evs) {
+          const isMobile = ev.device_type === 'mobile';
+          if (ev.event_type === 'impression') {
+            impressions += 1;
+            if (isMobile) mobileImpressions += 1;
+            else desktopImpressions += 1;
+          } else if (ev.event_type === 'click') {
+            clicks += 1;
+            if (isMobile) mobileClicks += 1;
+            else desktopClicks += 1;
+          }
+          const dt = new Date(ev.created_at);
+          if (!Number.isNaN(dt.getTime())) {
+            const isoDay = dt.toISOString().slice(0, 10);
+            const cur = dailyMap.get(isoDay) || {
+              impressions: 0,
+              clicks: 0,
+              desktop_impressions: 0,
+              mobile_impressions: 0,
+            };
+            if (ev.event_type === 'impression') {
+              cur.impressions += 1;
+              if (isMobile) cur.mobile_impressions += 1;
+              else cur.desktop_impressions += 1;
+            } else if (ev.event_type === 'click') {
+              cur.clicks += 1;
+            }
+            dailyMap.set(isoDay, cur);
+
+            const wk = getIsoWeekKey(dt);
+            const curW = weeklyMap.get(wk) || { impressions: 0, clicks: 0 };
+            if (ev.event_type === 'impression') curW.impressions += 1;
+            else if (ev.event_type === 'click') curW.clicks += 1;
+            weeklyMap.set(wk, curW);
+          }
+        }
+
+        const daily_series = [];
+        for (let i = 6; i >= 0; i -= 1) {
+          const d = new Date(now - i * 86400000);
+          const isoDate = d.toISOString().slice(0, 10);
+          const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
+          const val = dailyMap.get(isoDate) || {
+            impressions: 0,
+            clicks: 0,
+            desktop_impressions: 0,
+            mobile_impressions: 0,
+          };
+          daily_series.push({ date: isoDate, label, ...val });
+        }
+
+        const weekly_series = [...weeklyMap.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .slice(-4)
+          .map(([week, val]) => ({ week, ...val }));
+
         return {
           ...rest,
           id: cid,
@@ -974,8 +1188,15 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           server_id: rest.server_id != null ? Number(rest.server_id) : null,
           package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
           price_tl: pkgRel?.price_tl != null ? Number(pkgRel.price_tl) : undefined,
-          impressions: counts.impressions,
-          clicks: counts.clicks,
+          impressions,
+          clicks,
+          ctr: impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0,
+          desktop_impressions: desktopImpressions,
+          mobile_impressions: mobileImpressions,
+          desktop_clicks: desktopClicks,
+          mobile_clicks: mobileClicks,
+          daily_series,
+          weekly_series,
           is_demo: Boolean(rest.is_demo),
         };
       });
@@ -1015,7 +1236,13 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       if (!pkg) return null;
 
+      const safeDeviceTarget =
+        input.device_target === 'desktop' || input.device_target === 'mobile'
+          ? input.device_target
+          : 'all';
+      const hasUploadedAsset = input.image_asset_id != null && Number(input.image_asset_id) > 0;
       const srvId = input.server_id != null ? toPositiveInt(input.server_id) : null;
+
       const camp = assertSingle(
         await supabase
           .from('advertising_campaigns')
@@ -1031,6 +1258,10 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             target_url: input.target_url,
             status: 'pending_payment',
             is_demo: false,
+            image_asset_id: hasUploadedAsset ? Number(input.image_asset_id) : null,
+            image_approval_status: 'pending',
+            device_target: safeDeviceTarget,
+            placement_slot: input.placement_slot ?? null,
           })
           .select('id')
           .single(),
@@ -1046,7 +1277,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           amount_tl: Number(pkg.price_tl),
           currency: 'TRY',
           payment_method: input.payment_method,
-          reference_code: input.reference_code,
+          reference_code: String(input.reference_code || ''),
           sender_name: input.sender_name,
           status: 'pending',
         }),
@@ -1056,7 +1287,291 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       return { campaignId };
     },
 
+    async cancelUserCampaign(userId, campaignId) {
+      const cid = toPositiveInt(campaignId);
+      if (!cid) return false;
+      const supabase = client();
+      const camp = assertOk(
+        await supabase
+          .from('advertising_campaigns')
+          .select('id, status')
+          .eq('id', cid)
+          .eq('user_id', String(userId))
+          .maybeSingle(),
+        'cancelUserCampaign:get'
+      );
+      if (!camp || camp.status !== 'pending_payment') return false;
+
+      const nowIso = new Date().toISOString();
+      assertOk(
+        await supabase
+          .from('advertising_campaigns')
+          .update({
+            status: 'rejected',
+            rejection_reason: 'Kullanıcı tarafından iptal edildi.',
+            updated_at: nowIso,
+          })
+          .eq('id', cid),
+        'cancelUserCampaign:camp'
+      );
+      assertOk(
+        await supabase
+          .from('payments')
+          .update({
+            status: 'cancelled',
+            admin_note: 'Kullanıcı tarafından iptal edildi.',
+          })
+          .eq('campaign_id', cid)
+          .eq('status', 'pending'),
+        'cancelUserCampaign:payment'
+      );
+      return true;
+    },
+
+    async createAdMediaAsset(input) {
+      const supabase = client();
+      const created = assertSingle(
+        await supabase
+          .from('ad_media_assets')
+          .insert({
+            user_id: input.user_id != null ? String(input.user_id) : null,
+            storage_key: input.storage_key,
+            storage_provider: input.storage_provider,
+            mime_type: input.mime_type,
+            byte_size: input.byte_size,
+            original_filename: input.original_filename,
+            approval_status: input.approval_status || 'pending',
+          })
+          .select('*')
+          .single(),
+        'createAdMediaAsset'
+      );
+      return formatAdMediaAssetRow(created);
+    },
+
+    async getAdMediaAssetByKey(storageKey) {
+      const supabase = client();
+      const row = assertOk(
+        await supabase
+          .from('ad_media_assets')
+          .select('*')
+          .eq('storage_key', storageKey)
+          .maybeSingle(),
+        'getAdMediaAssetByKey'
+      );
+      return row ? formatAdMediaAssetRow(row as Record<string, unknown>) : null;
+    },
+
+    async getAdMediaAssetById(id) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return null;
+      const supabase = client();
+      const row = assertOk(
+        await supabase.from('ad_media_assets').select('*').eq('id', idNum).maybeSingle(),
+        'getAdMediaAssetById'
+      );
+      return row ? formatAdMediaAssetRow(row as Record<string, unknown>) : null;
+    },
+
+    async getBankSettings(): Promise<BankSettingsRecord> {
+      const supabase = client();
+      const res = await supabase.from('bank_settings').select('*').eq('id', 1).maybeSingle();
+      if (isSchemaNotMigratedError(res.error)) {
+        return {
+          id: 1,
+          bank_name: '',
+          account_holder: '',
+          iban: '',
+          payment_description: '',
+          instructions: '',
+          updated_at: new Date().toISOString(),
+        };
+      }
+      const row = assertOk(res, 'getBankSettings');
+      if (!row) {
+        return {
+          id: 1,
+          bank_name: '',
+          account_holder: '',
+          iban: '',
+          payment_description: '',
+          instructions: '',
+          updated_at: new Date().toISOString(),
+        };
+      }
+      return {
+        id: Number(row.id),
+        bank_name: String(row.bank_name || ''),
+        account_holder: String(row.account_holder || ''),
+        iban: String(row.iban || ''),
+        payment_description: String(row.payment_description || ''),
+        instructions: String(row.instructions || ''),
+        updated_at: String(row.updated_at || ''),
+        updated_by: row.updated_by != null ? String(row.updated_by) : null,
+      };
+    },
+
+    async updateBankSettings(adminId, input): Promise<BankSettingsRecord> {
+      const supabase = client();
+      const nowIso = new Date().toISOString();
+      const row = assertSingle(
+        await supabase
+          .from('bank_settings')
+          .upsert({
+            id: 1,
+            bank_name: input.bank_name,
+            account_holder: input.account_holder,
+            iban: input.iban,
+            payment_description: input.payment_description,
+            instructions: input.instructions,
+            updated_at: nowIso,
+            updated_by: String(adminId),
+          })
+          .select('*')
+          .single(),
+        'updateBankSettings'
+      );
+      return {
+        id: Number(row.id),
+        bank_name: String(row.bank_name || ''),
+        account_holder: String(row.account_holder || ''),
+        iban: String(row.iban || ''),
+        payment_description: String(row.payment_description || ''),
+        instructions: String(row.instructions || ''),
+        updated_at: String(row.updated_at || ''),
+        updated_by: row.updated_by != null ? String(row.updated_by) : null,
+      };
+    },
+
+    async expireEndedAds() {
+      return expireEndedSupabaseAds();
+    },
+
+    async listPublicPlacements(deviceType = 'all') {
+      await expireEndedSupabaseAds();
+      const supabase = client();
+      const nowIso = new Date().toISOString();
+      let query = supabase
+        .from('ad_placements')
+        .select(
+          '*, advertising_campaigns(server_name, banner_title, banner_subtitle, banner_image, target_url, status, image_approval_status)'
+        )
+        .eq('is_active', true)
+        .eq('status', 'active')
+        .or(`starts_at.is.null,starts_at.lte.${nowIso}`)
+        .or(`ends_at.is.null,ends_at.gt.${nowIso}`)
+        .order('id', { ascending: true });
+
+      if (deviceType === 'desktop' || deviceType === 'mobile') {
+        query = query.eq('device_type', deviceType);
+      }
+
+      const res = await query;
+      if (isSchemaNotMigratedError(res.error)) {
+        return [];
+      }
+      const rows = assertOk(res, 'listPublicPlacements') || [];
+      return rows
+        .filter((raw) => {
+          const r = raw as Record<string, unknown>;
+          if (r.campaign_id != null) {
+            const cmp = r.advertising_campaigns as
+              | { status?: string; image_approval_status?: string }
+              | null
+              | undefined;
+            if (!cmp || cmp.status !== 'active') return false;
+            if (cmp.image_approval_status && cmp.image_approval_status !== 'approved') return false;
+          }
+          return true;
+        })
+        .map((r) => formatPlacementRowSupabase(r as Record<string, unknown>));
+    },
+
+    async listAdminPlacements() {
+      await expireEndedSupabaseAds();
+      const supabase = client();
+      const res = await supabase
+        .from('ad_placements')
+        .select(
+          '*, advertising_campaigns(server_name, banner_title, banner_subtitle, banner_image, target_url)'
+        )
+        .order('id', { ascending: true });
+      if (isSchemaNotMigratedError(res.error)) {
+        return [];
+      }
+      const rows = assertOk(res, 'listAdminPlacements') || [];
+      return rows.map((r) => formatPlacementRowSupabase(r as Record<string, unknown>));
+    },
+
+    async updateAdPlacement(slotOrId, input) {
+      const supabase = client();
+      const idNum = toPositiveInt(slotOrId);
+      const existing = assertOk(
+        idNum
+          ? await supabase.from('ad_placements').select('*').eq('id', idNum).maybeSingle()
+          : await supabase
+              .from('ad_placements')
+              .select('*')
+              .eq('slot_key', String(slotOrId))
+              .maybeSingle(),
+        'updateAdPlacement:get'
+      );
+      if (!existing) return null;
+
+      const isActive =
+        input.is_active !== undefined ? Boolean(input.is_active) : Boolean(existing.is_active);
+      const status =
+        input.status !== undefined
+          ? input.status
+          : isActive
+            ? 'active'
+            : String(existing.status) === 'expired'
+              ? 'expired'
+              : 'inactive';
+
+      const updated = assertSingle(
+        await supabase
+          .from('ad_placements')
+          .update({
+            is_active: isActive,
+            campaign_id:
+              input.campaign_id !== undefined
+                ? input.campaign_id
+                : (existing.campaign_id as number | null),
+            title: input.title !== undefined ? input.title : String(existing.title || ''),
+            subtitle: input.subtitle !== undefined ? input.subtitle : String(existing.subtitle || ''),
+            image_url: input.image_url !== undefined ? input.image_url : String(existing.image_url || ''),
+            target_url:
+              input.target_url !== undefined ? input.target_url : String(existing.target_url || ''),
+            starts_at:
+              input.starts_at !== undefined
+                ? input.starts_at
+                : (existing.starts_at as string | null),
+            ends_at:
+              input.ends_at !== undefined ? input.ends_at : (existing.ends_at as string | null),
+            popup_cooldown_hours:
+              input.popup_cooldown_hours !== undefined
+                ? Math.max(1, Number(input.popup_cooldown_hours))
+                : Number(existing.popup_cooldown_hours || 12),
+            status,
+            device_type:
+              input.device_type === 'desktop' || input.device_type === 'mobile'
+                ? input.device_type
+                : (String(existing.device_type) as 'desktop' | 'mobile'),
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', Number(existing.id))
+          .select(
+            '*, advertising_campaigns(server_name, banner_title, banner_subtitle, banner_image, target_url)'
+          )
+          .single(),
+        'updateAdPlacement:update'
+      );
+      return formatPlacementRowSupabase(updated);
+    },
+
     async getAdminAnalytics() {
+      await expireEndedSupabaseAds();
       const supabase = client();
       const now = Date.now();
       const ago1d = now - 86400000;
@@ -1069,8 +1584,6 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       const [
         totalPvRes,
         detailPvRes,
-        impRes,
-        clickRes,
         pvWindowRes,
         adWindowRes,
         topServersRes,
@@ -1083,20 +1596,12 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .select('id', { count: 'exact', head: true })
           .eq('page_type', 'server_detail'),
         supabase
-          .from('advertisement_events')
-          .select('id', { count: 'exact', head: true })
-          .eq('event_type', 'impression'),
-        supabase
-          .from('advertisement_events')
-          .select('id', { count: 'exact', head: true })
-          .eq('event_type', 'click'),
-        supabase
           .from('page_views')
           .select('visitor_hash, page_type, created_at')
           .gte('created_at', ago180dIso),
         supabase
           .from('advertisement_events')
-          .select('event_type, created_at')
+          .select('event_type, device_type, created_at')
           .gte('created_at', ago13dIso),
         supabase
           .from('servers')
@@ -1108,19 +1613,38 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .from('advertising_campaigns')
           .select('id, server_name, banner_title, status')
           .order('created_at', { ascending: false }),
-        supabase.from('advertisement_events').select('campaign_id, event_type'),
+        supabase.from('advertisement_events').select('campaign_id, event_type, device_type'),
       ]);
+
+      let resolvedAdWindowRes: {
+        data: Array<Record<string, unknown>> | null;
+        error: PgErrorLike | null;
+      } = adWindowRes;
+      if (isSchemaNotMigratedError(resolvedAdWindowRes.error)) {
+        resolvedAdWindowRes = await supabase
+          .from('advertisement_events')
+          .select('event_type, created_at')
+          .gte('created_at', ago13dIso);
+      }
+
+      let resolvedAllAdEventsRes: {
+        data: Array<Record<string, unknown>> | null;
+        error: PgErrorLike | null;
+      } = allAdEventsRes;
+      if (isSchemaNotMigratedError(resolvedAllAdEventsRes.error)) {
+        resolvedAllAdEventsRes = await supabase
+          .from('advertisement_events')
+          .select('campaign_id, event_type');
+      }
 
       if (totalPvRes.error) throw new Error(`Supabase (analytics:pvTotal): ${totalPvRes.error.message}`);
       if (detailPvRes.error) throw new Error(`Supabase (analytics:pvDetail): ${detailPvRes.error.message}`);
-      if (impRes.error) throw new Error(`Supabase (analytics:imps): ${impRes.error.message}`);
-      if (clickRes.error) throw new Error(`Supabase (analytics:clicks): ${clickRes.error.message}`);
 
       const pvRows = assertOk(pvWindowRes, 'analytics:pvWindow') || [];
-      const adRecentRows = assertOk(adWindowRes, 'analytics:adWindow') || [];
+      const adRecentRows = assertOk(resolvedAdWindowRes, 'analytics:adWindow') || [];
       const topServers = assertOk(topServersRes, 'analytics:topServers') || [];
       const campaigns = assertOk(campaignsRes, 'analytics:campaigns') || [];
-      const allAdEvents = assertOk(allAdEventsRes, 'analytics:allAdEvents') || [];
+      const allAdEvents = assertOk(resolvedAllAdEventsRes, 'analytics:allAdEvents') || [];
 
       const dailyVisitorsSet = new Set<string>();
       const weeklyVisitorsSet = new Set<string>();
@@ -1173,12 +1697,26 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         monthlyMap.set(mo, curM);
       }
 
-      const adDailyMap = new Map<string, { impressions: number; clicks: number }>();
+      const adDailyMap = new Map<
+        string,
+        { impressions: number; clicks: number; desktopImpressions: number; mobileImpressions: number }
+      >();
       for (const row of adRecentRows) {
         const isoDay = new Date(String(row.created_at)).toISOString().slice(0, 10);
-        const cur = adDailyMap.get(isoDay) || { impressions: 0, clicks: 0 };
-        if (row.event_type === 'impression') cur.impressions += 1;
-        else if (row.event_type === 'click') cur.clicks += 1;
+        const cur = adDailyMap.get(isoDay) || {
+          impressions: 0,
+          clicks: 0,
+          desktopImpressions: 0,
+          mobileImpressions: 0,
+        };
+        const isMobile = row.device_type === 'mobile';
+        if (row.event_type === 'impression') {
+          cur.impressions += 1;
+          if (isMobile) cur.mobileImpressions += 1;
+          else cur.desktopImpressions += 1;
+        } else if (row.event_type === 'click') {
+          cur.clicks += 1;
+        }
         adDailyMap.set(isoDay, cur);
       }
 
@@ -1188,7 +1726,12 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         const isoDate = d.toISOString().slice(0, 10);
         const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
         const pv = dailyViewsMap.get(isoDate);
-        const ad = adDailyMap.get(isoDate) || { impressions: 0, clicks: 0 };
+        const ad = adDailyMap.get(isoDate) || {
+          impressions: 0,
+          clicks: 0,
+          desktopImpressions: 0,
+          mobileImpressions: 0,
+        };
         dailySeries.push({
           date: isoDate,
           label,
@@ -1197,6 +1740,8 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           detailViews: pv ? pv.detailViews : 0,
           impressions: ad.impressions,
           clicks: ad.clicks,
+          desktopImpressions: ad.desktopImpressions,
+          mobileImpressions: ad.mobileImpressions,
         });
       }
 
@@ -1226,18 +1771,53 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         is_demo: Boolean(r.is_demo),
       }));
 
-      const campEventCounts = new Map<number, { impressions: number; clicks: number }>();
+      let adImpressions = 0;
+      let adClicks = 0;
+      let desktopAdImpressions = 0;
+      let mobileAdImpressions = 0;
+      let desktopAdClicks = 0;
+      let mobileAdClicks = 0;
+
+      const campEventCounts = new Map<
+        number,
+        { impressions: number; clicks: number; desktop_impressions: number; mobile_impressions: number }
+      >();
       for (const ev of allAdEvents) {
         const cid = Number(ev.campaign_id);
-        const cur = campEventCounts.get(cid) || { impressions: 0, clicks: 0 };
-        if (ev.event_type === 'impression') cur.impressions += 1;
-        else if (ev.event_type === 'click') cur.clicks += 1;
+        const isMobile = ev.device_type === 'mobile';
+        const cur = campEventCounts.get(cid) || {
+          impressions: 0,
+          clicks: 0,
+          desktop_impressions: 0,
+          mobile_impressions: 0,
+        };
+        if (ev.event_type === 'impression') {
+          adImpressions += 1;
+          cur.impressions += 1;
+          if (isMobile) {
+            mobileAdImpressions += 1;
+            cur.mobile_impressions += 1;
+          } else {
+            desktopAdImpressions += 1;
+            cur.desktop_impressions += 1;
+          }
+        } else if (ev.event_type === 'click') {
+          adClicks += 1;
+          cur.clicks += 1;
+          if (isMobile) mobileAdClicks += 1;
+          else desktopAdClicks += 1;
+        }
         campEventCounts.set(cid, cur);
       }
 
       const campaignPerformance = campaigns.map((c) => {
         const cid = Number(c.id);
-        const counts = campEventCounts.get(cid) || { impressions: 0, clicks: 0 };
+        const counts = campEventCounts.get(cid) || {
+          impressions: 0,
+          clicks: 0,
+          desktop_impressions: 0,
+          mobile_impressions: 0,
+        };
         return {
           id: cid,
           server_name: String(c.server_name),
@@ -1245,15 +1825,14 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           status: String(c.status),
           impressions: counts.impressions,
           clicks: counts.clicks,
+          desktop_impressions: counts.desktop_impressions,
+          mobile_impressions: counts.mobile_impressions,
           ctr:
             counts.impressions > 0
               ? Number(((counts.clicks / counts.impressions) * 100).toFixed(2))
               : 0,
         };
       });
-
-      const adImpressions = impRes.count ?? 0;
-      const adClicks = clickRes.count ?? 0;
 
       return {
         dailyVisitors: dailyVisitorsSet.size,
@@ -1263,6 +1842,10 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         serverDetailViews: detailPvRes.count ?? 0,
         adImpressions,
         adClicks,
+        desktopAdImpressions,
+        mobileAdImpressions,
+        desktopAdClicks,
+        mobileAdClicks,
         ctrPercent: adImpressions > 0 ? Number(((adClicks / adImpressions) * 100).toFixed(2)) : 0,
         dailySeries,
         weeklySeries,
@@ -1564,7 +2147,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .update({
             name: String(input.name ?? existing.name).trim(),
             price_tl: Number(input.price_tl ?? existing.price_tl),
-            duration_days: Math.max(1, Number(input.duration_days ?? existing.duration_days)),
+            duration_days: FIXED_AD_DURATION_DAYS,
             description: String(input.description ?? existing.description).trim(),
             features: Array.isArray(input.features)
               ? input.features
@@ -1581,28 +2164,52 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     },
 
     async listAdminCampaigns() {
+      await expireEndedSupabaseAds();
       const supabase = client();
       const [campRes, eventsRes] = await Promise.all([
         supabase
           .from('advertising_campaigns')
           .select('*, advertising_packages(name, price_tl)')
           .order('created_at', { ascending: false }),
-        supabase.from('advertisement_events').select('campaign_id, event_type'),
+        supabase.from('advertisement_events').select('campaign_id, event_type, device_type'),
       ]);
 
+      let resolvedEventsRes: {
+        data: Array<Record<string, unknown>> | null;
+        error: PgErrorLike | null;
+      } = eventsRes;
+      if (isSchemaNotMigratedError(resolvedEventsRes.error)) {
+        resolvedEventsRes = await supabase
+          .from('advertisement_events')
+          .select('campaign_id, event_type');
+      }
+
       const rawCampaigns = assertOk(campRes, 'listAdminCampaigns:camps') || [];
-      const events = assertOk(eventsRes, 'listAdminCampaigns:events') || [];
+      const events = assertOk(resolvedEventsRes, 'listAdminCampaigns:events') || [];
 
       const userMap = await fetchUsersMap(
         rawCampaigns.map((c) => (c.user_id != null ? String(c.user_id) : ''))
       );
 
-      const eventCounts = new Map<number, { impressions: number; clicks: number }>();
+      const eventCounts = new Map<
+        number,
+        { impressions: number; clicks: number; desktop_impressions: number; mobile_impressions: number }
+      >();
       for (const ev of events) {
         const cid = Number(ev.campaign_id);
-        const cur = eventCounts.get(cid) || { impressions: 0, clicks: 0 };
-        if (ev.event_type === 'impression') cur.impressions += 1;
-        else if (ev.event_type === 'click') cur.clicks += 1;
+        const cur = eventCounts.get(cid) || {
+          impressions: 0,
+          clicks: 0,
+          desktop_impressions: 0,
+          mobile_impressions: 0,
+        };
+        if (ev.event_type === 'impression') {
+          cur.impressions += 1;
+          if (ev.device_type === 'mobile') cur.mobile_impressions += 1;
+          else cur.desktop_impressions += 1;
+        } else if (ev.event_type === 'click') {
+          cur.clicks += 1;
+        }
         eventCounts.set(cid, cur);
       }
 
@@ -1612,7 +2219,12 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         const { advertising_packages: _omit, ...rest } = row;
         const cid = Number(rest.id);
         const uid = rest.user_id != null ? String(rest.user_id) : null;
-        const counts = eventCounts.get(cid) || { impressions: 0, clicks: 0 };
+        const counts = eventCounts.get(cid) || {
+          impressions: 0,
+          clicks: 0,
+          desktop_impressions: 0,
+          mobile_impressions: 0,
+        };
         return {
           ...rest,
           id: cid,
@@ -1624,6 +2236,12 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           price_tl: pkgRel?.price_tl != null ? Number(pkgRel.price_tl) : undefined,
           impressions: counts.impressions,
           clicks: counts.clicks,
+          desktop_impressions: counts.desktop_impressions,
+          mobile_impressions: counts.mobile_impressions,
+          ctr:
+            counts.impressions > 0
+              ? Number(((counts.clicks / counts.impressions) * 100).toFixed(2))
+              : 0,
           is_demo: Boolean(rest.is_demo),
         };
       });
@@ -1639,9 +2257,12 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       if (!pkg) return null;
 
-      const durationDays = Number(pkg.duration_days || 30);
+      const safeDeviceTarget =
+        input.device_target === 'desktop' || input.device_target === 'mobile'
+          ? input.device_target
+          : 'all';
       const startsAt = new Date();
-      const endsAt = new Date(startsAt.getTime() + durationDays * 86400000);
+      const endsAt = new Date(startsAt.getTime() + FIXED_AD_DURATION_DAYS * 86400000);
 
       const created = assertSingle(
         await supabase
@@ -1660,6 +2281,10 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             starts_at: startsAt.toISOString(),
             ends_at: endsAt.toISOString(),
             is_demo: false,
+            image_asset_id: input.image_asset_id ?? null,
+            image_approval_status: 'approved',
+            device_target: safeDeviceTarget,
+            placement_slot: input.placement_slot ?? null,
           })
           .select('id')
           .single(),
@@ -1678,6 +2303,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       if (!existing) return false;
 
+      const nextImgApproval =
+        input.image_approval_status ?? String(existing.image_approval_status || 'approved');
+
       assertOk(
         await supabase
           .from('advertising_campaigns')
@@ -1687,30 +2315,173 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             banner_subtitle: String(input.banner_subtitle ?? existing.banner_subtitle).trim(),
             banner_image: String(input.banner_image ?? existing.banner_image),
             target_url: String(input.target_url ?? existing.target_url),
+            image_approval_status: nextImgApproval,
+            image_rejection_reason:
+              input.image_rejection_reason !== undefined
+                ? input.image_rejection_reason
+                : (existing.image_rejection_reason as string | null),
+            rejection_reason:
+              input.rejection_reason !== undefined
+                ? input.rejection_reason
+                : (existing.rejection_reason as string | null),
+            device_target: String(input.device_target ?? existing.device_target ?? 'all'),
+            placement_slot:
+              input.placement_slot !== undefined
+                ? input.placement_slot
+                : (existing.placement_slot as string | null),
+            updated_at: new Date().toISOString(),
           })
           .eq('id', idNum),
         'updateAdminCampaign:update'
       );
+
+      if (existing.image_asset_id != null && input.image_approval_status) {
+        assertOk(
+          await supabase
+            .from('ad_media_assets')
+            .update({ approval_status: nextImgApproval })
+            .eq('id', Number(existing.image_asset_id)),
+          'updateAdminCampaign:syncAsset'
+        );
+      }
       return true;
     },
 
-    async listAdminPayments() {
+    async reviewAdminCampaign(id, _adminId, action, reason) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return { ok: false, error: 'Geçersiz kampanya kimliği.' };
       const supabase = client();
-      const rows =
-        assertOk(
+      const camp = assertOk(
+        await supabase.from('advertising_campaigns').select('*').eq('id', idNum).maybeSingle(),
+        'reviewAdminCampaign:get'
+      );
+      if (!camp) return { ok: false, error: 'Kampanya bulunamadı.' };
+
+      const nowIso = new Date().toISOString();
+      const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+
+      if (action === 'approve' || action === 'activate') {
+        const payRow = assertOk(
           await supabase
             .from('payments')
-            .select('*, advertising_packages(name), advertising_campaigns(server_name)')
-            .order('created_at', { ascending: false }),
-          'listAdminPayments'
-        ) || [];
+            .select('status')
+            .eq('campaign_id', idNum)
+            .order('id', { ascending: false })
+            .limit(1)
+            .maybeSingle(),
+          'reviewAdminCampaign:payCheck'
+        );
+        if (payRow && payRow.status !== 'approved') {
+          return {
+            ok: false,
+            error: 'Ödeme onaylanmadan kampanya yayına alınamaz. Önce ödemeyi onaylayın.',
+          };
+        }
+
+        const startsAt = camp.starts_at ? String(camp.starts_at) : nowIso;
+        const endsAt =
+          camp.ends_at && new Date(String(camp.ends_at)).getTime() > Date.now()
+            ? String(camp.ends_at)
+            : endsIso;
+
+        assertOk(
+          await supabase
+            .from('advertising_campaigns')
+            .update({
+              status: 'active',
+              image_approval_status: 'approved',
+              image_rejection_reason: null,
+              rejection_reason: null,
+              starts_at: startsAt,
+              ends_at: endsAt,
+              updated_at: nowIso,
+            })
+            .eq('id', idNum),
+          'reviewAdminCampaign:activate'
+        );
+
+        if (camp.image_asset_id != null) {
+          assertOk(
+            await supabase
+              .from('ad_media_assets')
+              .update({ approval_status: 'approved' })
+              .eq('id', Number(camp.image_asset_id)),
+            'reviewAdminCampaign:approveAsset'
+          );
+        }
+        return { ok: true };
+      }
+
+      if (action === 'pause') {
+        assertOk(
+          await supabase
+            .from('advertising_campaigns')
+            .update({ status: 'paused', updated_at: nowIso })
+            .eq('id', idNum),
+          'reviewAdminCampaign:pause'
+        );
+        return { ok: true };
+      }
+
+      const cleanReason = reason?.trim() || 'Kampanya veya afiş görseli onaylanmadı.';
+      assertOk(
+        await supabase
+          .from('advertising_campaigns')
+          .update({
+            status: 'rejected',
+            image_approval_status: 'rejected',
+            image_rejection_reason: cleanReason,
+            rejection_reason: cleanReason,
+            updated_at: nowIso,
+          })
+          .eq('id', idNum),
+        'reviewAdminCampaign:reject'
+      );
+
+      if (camp.image_asset_id != null) {
+        assertOk(
+          await supabase
+            .from('ad_media_assets')
+            .update({ approval_status: 'rejected' })
+            .eq('id', Number(camp.image_asset_id)),
+          'reviewAdminCampaign:rejectAsset'
+        );
+      }
+      return { ok: true };
+    },
+    async listAdminPayments() {
+      const supabase = client();
+      let res: {
+        data: Array<Record<string, unknown>> | null;
+        error: PgErrorLike | null;
+      } = await supabase
+        .from('payments')
+        .select(
+          '*, advertising_packages(name), advertising_campaigns(server_name, banner_image, image_approval_status, status)'
+        )
+        .order('created_at', { ascending: false });
+      if (isSchemaNotMigratedError(res.error)) {
+        res = await supabase
+          .from('payments')
+          .select('*, advertising_packages(name), advertising_campaigns(server_name, banner_image, status)')
+          .order('created_at', { ascending: false });
+      }
+      const rows = assertOk(res, 'listAdminPayments') || [];
 
       const userMap = await fetchUsersMap(rows.map((r) => String(r.user_id)));
 
       const mapped = rows.map((p) => {
         const row = p as Record<string, unknown>;
         const pkgRel = row.advertising_packages as { name?: string } | null | undefined;
-        const cmpRel = row.advertising_campaigns as { server_name?: string } | null | undefined;
+        const cmpRel = row.advertising_campaigns as
+          | {
+              server_name?: string;
+              banner_image?: string;
+              image_approval_status?: string;
+              status?: string;
+            }
+          | null
+          | undefined;
         const { advertising_packages: _p, advertising_campaigns: _c, ...rest } = row;
         const uid = String(rest.user_id);
         const uMeta = userMap.get(uid);
@@ -1726,6 +2497,11 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           status: String(rest.status || 'pending'),
           package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
           server_name: cmpRel?.server_name ? String(cmpRel.server_name) : undefined,
+          banner_image: cmpRel?.banner_image ? String(cmpRel.banner_image) : undefined,
+          image_approval_status: cmpRel?.image_approval_status
+            ? String(cmpRel.image_approval_status)
+            : undefined,
+          campaign_status: cmpRel?.status ? String(cmpRel.status) : undefined,
         };
       });
 
@@ -1749,16 +2525,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       const nowIso = new Date().toISOString();
 
       if (action === 'approve') {
-        const pkg = assertOk(
-          await supabase
-            .from('advertising_packages')
-            .select('duration_days')
-            .eq('id', Number(pay.package_id))
-            .maybeSingle(),
-          'verifyPayment:pkg'
-        );
-        const days = pkg?.duration_days != null ? Number(pkg.duration_days) : 30;
-        const endsIso = new Date(Date.now() + days * 86400000).toISOString();
+        const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
 
         assertOk(
           await supabase
@@ -1766,6 +2533,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             .update({
               status: 'approved',
               admin_note: adminNote || 'Havale/EFT onaylandı',
+              rejection_reason: null,
               verified_by: String(adminId),
               verified_at: nowIso,
             })
@@ -1773,27 +2541,78 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           'verifyPayment:approvePay'
         );
 
+        const camp = assertOk(
+          await supabase
+            .from('advertising_campaigns')
+            .select('id, image_asset_id')
+            .eq('id', Number(pay.campaign_id))
+            .maybeSingle(),
+          'verifyPayment:getCamp'
+        );
+
         assertOk(
           await supabase
             .from('advertising_campaigns')
             .update({
               status: 'active',
+              image_approval_status: 'approved',
+              image_rejection_reason: null,
+              rejection_reason: null,
               starts_at: nowIso,
               ends_at: endsIso,
+              updated_at: nowIso,
             })
             .eq('id', Number(pay.campaign_id)),
           'verifyPayment:activateCamp'
         );
 
+        if (camp?.image_asset_id != null) {
+          assertOk(
+            await supabase
+              .from('ad_media_assets')
+              .update({ approval_status: 'approved' })
+              .eq('id', Number(camp.image_asset_id)),
+            'verifyPayment:approveAsset'
+          );
+        }
+
         return { ok: true };
       }
 
+      if (action === 'cancel') {
+        const cleanNote = adminNote || 'Ödeme iptal edildi.';
+        assertOk(
+          await supabase
+            .from('payments')
+            .update({
+              status: 'cancelled',
+              admin_note: cleanNote,
+              rejection_reason: cleanNote,
+              verified_by: String(adminId),
+              verified_at: nowIso,
+            })
+            .eq('id', idNum),
+          'verifyPayment:cancelPay'
+        );
+
+        assertOk(
+          await supabase
+            .from('advertising_campaigns')
+            .update({ status: 'rejected', rejection_reason: cleanNote, updated_at: nowIso })
+            .eq('id', Number(pay.campaign_id)),
+          'verifyPayment:cancelCamp'
+        );
+        return { ok: true };
+      }
+
+      const rejectReason = adminNote || 'Banka hesabında ödeme doğrulanamadı.';
       assertOk(
         await supabase
           .from('payments')
           .update({
             status: 'rejected',
-            admin_note: adminNote || 'Ödeme doğrulanamadı',
+            admin_note: rejectReason,
+            rejection_reason: rejectReason,
             verified_by: String(adminId),
             verified_at: nowIso,
           })
@@ -1804,7 +2623,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       assertOk(
         await supabase
           .from('advertising_campaigns')
-          .update({ status: 'rejected' })
+          .update({ status: 'rejected', rejection_reason: rejectReason, updated_at: nowIso })
           .eq('id', Number(pay.campaign_id)),
         'verifyPayment:rejectCamp'
       );

@@ -1,27 +1,38 @@
 import {
   BarChart3,
+  Building2,
   CheckCircle2,
   ClipboardCheck,
   Compass,
   CreditCard,
   Database,
   FolderTree,
+  ImagePlus,
+  LayoutGrid,
   LogOut,
   Megaphone,
+  Monitor,
+  Package,
+  PauseCircle,
+  PlayCircle,
   Plus,
   Server,
   ShieldAlert,
+  Smartphone,
   Trash2,
   Users,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { AnalyticsCharts } from '../components/AnalyticsCharts.tsx';
 import { DiscoveryCenterTab } from '../components/DiscoveryCenterTab.tsx';
+import { ResilientImage } from '../components/ResilientImage.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import {
   apiRequest,
+  apiUploadFile,
   ARTWORK_PRESETS,
   formatDateTimeTr,
   formatDateTr,
@@ -29,10 +40,12 @@ import {
   getStatusLabel,
 } from '../lib/api.ts';
 import type {
+  AdPlacement,
   AdvertisingCampaign,
   AdvertisingPackage,
   AnalyticsOverview,
   Announcement,
+  BankSettings,
   Category,
   EntityId,
   PaymentRecord,
@@ -48,8 +61,11 @@ type AdminTab =
   | 'submissions'
   | 'servers'
   | 'categories'
-  | 'ads'
+  | 'campaigns'
   | 'payments'
+  | 'placements'
+  | 'bank'
+  | 'packages'
   | 'community';
 
 export function AdminDashboardPage() {
@@ -68,6 +84,7 @@ export function AdminDashboardPage() {
   const [packages, setPackages] = useState<AdvertisingPackage[]>([]);
   const [campaigns, setCampaigns] = useState<AdvertisingCampaign[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [placements, setPlacements] = useState<AdPlacement[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [contactMessages, setContactMessages] = useState<
@@ -83,6 +100,7 @@ export function AdminDashboardPage() {
 
   // Package price edit state
   const [editingPkg, setEditingPkg] = useState<AdvertisingPackage | null>(null);
+  const [pkgFeaturesText, setPkgFeaturesText] = useState('');
 
   // New Banner form state
   const [bannerPkgId, setBannerPkgId] = useState<EntityId>('');
@@ -90,7 +108,36 @@ export function AdminDashboardPage() {
   const [bannerTitle, setBannerTitle] = useState('');
   const [bannerSubtitle, setBannerSubtitle] = useState('');
   const [bannerImage, setBannerImage] = useState(ARTWORK_PRESETS[5].url);
+  const [bannerImageAssetId, setBannerImageAssetId] = useState<number | null>(null);
+  const [bannerUploading, setBannerUploading] = useState(false);
+  const [bannerDeviceTarget, setBannerDeviceTarget] = useState<'all' | 'desktop' | 'mobile'>('all');
   const [bannerTargetUrl, setBannerTargetUrl] = useState('/sunucular');
+
+  // Payments filter & in-app rejection modal
+  const [paymentFilter, setPaymentFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'cancelled'>('all');
+  const [rejectModal, setRejectModal] = useState<{
+    type: 'payment' | 'campaign';
+    id: EntityId;
+    title: string;
+    reason: string;
+  } | null>(null);
+
+  // Bank & IBAN form state
+  const [bankForm, setBankForm] = useState<Pick<
+    BankSettings,
+    'bank_name' | 'account_holder' | 'iban' | 'payment_description' | 'instructions'
+  >>({
+    bank_name: '',
+    account_holder: '',
+    iban: '',
+    payment_description: '',
+    instructions: '',
+  });
+  const [bankSaving, setBankSaving] = useState(false);
+
+  // Placement saving / upload state
+  const [placementSavingKey, setPlacementSavingKey] = useState<string | null>(null);
+  const [placementUploadingKey, setPlacementUploadingKey] = useState<string | null>(null);
 
   // Announcement form state
   const [annTitle, setAnnTitle] = useState('');
@@ -114,6 +161,8 @@ export function AdminDashboardPage() {
         pkgRes,
         cmpRes,
         payRes,
+        bankRes,
+        placementsRes,
         usrRes,
         annRes,
         msgRes,
@@ -126,6 +175,8 @@ export function AdminDashboardPage() {
         apiRequest<{ packages: AdvertisingPackage[] }>('/api/admin/packages'),
         apiRequest<{ campaigns: AdvertisingCampaign[] }>('/api/admin/campaigns'),
         apiRequest<{ payments: PaymentRecord[] }>('/api/admin/payments'),
+        apiRequest<{ settings: BankSettings }>('/api/admin/bank-settings'),
+        apiRequest<{ placements: AdPlacement[] }>('/api/admin/placements'),
         apiRequest<{ users: UserProfile[] }>('/api/admin/users'),
         apiRequest<{ announcements: Announcement[] }>('/api/admin/announcements'),
         apiRequest<{
@@ -148,11 +199,21 @@ export function AdminDashboardPage() {
       setPackages(pkgRes.packages);
       setCampaigns(cmpRes.campaigns);
       setPayments(payRes.payments);
+      setPlacements(placementsRes.placements);
+      if (bankRes.settings) {
+        setBankForm({
+          bank_name: bankRes.settings.bank_name || '',
+          account_holder: bankRes.settings.account_holder || '',
+          iban: bankRes.settings.iban || '',
+          payment_description: bankRes.settings.payment_description || '',
+          instructions: bankRes.settings.instructions || '',
+        });
+      }
       setUsers(usrRes.users);
       setAnnouncements(annRes.announcements);
       setContactMessages(msgRes.messages);
       if (pkgRes.packages.length > 0) {
-        setBannerPkgId(pkgRes.packages[pkgRes.packages.length - 1].id);
+        setBannerPkgId((prev) => prev || pkgRes.packages[pkgRes.packages.length - 1].id);
       }
 
       // Load discovery badge count non-blockingly
@@ -351,15 +412,57 @@ export function AdminDashboardPage() {
     e.preventDefault();
     if (!editingPkg) return;
     try {
+      const features = pkgFeaturesText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
       await apiRequest(`/api/admin/packages/${editingPkg.id}`, {
         method: 'PUT',
-        body: JSON.stringify(editingPkg),
+        body: JSON.stringify({
+          name: editingPkg.name,
+          price_tl: editingPkg.price_tl,
+          duration_days: 7,
+          description: editingPkg.description,
+          features: features.length > 0 ? features : editingPkg.features,
+          is_active: editingPkg.is_active,
+        }),
       });
       setEditingPkg(null);
-      notify('ok', 'Reklam paketi fiyatı ve detayları güncellendi.');
+      notify('ok', 'Reklam paketi (7 günlük sabit süre) güncellendi.');
       await loadAllAdminData();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Paket güncellenemedi.');
+    }
+  };
+
+  const handleTogglePackageActive = async (pkg: AdvertisingPackage) => {
+    try {
+      await apiRequest(`/api/admin/packages/${pkg.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ is_active: !pkg.is_active, duration_days: 7 }),
+      });
+      notify('ok', `${pkg.name} ${!pkg.is_active ? 'aktif hale getirildi' : 'pasife alındı'}.`);
+      await loadAllAdminData();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Paket durumu değiştirilemedi.');
+    }
+  };
+
+  const handleAdminBannerUpload = async (file: File | null) => {
+    if (!file) return;
+    setBannerUploading(true);
+    try {
+      const res = await apiUploadFile<{ asset: { id: number; url: string } }>(
+        '/api/admin/ad-uploads',
+        file
+      );
+      setBannerImage(res.asset.url);
+      setBannerImageAssetId(res.asset.id);
+      notify('ok', 'Afiş görseli yüklendi.');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Afiş görseli yüklenemedi.');
+    } finally {
+      setBannerUploading(false);
     }
   };
 
@@ -374,6 +477,8 @@ export function AdminDashboardPage() {
           banner_title: bannerTitle,
           banner_subtitle: bannerSubtitle,
           banner_image: bannerImage,
+          image_asset_id: bannerImageAssetId,
+          device_target: bannerDeviceTarget,
           target_url: bannerTargetUrl,
           status: 'active',
         }),
@@ -381,35 +486,133 @@ export function AdminDashboardPage() {
       setBannerServerName('');
       setBannerTitle('');
       setBannerSubtitle('');
-      notify('ok', 'Yeni reklam afişi yayına alındı.');
+      setBannerImageAssetId(null);
+      notify('ok', 'Yeni 7 günlük reklam kampanyası yayına alındı.');
       await loadAllAdminData();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Afiş eklenemedi.');
     }
   };
 
-  const handleCampaignStatus = async (id: EntityId, status: string) => {
+  const handleReviewCampaign = async (
+    id: EntityId,
+    action: 'approve' | 'reject' | 'pause' | 'activate',
+    reason?: string
+  ) => {
     try {
-      await apiRequest(`/api/admin/campaigns/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
+      const res = await apiRequest<{ message: string }>(`/api/admin/campaigns/${id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ action, reason }),
       });
+      notify('ok', res.message);
       await loadAllAdminData();
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Durum değiştirilemedi.');
+      notify('err', err instanceof Error ? err.message : 'Kampanya güncellenemedi.');
     }
   };
 
-  const handleVerifyPayment = async (id: EntityId, action: 'approve' | 'reject') => {
+  const handleVerifyPayment = async (
+    id: EntityId,
+    action: 'approve' | 'reject' | 'cancel',
+    rejectionReason?: string
+  ) => {
     try {
       const res = await apiRequest<{ message: string }>(`/api/admin/payments/${id}/verify`, {
         method: 'POST',
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, rejection_reason: rejectionReason }),
       });
       notify('ok', res.message);
       await loadAllAdminData();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Ödeme güncellenemedi.');
+    }
+  };
+
+  const handleSubmitRejectModal = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!rejectModal) return;
+    const modal = rejectModal;
+    setRejectModal(null);
+    if (modal.type === 'payment') {
+      await handleVerifyPayment(modal.id, 'reject', modal.reason.trim() || 'Ödeme doğrulanamadı.');
+    } else {
+      await handleReviewCampaign(modal.id, 'reject', modal.reason.trim() || 'Kampanya uygun görülmedi.');
+    }
+  };
+
+  const handleSaveBankSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setBankSaving(true);
+    try {
+      const res = await apiRequest<{ message: string; settings: BankSettings }>('/api/admin/bank-settings', {
+        method: 'PUT',
+        body: JSON.stringify(bankForm),
+      });
+      if (res.settings) {
+        setBankForm({
+          bank_name: res.settings.bank_name,
+          account_holder: res.settings.account_holder,
+          iban: res.settings.iban,
+          payment_description: res.settings.payment_description,
+          instructions: res.settings.instructions,
+        });
+      }
+      notify('ok', res.message);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Banka ayarları kaydedilemedi.');
+    } finally {
+      setBankSaving(false);
+    }
+  };
+
+  const updateLocalPlacement = (slotKey: string, patch: Partial<AdPlacement>) => {
+    setPlacements((prev) => prev.map((p) => (p.slot_key === slotKey ? { ...p, ...patch } : p)));
+  };
+
+  const handlePlacementUpload = async (slotKey: string, file: File | null) => {
+    if (!file) return;
+    setPlacementUploadingKey(slotKey);
+    try {
+      const res = await apiUploadFile<{ asset: { id: number; url: string } }>(
+        '/api/admin/ad-uploads',
+        file
+      );
+      updateLocalPlacement(slotKey, { image_url: res.asset.url });
+      notify('ok', `${slotKey} yerleşimi için görsel yüklendi. Kaydetmek için "Yerleşimi Kaydet" butonuna basın.`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Yerleşim görseli yüklenemedi.');
+    } finally {
+      setPlacementUploadingKey(null);
+    }
+  };
+
+  const handleSavePlacement = async (placement: AdPlacement) => {
+    setPlacementSavingKey(placement.slot_key);
+    try {
+      const res = await apiRequest<{ message: string; placement: AdPlacement }>(
+        `/api/admin/placements/${placement.slot_key}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            is_active: placement.is_active,
+            campaign_id: placement.campaign_id,
+            title: placement.title,
+            subtitle: placement.subtitle,
+            image_url: placement.image_url,
+            target_url: placement.target_url,
+            starts_at: placement.starts_at,
+            ends_at: placement.ends_at,
+            popup_cooldown_hours: placement.popup_cooldown_hours,
+            status: placement.is_active ? 'active' : 'inactive',
+          }),
+        }
+      );
+      notify('ok', res.message);
+      await loadAllAdminData();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Yerleşim kaydedilemedi.');
+    } finally {
+      setPlacementSavingKey(null);
     }
   };
 
@@ -451,8 +654,11 @@ export function AdminDashboardPage() {
     { id: 'submissions', label: 'Sunucu Başvuruları', icon: ClipboardCheck, count: pendingSubmissionsCount },
     { id: 'servers', label: 'Sunucular', icon: Server },
     { id: 'categories', label: 'Kategoriler', icon: FolderTree },
-    { id: 'ads', label: 'Reklam & Paketler', icon: Megaphone },
-    { id: 'payments', label: 'Ödeme Kayıtları', icon: CreditCard, count: pendingPaymentsCount },
+    { id: 'campaigns', label: 'Reklam Kampanyaları', icon: Megaphone },
+    { id: 'payments', label: 'Ödeme Yönetimi', icon: CreditCard, count: pendingPaymentsCount },
+    { id: 'placements', label: 'Reklam Yerleşimleri', icon: LayoutGrid },
+    { id: 'bank', label: 'Banka ve IBAN Ayarları', icon: Building2 },
+    { id: 'packages', label: 'Paket Yönetimi', icon: Package },
     { id: 'community', label: 'Kullanıcı & Duyurular', icon: Users },
   ];
 
@@ -598,7 +804,7 @@ export function AdminDashboardPage() {
                   )}
                 </div>
 
-                {/* 8 KPI Metrics */}
+                {/* 8 KPI Metrics + Desktop / Mobile Split */}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                   {[
                     { label: 'Günlük Ziyaretçi', val: analytics.dailyVisitors },
@@ -606,7 +812,10 @@ export function AdminDashboardPage() {
                     { label: 'Aylık Ziyaretçi', val: analytics.monthlyVisitors },
                     { label: 'Toplam Sayfa Görüntüleme', val: analytics.totalPageViews },
                     { label: 'Sunucu Detay Görüntüleme', val: analytics.serverDetailViews },
-                    { label: 'Reklam Gösterimi', val: analytics.adImpressions },
+                    {
+                      label: 'Reklam Gösterimi (Masaüstü / Mobil)',
+                      val: `${analytics.adImpressions} (${analytics.desktopAdImpressions ?? 0}M / ${analytics.mobileAdImpressions ?? 0}C)`,
+                    },
                     { label: 'Reklam Tıklaması', val: analytics.adClicks },
                     { label: 'Tıklama Oranı (CTR)', val: `%${analytics.ctrPercent}` },
                   ].map((kpi) => (
@@ -615,7 +824,7 @@ export function AdminDashboardPage() {
                       className="rounded-xl bg-[#101218] border border-white/[0.08] p-4"
                     >
                       <div className="text-xs text-[#9A958C]">{kpi.label}</div>
-                      <div className="font-mono-tabular text-2xl font-bold text-[#F5F2EB] mt-1">
+                      <div className="font-mono-tabular text-xl sm:text-2xl font-bold text-[#F5F2EB] mt-1">
                         {kpi.val}
                       </div>
                     </div>
@@ -675,6 +884,7 @@ export function AdminDashboardPage() {
                           <tr>
                             <th className="px-4 py-2.5 font-medium">Sunucu / Afiş</th>
                             <th className="px-4 py-2.5 font-medium text-right">Gösterim</th>
+                            <th className="px-4 py-2.5 font-medium text-right">Masaüstü / Mobil</th>
                             <th className="px-4 py-2.5 font-medium text-right">Tıklama</th>
                             <th className="px-4 py-2.5 font-medium text-right">CTR</th>
                           </tr>
@@ -687,6 +897,9 @@ export function AdminDashboardPage() {
                               </td>
                               <td className="px-4 py-2.5 text-right font-mono-tabular text-[#D1CCC2]">
                                 {c.impressions}
+                              </td>
+                              <td className="px-4 py-2.5 text-right font-mono-tabular text-[#9A958C]">
+                                {c.desktop_impressions ?? 0} / {c.mobile_impressions ?? 0}
                               </td>
                               <td className="px-4 py-2.5 text-right font-mono-tabular text-[#D1CCC2]">
                                 {c.clicks}
@@ -1091,54 +1304,877 @@ export function AdminDashboardPage() {
               </div>
             )}
 
-            {/* TAB 5: ADVERTISING PACKAGES & BANNERS */}
-            {tab === 'ads' && (
-              <div className="space-y-8">
-                {/* Editable Packages */}
-                <div>
-                  <h2 className="font-display text-lg font-bold text-[#F5F2EB] mb-4">
-                    Reklam Paketleri ve Fiyat Yönetimi
-                  </h2>
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                    {packages.map((pkg) => (
-                      <div
-                        key={pkg.id}
-                        className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-3"
-                      >
-                        <div className="flex items-center justify-between">
-                          <h3 className="font-display text-base font-bold text-[#F5F2EB]">
-                            {pkg.name}
-                          </h3>
-                          <span className="text-xs font-mono-tabular text-[#9A958C]">
-                            {pkg.duration_days} Gün
-                          </span>
-                        </div>
-                        <div className="font-mono-tabular text-2xl font-bold text-[#E8C966]">
-                          {formatTL(pkg.price_tl)}
-                        </div>
-                        <p className="text-xs text-[#9A958C] line-clamp-2">{pkg.description}</p>
-                        <button
-                          type="button"
-                          onClick={() => setEditingPkg({ ...pkg })}
-                          className="w-full py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs font-medium text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer"
-                        >
-                          Fiyat / Özellik Düzenle
-                        </button>
-                      </div>
+            {/* TAB 5: REKLAM KAMPANYALARI V2 */}
+            {tab === 'campaigns' && (
+              <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+                {/* Create Admin Campaign Form */}
+                <form
+                  onSubmit={handleCreateBanner}
+                  className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-3 h-fit"
+                >
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                      Yeni Reklam Kampanyası Oluştur
+                    </h3>
+                    <span className="text-[11px] font-mono-tabular px-2 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966]">
+                      7 Gün Sabit
+                    </span>
+                  </div>
+                  <select
+                    value={bannerPkgId}
+                    onChange={(e) => setBannerPkgId(e.target.value)}
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                  >
+                    {packages.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} — {formatTL(p.price_tl)} (7 Gün)
+                      </option>
                     ))}
+                  </select>
+                  <select
+                    value={bannerDeviceTarget}
+                    onChange={(e) =>
+                      setBannerDeviceTarget(e.target.value as 'all' | 'desktop' | 'mobile')
+                    }
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                  >
+                    <option value="all">Hedef Cihaz: Tümü (Masaüstü + Mobil)</option>
+                    <option value="desktop">Yalnızca Masaüstü</option>
+                    <option value="mobile">Yalnızca Mobil</option>
+                  </select>
+                  <input
+                    type="text"
+                    required
+                    value={bannerServerName}
+                    onChange={(e) => setBannerServerName(e.target.value)}
+                    placeholder="Sunucu Adı"
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    required
+                    value={bannerTitle}
+                    onChange={(e) => setBannerTitle(e.target.value)}
+                    placeholder="Afiş Başlığı"
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    value={bannerSubtitle}
+                    onChange={(e) => setBannerSubtitle(e.target.value)}
+                    placeholder="Alt Açıklama"
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                  />
+
+                  <div className="space-y-2 rounded-lg bg-[#08090D] border border-white/[0.08] p-3">
+                    <div className="flex items-center justify-between text-xs text-[#9A958C]">
+                      <span>Afiş Görseli (JPG / PNG / WebP)</span>
+                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] cursor-pointer hover:border-[#D4AF37]">
+                        <ImagePlus className="w-3.5 h-3.5" />
+                        <span>{bannerUploading ? 'Yükleniyor...' : 'Dosya Yükle'}</span>
+                        <input
+                          type="file"
+                          accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] ?? null;
+                            e.target.value = '';
+                            void handleAdminBannerUpload(f);
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {bannerImage && (
+                      <ResilientImage
+                        src={bannerImage}
+                        alt="Afiş önizleme"
+                        useBearerAuth
+                        className="w-full h-28 object-cover rounded border border-white/[0.08]"
+                      />
+                    )}
+                    <input
+                      type="text"
+                      value={bannerImage}
+                      onChange={(e) => {
+                        setBannerImage(e.target.value);
+                        setBannerImageAssetId(null);
+                      }}
+                      placeholder="veya Görsel URL"
+                      className="w-full rounded-lg bg-[#101218] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
+                    />
+                  </div>
+
+                  <input
+                    type="text"
+                    value={bannerTargetUrl}
+                    onChange={(e) => setBannerTargetUrl(e.target.value)}
+                    placeholder="Hedef URL (/sunucular/... veya https://...)"
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={bannerUploading}
+                    className="w-full py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    7 Günlük Kampanyayı Yayınla
+                  </button>
+                </form>
+
+                {/* Campaigns Management List */}
+                <div className="xl:col-span-2 space-y-3">
+                  {campaigns.length === 0 ? (
+                    <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-10 text-center text-sm text-[#9A958C]">
+                      Henüz reklam kampanyası bulunmuyor.
+                    </div>
+                  ) : (
+                    campaigns.map((c) => {
+                      const imgStatus = c.image_approval_status || 'approved';
+                      return (
+                        <div
+                          key={c.id}
+                          className="rounded-xl bg-[#101218] border border-white/[0.08] p-4 flex flex-col sm:flex-row gap-4 justify-between"
+                        >
+                          <div className="flex flex-col sm:flex-row gap-4 min-w-0">
+                            <div className="w-full sm:w-40 h-24 rounded-lg overflow-hidden bg-[#08090D] border border-white/[0.08] shrink-0">
+                              <ResilientImage
+                                src={c.banner_image}
+                                alt={c.banner_title}
+                                useBearerAuth
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <span className="font-display text-sm font-bold text-[#F5F2EB]">
+                                  {c.server_name}
+                                </span>
+                                <span className="text-[#9A958C]">· {c.package_name}</span>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                                    c.status === 'active'
+                                      ? 'bg-emerald-500/15 text-emerald-300'
+                                      : c.status === 'paused'
+                                        ? 'bg-amber-500/15 text-amber-300'
+                                        : c.status === 'rejected'
+                                          ? 'bg-rose-500/15 text-rose-300'
+                                          : c.status === 'expired'
+                                            ? 'bg-zinc-500/20 text-zinc-300'
+                                            : 'bg-[#D4AF37]/15 text-[#E8C966]'
+                                  }`}
+                                >
+                                  {getStatusLabel(c.status)}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[11px] ${
+                                    imgStatus === 'approved'
+                                      ? 'bg-emerald-500/10 text-emerald-300'
+                                      : imgStatus === 'rejected'
+                                        ? 'bg-rose-500/10 text-rose-300'
+                                        : 'bg-amber-500/10 text-amber-300'
+                                  }`}
+                                >
+                                  Görsel:{' '}
+                                  {imgStatus === 'approved'
+                                    ? 'Onaylı'
+                                    : imgStatus === 'rejected'
+                                      ? 'Reddedildi'
+                                      : 'İnceleniyor'}
+                                </span>
+                              </div>
+                              <div className="text-xs font-medium text-[#D1CCC2] truncate">
+                                {c.banner_title}
+                              </div>
+                              <div className="text-[11px] text-[#7D786F] flex flex-wrap gap-x-4 gap-y-1">
+                                <span>Hedef: {c.target_url}</span>
+                                <span>
+                                  Cihaz:{' '}
+                                  {c.device_target === 'desktop'
+                                    ? 'Masaüstü'
+                                    : c.device_target === 'mobile'
+                                      ? 'Mobil'
+                                      : 'Tümü'}
+                                </span>
+                                {c.starts_at && c.ends_at && (
+                                  <span className="font-mono-tabular text-[#A8A298]">
+                                    {formatDateTr(c.starts_at)} – {formatDateTr(c.ends_at)}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] font-mono-tabular text-[#A8A298] flex flex-wrap gap-3">
+                                <span>Gösterim: {c.impressions ?? 0}</span>
+                                <span>Masaüstü: {c.desktop_impressions ?? 0}</span>
+                                <span>Mobil: {c.mobile_impressions ?? 0}</span>
+                                <span>Tık: {c.clicks ?? 0}</span>
+                                <span className="text-[#E8C966]">CTR: %{c.ctr ?? 0}</span>
+                              </div>
+                              {(c.rejection_reason || c.image_rejection_reason) && (
+                                <div className="text-[11px] text-rose-300">
+                                  Red Nedeni: {c.rejection_reason || c.image_rejection_reason}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex sm:flex-col items-end justify-center gap-2 shrink-0">
+                            {c.status !== 'active' && c.status !== 'rejected' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleReviewCampaign(
+                                    c.id,
+                                    c.status === 'paused' ? 'activate' : 'approve'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                <PlayCircle className="w-3.5 h-3.5" />
+                                <span>{c.status === 'paused' ? 'Aktifleştir' : 'Onayla'}</span>
+                              </button>
+                            )}
+                            {c.status === 'active' && (
+                              <button
+                                type="button"
+                                onClick={() => handleReviewCampaign(c.id, 'pause')}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                <PauseCircle className="w-3.5 h-3.5" />
+                                <span>Duraklat</span>
+                              </button>
+                            )}
+                            {c.status !== 'rejected' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRejectModal({
+                                    type: 'campaign',
+                                    id: c.id,
+                                    title: `${c.server_name} Kampanyasını Reddet`,
+                                    reason: '',
+                                  })
+                                }
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                <XCircle className="w-3.5 h-3.5" />
+                                <span>Reddet</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 6: ÖDEME YÖNETİMİ V2 */}
+            {tab === 'payments' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { key: 'all', label: `Tümü (${payments.length})` },
+                      {
+                        key: 'pending',
+                        label: `Onay Bekleyen (${payments.filter((p) => p.status === 'pending').length})`,
+                      },
+                      {
+                        key: 'approved',
+                        label: `Onaylanan (${payments.filter((p) => p.status === 'approved').length})`,
+                      },
+                      {
+                        key: 'rejected',
+                        label: `Reddedilen (${payments.filter((p) => p.status === 'rejected').length})`,
+                      },
+                      {
+                        key: 'cancelled',
+                        label: `İptal (${payments.filter((p) => p.status === 'cancelled').length})`,
+                      },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.key}
+                      type="button"
+                      onClick={() => setPaymentFilter(f.key)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer border ${
+                        paymentFilter === f.key
+                          ? 'bg-[#D4AF37] text-[#08090D] border-[#D4AF37] font-semibold'
+                          : 'bg-[#101218] text-[#B8B2A6] border-white/[0.08] hover:border-white/[0.2]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="rounded-xl bg-[#101218] border border-white/[0.08] overflow-x-auto">
+                  {payments.filter((p) => paymentFilter === 'all' || p.status === paymentFilter)
+                    .length === 0 ? (
+                    <div className="p-10 text-center text-sm text-[#9A958C]">
+                      Bu filtrede ödeme kaydı bulunmuyor.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#0B0D13] text-[#9A958C]">
+                        <tr>
+                          <th className="px-4 py-3 font-medium">Afiş</th>
+                          <th className="px-4 py-3 font-medium">Kullanıcı / Sunucu</th>
+                          <th className="px-4 py-3 font-medium">Paket & Tutar (7 Gün)</th>
+                          <th className="px-4 py-3 font-medium">Gönderen</th>
+                          <th className="px-4 py-3 font-medium">Durum</th>
+                          <th className="px-4 py-3 font-medium text-right">İşlemler</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05]">
+                        {payments
+                          .filter((p) => paymentFilter === 'all' || p.status === paymentFilter)
+                          .map((p) => {
+                            const linkedCampaign = campaigns.find(
+                              (c) => String(c.id) === String(p.campaign_id)
+                            );
+                            return (
+                              <tr key={p.id} className="hover:bg-white/[0.02]">
+                                <td className="px-4 py-3">
+                                  {linkedCampaign?.banner_image ? (
+                                    <div className="w-24 h-14 rounded overflow-hidden bg-[#08090D] border border-white/[0.08]">
+                                      <ResilientImage
+                                        src={linkedCampaign.banner_image}
+                                        alt={linkedCampaign.server_name}
+                                        useBearerAuth
+                                        className="w-full h-full object-cover"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <span className="text-[#7D786F]">—</span>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3">
+                                  <div className="font-medium text-[#F5F2EB]">{p.server_name}</div>
+                                  <div className="text-[11px] text-[#7D786F]">
+                                    @{p.username} · {p.user_email}
+                                  </div>
+                                  <div className="text-[11px] text-[#7D786F] font-mono-tabular mt-0.5">
+                                    {formatDateTimeTr(p.created_at)}
+                                  </div>
+                                </td>
+                                <td className="px-4 py-3">
+                                  <div className="text-[#D1CCC2]">{p.package_name}</div>
+                                  <div className="font-mono-tabular font-semibold text-[#E8C966]">
+                                    {formatTL(p.amount_tl)}
+                                  </div>
+                                </td>
+                                <td className="px-4 py-3">
+                                  <div className="text-[#D1CCC2]">{p.sender_name}</div>
+                                  <div className="text-[11px] text-[#7D786F]">
+                                    {p.payment_method === 'eft' ? 'EFT' : 'Banka Havalesi'}
+                                  </div>
+                                  {p.reference_code && (
+                                    <div className="font-mono-tabular text-[11px] text-[#9A958C]">
+                                      {p.reference_code}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3">
+                                  <span
+                                    className={`font-semibold ${
+                                      p.status === 'approved'
+                                        ? 'text-emerald-400'
+                                        : p.status === 'rejected'
+                                          ? 'text-rose-400'
+                                          : p.status === 'cancelled'
+                                            ? 'text-zinc-400'
+                                            : 'text-[#E8C966]'
+                                    }`}
+                                  >
+                                    {getStatusLabel(p.status)}
+                                  </span>
+                                  {(p.rejection_reason || p.admin_note) && (
+                                    <div className="text-[11px] text-[#9A958C] max-w-xs mt-1">
+                                      {p.rejection_reason || p.admin_note}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3 text-right">
+                                  {p.status === 'pending' && (
+                                    <div className="inline-flex flex-wrap justify-end gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleVerifyPayment(p.id, 'approve')}
+                                        className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                                      >
+                                        Ödemeyi Onayla
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setRejectModal({
+                                            type: 'payment',
+                                            id: p.id,
+                                            title: `${p.server_name || 'Reklam'} Ödemesini Reddet`,
+                                            reason: '',
+                                          })
+                                        }
+                                        className="px-3 py-1.5 rounded bg-rose-700 hover:bg-rose-600 text-white font-semibold cursor-pointer"
+                                      >
+                                        Reddet
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleVerifyPayment(p.id, 'cancel')}
+                                        className="px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.1] text-[#D1CCC2] hover:border-white/30 cursor-pointer"
+                                      >
+                                        İptal
+                                      </button>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 7: REKLAM YERLEŞİMLERİ V2 (DESKTOP & MOBILE INDEPENDENT) */}
+            {tab === 'placements' && (
+              <div className="space-y-6">
+                <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 text-xs text-[#9A958C]">
+                  Masaüstü (<strong className="text-[#F5F2EB]">desktop_left, desktop_right, desktop_top, desktop_popup</strong>)
+                  ve mobil (<strong className="text-[#F5F2EB]">mobile_top, mobile_inline, mobile_popup</strong>) yerleşimleri
+                  birbirinden bağımsız çalışır. Her alana doğrudan görsel yükleyebilir veya onaylı bir kampanyayı bağlayabilirsiniz.
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {placements.map((slot) => {
+                    const isPopup = slot.slot_key.includes('popup');
+                    const isDesktop = slot.device_type === 'desktop';
+                    return (
+                      <div
+                        key={slot.slot_key}
+                        className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-4"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/[0.06]">
+                          <div className="flex items-center gap-2.5">
+                            {isDesktop ? (
+                              <Monitor className="w-4 h-4 text-[#E8C966]" />
+                            ) : (
+                              <Smartphone className="w-4 h-4 text-emerald-400" />
+                            )}
+                            <div>
+                              <div className="font-display text-sm font-bold text-[#F5F2EB]">
+                                {slot.name}
+                              </div>
+                              <div className="font-mono-tabular text-[11px] text-[#7D786F]">
+                                {slot.slot_key} · {isDesktop ? 'Masaüstü' : 'Mobil'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={slot.is_active}
+                              onChange={(e) =>
+                                updateLocalPlacement(slot.slot_key, { is_active: e.target.checked })
+                              }
+                            />
+                            <span
+                              className={
+                                slot.is_active ? 'text-emerald-400 font-semibold' : 'text-[#9A958C]'
+                              }
+                            >
+                              {slot.is_active ? 'Aktif' : 'Pasif'}
+                            </span>
+                          </label>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] text-[#9A958C] mb-1">
+                            Bağlı Onaylı Kampanya (Opsiyonel)
+                          </label>
+                          <select
+                            value={slot.campaign_id ?? ''}
+                            onChange={(e) => {
+                              const cid = e.target.value ? Number(e.target.value) : null;
+                              const cmp = campaigns.find((c) => Number(c.id) === cid);
+                              updateLocalPlacement(
+                                slot.slot_key,
+                                cmp
+                                  ? {
+                                      campaign_id: cid,
+                                      title: slot.title || cmp.banner_title,
+                                      subtitle: slot.subtitle || cmp.banner_subtitle,
+                                      image_url: slot.image_url || cmp.banner_image,
+                                      target_url: slot.target_url || cmp.target_url,
+                                      starts_at: slot.starts_at || cmp.starts_at,
+                                      ends_at: slot.ends_at || cmp.ends_at,
+                                    }
+                                  : { campaign_id: null }
+                              );
+                            }}
+                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                          >
+                            <option value="">Bağımsız Manuel Yerleşim</option>
+                            {campaigns
+                              .filter(
+                                (c) =>
+                                  c.status === 'active' || Number(c.id) === Number(slot.campaign_id)
+                              )
+                              .map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.server_name} — {c.banner_title} ({c.status})
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-[11px] text-[#9A958C]">
+                            <span>Yerleşim Görseli</span>
+                            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] cursor-pointer hover:border-[#D4AF37]">
+                              <ImagePlus className="w-3.5 h-3.5" />
+                              <span>
+                                {placementUploadingKey === slot.slot_key
+                                  ? 'Yükleniyor...'
+                                  : 'Görsel Yükle'}
+                              </span>
+                              <input
+                                type="file"
+                                accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0] ?? null;
+                                  e.target.value = '';
+                                  void handlePlacementUpload(slot.slot_key, f);
+                                }}
+                              />
+                            </label>
+                          </div>
+                          {slot.image_url && (
+                            <ResilientImage
+                              src={slot.image_url}
+                              alt={slot.name}
+                              useBearerAuth
+                              className="w-full h-24 object-cover rounded-lg border border-white/[0.08]"
+                            />
+                          )}
+                          <input
+                            type="text"
+                            value={slot.image_url}
+                            onChange={(e) =>
+                              updateLocalPlacement(slot.slot_key, { image_url: e.target.value })
+                            }
+                            placeholder="Görsel URL veya yüklenen yol"
+                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <input
+                            type="text"
+                            value={slot.title}
+                            onChange={(e) =>
+                              updateLocalPlacement(slot.slot_key, { title: e.target.value })
+                            }
+                            placeholder="Başlık"
+                            className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                          />
+                          <input
+                            type="text"
+                            value={slot.target_url}
+                            onChange={(e) =>
+                              updateLocalPlacement(slot.slot_key, { target_url: e.target.value })
+                            }
+                            placeholder="Hedef URL (https://...)"
+                            className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                          />
+                        </div>
+
+                        <input
+                          type="text"
+                          value={slot.subtitle}
+                          onChange={(e) =>
+                            updateLocalPlacement(slot.slot_key, { subtitle: e.target.value })
+                          }
+                          placeholder="Alt Başlık / Kısa Açıklama"
+                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                        />
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] text-[#9A958C] mb-1">
+                              Başlangıç Tarihi
+                            </label>
+                            <input
+                              type="datetime-local"
+                              value={slot.starts_at ? slot.starts_at.slice(0, 16) : ''}
+                              onChange={(e) =>
+                                updateLocalPlacement(slot.slot_key, {
+                                  starts_at: e.target.value
+                                    ? new Date(e.target.value).toISOString()
+                                    : null,
+                                })
+                              }
+                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#9A958C] mb-1">
+                              Bitiş Tarihi
+                            </label>
+                            <input
+                              type="datetime-local"
+                              value={slot.ends_at ? slot.ends_at.slice(0, 16) : ''}
+                              onChange={(e) =>
+                                updateLocalPlacement(slot.slot_key, {
+                                  ends_at: e.target.value
+                                    ? new Date(e.target.value).toISOString()
+                                    : null,
+                                })
+                              }
+                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const now = new Date();
+                                const ends = new Date(now.getTime() + 7 * 86400000);
+                                updateLocalPlacement(slot.slot_key, {
+                                  starts_at: now.toISOString(),
+                                  ends_at: ends.toISOString(),
+                                });
+                              }}
+                              className="px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.08] text-[11px] text-[#D1CCC2] hover:border-[#D4AF37] cursor-pointer"
+                            >
+                              7 Günlük Tarih Ata
+                            </button>
+                            {isPopup && (
+                              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#9A958C]">
+                                <span>Tekrar Süresi (Saat):</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={168}
+                                  value={slot.popup_cooldown_hours}
+                                  onChange={(e) =>
+                                    updateLocalPlacement(slot.slot_key, {
+                                      popup_cooldown_hours: Math.max(1, Number(e.target.value) || 24),
+                                    })
+                                  }
+                                  className="w-16 rounded bg-[#08090D] border border-white/[0.1] px-2 py-1 text-xs font-mono-tabular text-white"
+                                />
+                              </label>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={placementSavingKey === slot.slot_key}
+                            onClick={() => handleSavePlacement(slot)}
+                            className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            {placementSavingKey === slot.slot_key
+                              ? 'Kaydediliyor...'
+                              : 'Yerleşimi Kaydet'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 8: BANKA VE IBAN AYARLARI */}
+            {tab === 'bank' && (
+              <form
+                onSubmit={handleSaveBankSettings}
+                className="max-w-2xl rounded-xl bg-[#101218] border border-white/[0.08] p-6 space-y-4"
+              >
+                <div>
+                  <h2 className="font-display text-lg font-bold text-[#F5F2EB]">
+                    Banka ve IBAN Ayarları
+                  </h2>
+                  <p className="text-xs text-[#9A958C] mt-1">
+                    Bu bilgiler reklam satın alma sayfasında kullanıcılara banka havalesi / EFT
+                    ödemesi için gösterilir. Kod içinde sabit IBAN tutulmaz, doğrudan veritabanından
+                    yönetilir.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs text-[#9A958C] mb-1.5">Banka Adı</label>
+                    <input
+                      type="text"
+                      required
+                      value={bankForm.bank_name}
+                      onChange={(e) => setBankForm({ ...bankForm, bank_name: e.target.value })}
+                      placeholder="Örn: Ziraat Bankası / Garanti BBVA"
+                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[#9A958C] mb-1.5">Hesap Sahibi</label>
+                    <input
+                      type="text"
+                      required
+                      value={bankForm.account_holder}
+                      onChange={(e) => setBankForm({ ...bankForm, account_holder: e.target.value })}
+                      placeholder="Ad Soyad veya Şirket Ünvanı"
+                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-white"
+                    />
                   </div>
                 </div>
 
-                {/* Package Price Editor Modal */}
+                <div>
+                  <label className="block text-xs text-[#9A958C] mb-1.5">IBAN</label>
+                  <input
+                    type="text"
+                    required
+                    value={bankForm.iban}
+                    onChange={(e) => setBankForm({ ...bankForm, iban: e.target.value })}
+                    placeholder="TR00 0000 0000 0000 0000 0000 00"
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm font-mono-tabular text-[#E8C966]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-[#9A958C] mb-1.5">Ödeme Açıklaması</label>
+                  <input
+                    type="text"
+                    value={bankForm.payment_description}
+                    onChange={(e) =>
+                      setBankForm({ ...bankForm, payment_description: e.target.value })
+                    }
+                    placeholder="Örn: Açıklamaya sunucu adınızı yazınız."
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-[#9A958C] mb-1.5">Ödeme Talimatları</label>
+                  <textarea
+                    rows={4}
+                    value={bankForm.instructions}
+                    onChange={(e) => setBankForm({ ...bankForm, instructions: e.target.value })}
+                    placeholder="Kullanıcılara ödeme adımında gösterilecek talimat metni..."
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-white"
+                  />
+                </div>
+
+                <div className="pt-2">
+                  <button
+                    type="submit"
+                    disabled={bankSaving}
+                    className="px-5 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {bankSaving ? 'Kaydediliyor...' : 'Banka ve IBAN Bilgilerini Kaydet'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* TAB 9: PAKET YÖNETİMİ (7 GÜN SABİT SÜRE) */}
+            {tab === 'packages' && (
+              <div className="space-y-6">
+                <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4 text-xs text-[#9A958C]">
+                  Tüm reklam paketlerinin süresi <strong className="text-[#E8C966]">7 gün (sabit)</strong>{' '}
+                  olarak kilitlidir. Paket fiyatlarını, açıklamalarını, özelliklerini ve aktif/pasif
+                  durumlarını buradan düzenleyebilirsiniz.
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {packages.map((pkg) => (
+                    <div
+                      key={pkg.id}
+                      className={`rounded-xl bg-[#101218] border p-5 space-y-3 flex flex-col justify-between ${
+                        pkg.is_active ? 'border-white/[0.08]' : 'border-rose-500/30 opacity-75'
+                      }`}
+                    >
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                            {pkg.name}
+                          </h3>
+                          <span className="text-[11px] font-mono-tabular px-2 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966]">
+                            7 Gün
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <div className="font-mono-tabular text-2xl font-bold text-[#E8C966]">
+                            {formatTL(pkg.price_tl)}
+                          </div>
+                          <span
+                            className={`text-[11px] font-semibold ${
+                              pkg.is_active ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {pkg.is_active ? 'Aktif' : 'Pasif'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#9A958C]">{pkg.description}</p>
+                        <ul className="space-y-1 text-[11px] text-[#B8B2A6]">
+                          {pkg.features.map((f, i) => (
+                            <li key={i}>• {f}</li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <div className="flex gap-2 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPkg({ ...pkg, duration_days: 7 });
+                            setPkgFeaturesText((pkg.features || []).join('\n'));
+                          }}
+                          className="flex-1 py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs font-medium text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer"
+                        >
+                          Düzenle
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleTogglePackageActive(pkg)}
+                          className={`px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer ${
+                            pkg.is_active
+                              ? 'bg-[#161A24] border-white/[0.1] text-amber-300 hover:border-amber-400'
+                              : 'bg-emerald-600/20 border-emerald-500/30 text-emerald-300'
+                          }`}
+                        >
+                          {pkg.is_active ? 'Pasifleştir' : 'Aktifleştir'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Package Editor Modal */}
                 {editingPkg && (
                   <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
                     <form
                       onSubmit={handleSavePackage}
-                      className="max-w-md w-full rounded-xl bg-[#101218] border border-white/[0.12] p-6 space-y-4"
+                      className="max-w-md w-full rounded-xl bg-[#101218] border border-white/[0.12] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
                     >
-                      <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
-                        Paket Düzenle: {editingPkg.name}
-                      </h3>
+                      <div className="flex items-center justify-between">
+                        <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
+                          Paket Düzenle: {editingPkg.name}
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => setEditingPkg(null)}
+                          className="text-[#9A958C] hover:text-white cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
                       <div>
                         <label className="block text-xs text-[#9A958C] mb-1">Paket Adı</label>
                         <input
@@ -1164,26 +2200,16 @@ export function AdminDashboardPage() {
                           />
                         </div>
                         <div>
-                          <label className="block text-xs text-[#9A958C] mb-1">Süre (Gün)</label>
-                          <input
-                            type="number"
-                            min={1}
-                            required
-                            value={editingPkg.duration_days}
-                            onChange={(e) =>
-                              setEditingPkg({
-                                ...editingPkg,
-                                duration_days: Number(e.target.value),
-                              })
-                            }
-                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs font-mono-tabular text-white"
-                          />
+                          <label className="block text-xs text-[#9A958C] mb-1">Süre (Sabit)</label>
+                          <div className="w-full rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2 text-xs font-mono-tabular text-[#E8C966]">
+                            7 Gün (Kilitli)
+                          </div>
                         </div>
                       </div>
                       <div>
                         <label className="block text-xs text-[#9A958C] mb-1">Açıklama</label>
                         <textarea
-                          rows={3}
+                          rows={2}
                           value={editingPkg.description}
                           onChange={(e) =>
                             setEditingPkg({ ...editingPkg, description: e.target.value })
@@ -1191,7 +2217,28 @@ export function AdminDashboardPage() {
                           className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
                         />
                       </div>
-                      <div className="flex justify-end gap-2">
+                      <div>
+                        <label className="block text-xs text-[#9A958C] mb-1">
+                          Özellikler (Her satıra bir madde)
+                        </label>
+                        <textarea
+                          rows={4}
+                          value={pkgFeaturesText}
+                          onChange={(e) => setPkgFeaturesText(e.target.value)}
+                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs text-[#D1CCC2] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={editingPkg.is_active}
+                          onChange={(e) =>
+                            setEditingPkg({ ...editingPkg, is_active: e.target.checked })
+                          }
+                        />
+                        <span>Paket aktif (satın almaya açık)</span>
+                      </label>
+                      <div className="flex justify-end gap-2 pt-2">
                         <button
                           type="button"
                           onClick={() => setEditingPkg(null)}
@@ -1208,206 +2255,6 @@ export function AdminDashboardPage() {
                       </div>
                     </form>
                   </div>
-                )}
-
-                {/* Campaigns & Banners Management */}
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                  <form
-                    onSubmit={handleCreateBanner}
-                    className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-3 h-fit"
-                  >
-                    <h3 className="font-display text-base font-bold text-[#F5F2EB]">
-                      Yeni Reklam Afişi Yayınla
-                    </h3>
-                    <select
-                      value={bannerPkgId}
-                      onChange={(e) => setBannerPkgId(e.target.value)}
-                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                    >
-                      {packages.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      required
-                      value={bannerServerName}
-                      onChange={(e) => setBannerServerName(e.target.value)}
-                      placeholder="Sunucu Adı"
-                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                    />
-                    <input
-                      type="text"
-                      required
-                      value={bannerTitle}
-                      onChange={(e) => setBannerTitle(e.target.value)}
-                      placeholder="Afiş Başlığı"
-                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                    />
-                    <input
-                      type="text"
-                      value={bannerSubtitle}
-                      onChange={(e) => setBannerSubtitle(e.target.value)}
-                      placeholder="Alt Açıklama"
-                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                    />
-                    <input
-                      type="text"
-                      value={bannerImage}
-                      onChange={(e) => setBannerImage(e.target.value)}
-                      placeholder="Görsel URL"
-                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                    />
-                    <input
-                      type="text"
-                      value={bannerTargetUrl}
-                      onChange={(e) => setBannerTargetUrl(e.target.value)}
-                      placeholder="Hedef URL (/sunucular/... veya https://...)"
-                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                    />
-                    <button
-                      type="submit"
-                      className="w-full py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
-                    >
-                      Afişi Yayınla
-                    </button>
-                  </form>
-
-                  <div className="lg:col-span-2 rounded-xl bg-[#101218] border border-white/[0.08] overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-[#0B0D13] text-[#9A958C]">
-                        <tr>
-                          <th className="px-4 py-3 font-medium">Kampanya</th>
-                          <th className="px-4 py-3 font-medium">Paket</th>
-                          <th className="px-4 py-3 font-medium">Gösterim / Tık</th>
-                          <th className="px-4 py-3 font-medium">Durum</th>
-                          <th className="px-4 py-3 font-medium text-right">İşlem</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/[0.05]">
-                        {campaigns.map((c) => (
-                          <tr key={c.id}>
-                            <td className="px-4 py-3">
-                              <div className="font-medium text-[#F5F2EB]">{c.server_name}</div>
-                              <div className="text-[11px] text-[#7D786F] truncate max-w-xs">
-                                {c.banner_title}
-                              </div>
-                            </td>
-                            <td className="px-4 py-3 text-[#D1CCC2]">{c.package_name}</td>
-                            <td className="px-4 py-3 font-mono-tabular text-[#D1CCC2]">
-                              {c.impressions ?? 0} / {c.clicks ?? 0}
-                            </td>
-                            <td className="px-4 py-3 text-[#E8C966]">{c.status}</td>
-                            <td className="px-4 py-3 text-right space-x-2">
-                              {c.status !== 'active' ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleCampaignStatus(c.id, 'active')}
-                                  className="text-emerald-400 hover:underline cursor-pointer"
-                                >
-                                  Aktifleştir
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => handleCampaignStatus(c.id, 'paused')}
-                                  className="text-amber-400 hover:underline cursor-pointer"
-                                >
-                                  Duraklat
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* TAB 6: MANUAL PAYMENTS */}
-            {tab === 'payments' && (
-              <div className="rounded-xl bg-[#101218] border border-white/[0.08] overflow-x-auto">
-                {payments.length === 0 ? (
-                  <div className="p-10 text-center text-sm text-[#9A958C]">
-                    Henüz manuel ödeme kaydı bulunmuyor.
-                  </div>
-                ) : (
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-[#0B0D13] text-[#9A958C]">
-                      <tr>
-                        <th className="px-4 py-3 font-medium">Kullanıcı / Sunucu</th>
-                        <th className="px-4 py-3 font-medium">Paket & Tutar</th>
-                        <th className="px-4 py-3 font-medium">Gönderici & Referans</th>
-                        <th className="px-4 py-3 font-medium">Durum</th>
-                        <th className="px-4 py-3 font-medium text-right">Onay</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-white/[0.05]">
-                      {payments.map((p) => (
-                        <tr key={p.id}>
-                          <td className="px-4 py-3">
-                            <div className="font-medium text-[#F5F2EB]">{p.server_name}</div>
-                            <div className="text-[11px] text-[#7D786F]">
-                              @{p.username} · {p.user_email}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3">
-                            <div className="text-[#D1CCC2]">{p.package_name}</div>
-                            <div className="font-mono-tabular text-[#E8C966]">
-                              {formatTL(p.amount_tl)}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3">
-                            <div className="text-[#D1CCC2]">{p.sender_name}</div>
-                            <div className="font-mono-tabular text-[11px] text-[#9A958C]">
-                              {p.reference_code}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3">
-                            <span
-                              className={
-                                p.status === 'approved'
-                                  ? 'text-emerald-400'
-                                  : p.status === 'rejected'
-                                    ? 'text-rose-400'
-                                    : 'text-[#E8C966]'
-                              }
-                            >
-                              {p.status === 'pending'
-                                ? 'Onay Bekliyor'
-                                : p.status === 'approved'
-                                  ? 'Onaylandı'
-                                  : 'Reddedildi'}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3 text-right space-x-2">
-                            {p.status === 'pending' && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => handleVerifyPayment(p.id, 'approve')}
-                                  className="px-3 py-1.5 rounded bg-emerald-600 text-white font-semibold cursor-pointer"
-                                >
-                                  Ödemeyi Onayla
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleVerifyPayment(p.id, 'reject')}
-                                  className="px-3 py-1.5 rounded bg-rose-700 text-white font-semibold cursor-pointer"
-                                >
-                                  Reddet
-                                </button>
-                              </>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
                 )}
               </div>
             )}
@@ -1591,6 +2438,57 @@ export function AdminDashboardPage() {
           </>
         )}
       </div>
+
+      {/* In-App Rejection Reason Modal */}
+      {rejectModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSubmitRejectModal}
+            className="max-w-md w-full rounded-xl bg-[#101218] border border-white/[0.12] p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                {rejectModal.title}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRejectModal(null)}
+                className="text-[#9A958C] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs text-[#9A958C] mb-1.5">
+                Reddetme Nedeni (Kullanıcı panelinde gösterilir)
+              </label>
+              <textarea
+                rows={3}
+                required
+                value={rejectModal.reason}
+                onChange={(e) => setRejectModal({ ...rejectModal, reason: e.target.value })}
+                placeholder="Örn: IBAN hesabına eşleşen transfer bulunamadı veya afiş görseli uygun değil."
+                className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRejectModal(null)}
+                className="px-4 py-2 rounded-lg bg-[#161A24] text-xs text-[#D1CCC2] cursor-pointer"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+              >
+                Reddi Onayla
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

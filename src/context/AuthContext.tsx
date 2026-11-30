@@ -52,8 +52,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshBootstrap = useCallback(async () => {
     try {
-      const status = await apiRequest<BootstrapStatus>('/api/auth/bootstrap-status');
-      setBootstrapStatus(status);
+      const status = await apiRequest<BootstrapStatus>('/api/auth/bootstrap-status', {
+        cache: 'no-store',
+      });
+      const hasAdmin = Boolean(status.hasAdmin);
+      setBootstrapStatus({
+        needsAdminSetup: status.needsAdminSetup === true && !hasAdmin,
+        hasAdmin,
+        supabaseConfigured: Boolean(status.supabaseConfigured),
+        backendMode: status.backendMode === 'supabase' ? 'supabase' : 'local_sqlite',
+      });
     } catch {
       // Keep default state on transient failure
     }
@@ -76,7 +84,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       try {
         const token = getAuthToken();
         const mePromise = token
-          ? apiRequest<{ user: UserProfile }>('/api/auth/me')
+          ? apiRequest<{ user: UserProfile }>('/api/auth/me', { cache: 'no-store' })
               .then((res) => {
                 if (active) setUser(res.user);
               })

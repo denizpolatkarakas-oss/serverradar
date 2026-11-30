@@ -1,13 +1,81 @@
 import { slugifyTr } from './auth.ts';
 import { db } from './db.ts';
 import type {
+  AdMediaAssetRecord,
+  AdPlacementRecord,
+  AdPlacementSlotKey,
   AuthUserRecord,
   AuthUserWithHash,
+  BankSettingsRecord,
   DataStore,
   EntityId,
   ServerSubmissionInput,
 } from './store-types.ts';
 import { isSupabaseConfigured } from './supabase.ts';
+
+const FIXED_AD_DURATION_DAYS = 7;
+
+function getIsoWeekKey(date: Date): string {
+  const startOfYear = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  const dayOfYear = Math.floor((date.getTime() - startOfYear.getTime()) / 86400000);
+  const weekNum = Math.floor((dayOfYear + startOfYear.getUTCDay()) / 7);
+  return `${date.getUTCFullYear()}-W${String(weekNum).padStart(2, '0')}`;
+}
+
+function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: number } {
+  const nowIso = new Date().toISOString();
+  const campRes = db
+    .prepare(
+      `UPDATE advertising_campaigns
+       SET status = 'expired', updated_at = ?
+       WHERE status = 'active'
+         AND ends_at IS NOT NULL
+         AND datetime(ends_at) <= datetime(?)`
+    )
+    .run(nowIso, nowIso);
+
+  const placeRes = db
+    .prepare(
+      `UPDATE ad_placements
+       SET status = 'expired', is_active = 0, updated_at = ?
+       WHERE status = 'active'
+         AND ends_at IS NOT NULL
+         AND datetime(ends_at) <= datetime(?)`
+    )
+    .run(nowIso, nowIso);
+
+  return {
+    expiredCampaigns: Number(campRes.changes || 0),
+    expiredPlacements: Number(placeRes.changes || 0),
+  };
+}
+
+function formatPlacementRowSqlite(row: Record<string, unknown>): AdPlacementRecord {
+  return {
+    id: Number(row.id),
+    slot_key: String(row.slot_key) as AdPlacementSlotKey,
+    name: String(row.name),
+    device_type: row.device_type === 'mobile' ? 'mobile' : 'desktop',
+    is_active: Boolean(row.is_active),
+    campaign_id: row.campaign_id != null ? Number(row.campaign_id) : null,
+    title: String(row.title || ''),
+    subtitle: String(row.subtitle || ''),
+    image_url: String(row.image_url || ''),
+    target_url: String(row.target_url || ''),
+    starts_at: row.starts_at ? String(row.starts_at) : null,
+    ends_at: row.ends_at ? String(row.ends_at) : null,
+    popup_cooldown_hours: Number(row.popup_cooldown_hours || 12),
+    status: (['active', 'inactive', 'expired'].includes(String(row.status))
+      ? String(row.status)
+      : 'inactive') as 'active' | 'inactive' | 'expired',
+    updated_at: String(row.updated_at || ''),
+    campaign_server_name: row.campaign_server_name ? String(row.campaign_server_name) : undefined,
+    campaign_title: row.campaign_title ? String(row.campaign_title) : undefined,
+    campaign_subtitle: row.campaign_subtitle ? String(row.campaign_subtitle) : undefined,
+    campaign_image: row.campaign_image ? String(row.campaign_image) : undefined,
+    campaign_target_url: row.campaign_target_url ? String(row.campaign_target_url) : undefined,
+  };
+}
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string') return (raw as T) ?? fallback;
@@ -195,6 +263,8 @@ export function createSqliteStore(): DataStore {
     },
 
     async getHomeData() {
+      expireEndedSqliteAds();
+
       const featured = db
         .prepare(
           'SELECT * FROM servers WHERE is_featured = 1 OR is_sponsored = 1 ORDER BY is_sponsored DESC, votes DESC, created_at DESC LIMIT 6'
@@ -221,15 +291,18 @@ export function createSqliteStore(): DataStore {
 
       const categories = await this.listCategories();
 
+      const nowIso = new Date().toISOString();
       const banners = db
         .prepare(
           `SELECT c.*, p.name as package_name
            FROM advertising_campaigns c
            JOIN advertising_packages p ON p.id = c.package_id
            WHERE c.status = 'active'
+             AND COALESCE(c.image_approval_status, 'approved') = 'approved'
+             AND (c.ends_at IS NULL OR datetime(c.ends_at) > datetime(?))
            ORDER BY c.created_at DESC`
         )
-        .all()
+        .all(nowIso)
         .map((b) => ({
           ...b,
           is_demo: Boolean((b as Record<string, unknown>).is_demo),
@@ -381,7 +454,7 @@ export function createSqliteStore(): DataStore {
           return {
             ...row,
             price_tl: Number(row.price_tl),
-            duration_days: Number(row.duration_days),
+            duration_days: FIXED_AD_DURATION_DAYS,
             features: parseJsonSafe<string[]>(row.features, []),
             is_active: Boolean(row.is_active),
           };
@@ -407,14 +480,15 @@ export function createSqliteStore(): DataStore {
       return true;
     },
 
-    async recordAdEvent({ campaign_id, event_type, visitor_hash }) {
+    async recordAdEvent({ campaign_id, event_type, visitor_hash, device_type, placement_slot }) {
       const campId = Number(campaign_id);
       if (!Number.isInteger(campId) || campId <= 0) return false;
       const exists = db.prepare('SELECT id FROM advertising_campaigns WHERE id = ?').get(campId);
       if (!exists) return false;
+      const safeDevice = device_type === 'mobile' ? 'mobile' : 'desktop';
       db.prepare(
-        'INSERT INTO advertisement_events (campaign_id, event_type, visitor_hash) VALUES (?, ?, ?)'
-      ).run(campId, event_type, visitor_hash);
+        'INSERT INTO advertisement_events (campaign_id, event_type, visitor_hash, device_type, placement_slot) VALUES (?, ?, ?, ?, ?)'
+      ).run(campId, event_type, visitor_hash, safeDevice, placement_slot ?? null);
       return true;
     },
 
@@ -538,18 +612,131 @@ export function createSqliteStore(): DataStore {
     },
 
     async listUserCampaignsAndPayments(userId) {
+      expireEndedSqliteAds();
       const uid = Number(userId);
-      const campaigns = db
+      const rawCampaigns = db
         .prepare(
-          `SELECT c.*, p.name as package_name, p.price_tl,
-                  (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'impression') as impressions,
-                  (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'click') as clicks
+          `SELECT c.*, p.name as package_name, p.price_tl
            FROM advertising_campaigns c
            JOIN advertising_packages p ON p.id = c.package_id
            WHERE c.user_id = ?
            ORDER BY c.created_at DESC`
         )
         .all(uid) as Array<Record<string, unknown>>;
+
+      const campIds = rawCampaigns.map((c) => Number(c.id));
+      const eventsMap = new Map<
+        number,
+        Array<{ event_type: string; device_type: string; created_at: string }>
+      >();
+      if (campIds.length > 0) {
+        const placeholders = campIds.map(() => '?').join(',');
+        const evRows = db
+          .prepare(
+            `SELECT campaign_id, event_type, device_type, created_at
+             FROM advertisement_events
+             WHERE campaign_id IN (${placeholders})`
+          )
+          .all(...campIds) as Array<{
+          campaign_id: number;
+          event_type: string;
+          device_type: string;
+          created_at: string;
+        }>;
+        for (const ev of evRows) {
+          const list = eventsMap.get(Number(ev.campaign_id)) || [];
+          list.push(ev);
+          eventsMap.set(Number(ev.campaign_id), list);
+        }
+      }
+
+      const now = Date.now();
+      const campaigns = rawCampaigns.map((row) => {
+        const cid = Number(row.id);
+        const evs = eventsMap.get(cid) || [];
+        let impressions = 0;
+        let clicks = 0;
+        let desktopImpressions = 0;
+        let mobileImpressions = 0;
+        let desktopClicks = 0;
+        let mobileClicks = 0;
+
+        const dailyMap = new Map<
+          string,
+          { impressions: number; clicks: number; desktop_impressions: number; mobile_impressions: number }
+        >();
+        const weeklyMap = new Map<string, { impressions: number; clicks: number }>();
+
+        for (const ev of evs) {
+          const isMobile = ev.device_type === 'mobile';
+          if (ev.event_type === 'impression') {
+            impressions += 1;
+            if (isMobile) mobileImpressions += 1;
+            else desktopImpressions += 1;
+          } else if (ev.event_type === 'click') {
+            clicks += 1;
+            if (isMobile) mobileClicks += 1;
+            else desktopClicks += 1;
+          }
+          const dt = new Date(ev.created_at);
+          if (!Number.isNaN(dt.getTime())) {
+            const isoDay = dt.toISOString().slice(0, 10);
+            const cur = dailyMap.get(isoDay) || {
+              impressions: 0,
+              clicks: 0,
+              desktop_impressions: 0,
+              mobile_impressions: 0,
+            };
+            if (ev.event_type === 'impression') {
+              cur.impressions += 1;
+              if (isMobile) cur.mobile_impressions += 1;
+              else cur.desktop_impressions += 1;
+            } else if (ev.event_type === 'click') {
+              cur.clicks += 1;
+            }
+            dailyMap.set(isoDay, cur);
+
+            const wk = getIsoWeekKey(dt);
+            const curW = weeklyMap.get(wk) || { impressions: 0, clicks: 0 };
+            if (ev.event_type === 'impression') curW.impressions += 1;
+            else if (ev.event_type === 'click') curW.clicks += 1;
+            weeklyMap.set(wk, curW);
+          }
+        }
+
+        const daily_series = [];
+        for (let i = 6; i >= 0; i -= 1) {
+          const d = new Date(now - i * 86400000);
+          const isoDate = d.toISOString().slice(0, 10);
+          const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
+          const val = dailyMap.get(isoDate) || {
+            impressions: 0,
+            clicks: 0,
+            desktop_impressions: 0,
+            mobile_impressions: 0,
+          };
+          daily_series.push({ date: isoDate, label, ...val });
+        }
+
+        const weekly_series = [...weeklyMap.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .slice(-4)
+          .map(([week, val]) => ({ week, ...val }));
+
+        return {
+          ...row,
+          is_demo: Boolean(row.is_demo),
+          impressions,
+          clicks,
+          ctr: impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0,
+          desktop_impressions: desktopImpressions,
+          mobile_impressions: mobileImpressions,
+          desktop_clicks: desktopClicks,
+          mobile_clicks: mobileClicks,
+          daily_series,
+          weekly_series,
+        };
+      });
 
       const payments = db
         .prepare(
@@ -571,12 +758,20 @@ export function createSqliteStore(): DataStore {
         .get(Number(input.package_id)) as Record<string, unknown> | undefined;
       if (!pkg) return null;
 
+      const safeDeviceTarget =
+        input.device_target === 'desktop' || input.device_target === 'mobile'
+          ? input.device_target
+          : 'all';
+      const hasUploadedAsset = input.image_asset_id != null && Number(input.image_asset_id) > 0;
+      const imageApprovalStatus = hasUploadedAsset ? 'pending' : 'pending';
+
       const campInfo = db
         .prepare(`
           INSERT INTO advertising_campaigns (
             user_id, package_id, server_id, server_name, placement, banner_title,
-            banner_subtitle, banner_image, target_url, status, is_demo
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', 0)
+            banner_subtitle, banner_image, target_url, status, is_demo,
+            image_asset_id, image_approval_status, device_target, placement_slot
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', 0, ?, ?, ?, ?)
         `)
         .run(
           Number(userId),
@@ -587,7 +782,11 @@ export function createSqliteStore(): DataStore {
           input.banner_title,
           input.banner_subtitle,
           input.banner_image,
-          input.target_url
+          input.target_url,
+          hasUploadedAsset ? Number(input.image_asset_id) : null,
+          imageApprovalStatus,
+          safeDeviceTarget,
+          input.placement_slot ?? null
         );
 
       const campaignId = Number(campInfo.lastInsertRowid);
@@ -603,14 +802,278 @@ export function createSqliteStore(): DataStore {
         Number(input.package_id),
         Number(pkg.price_tl),
         input.payment_method,
-        input.reference_code,
+        String(input.reference_code || ''),
         input.sender_name
       );
 
       return { campaignId };
     },
 
+    async cancelUserCampaign(userId, campaignId) {
+      const uid = Number(userId);
+      const cid = Number(campaignId);
+      const camp = db
+        .prepare('SELECT id, status FROM advertising_campaigns WHERE id = ? AND user_id = ?')
+        .get(cid, uid) as { id: number; status: string } | undefined;
+      if (!camp || camp.status !== 'pending_payment') return false;
+
+      db.prepare(
+        "UPDATE advertising_campaigns SET status = 'rejected', rejection_reason = 'Kullanıcı tarafından iptal edildi.', updated_at = datetime('now') WHERE id = ?"
+      ).run(cid);
+      db.prepare(
+        "UPDATE payments SET status = 'cancelled', admin_note = 'Kullanıcı tarafından iptal edildi.' WHERE campaign_id = ? AND status = 'pending'"
+      ).run(cid);
+      return true;
+    },
+
+    async createAdMediaAsset(input) {
+      const info = db
+        .prepare(`
+          INSERT INTO ad_media_assets (
+            user_id, storage_key, storage_provider, mime_type, byte_size, original_filename, approval_status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          input.user_id != null ? Number(input.user_id) : null,
+          input.storage_key,
+          input.storage_provider,
+          input.mime_type,
+          input.byte_size,
+          input.original_filename,
+          input.approval_status || 'pending'
+        );
+      return (await this.getAdMediaAssetById(Number(info.lastInsertRowid)))!;
+    },
+
+    async getAdMediaAssetByKey(storageKey) {
+      const row = db
+        .prepare('SELECT * FROM ad_media_assets WHERE storage_key = ?')
+        .get(storageKey) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        id: Number(row.id),
+        user_id: row.user_id != null ? Number(row.user_id) : null,
+        storage_key: String(row.storage_key),
+        storage_provider: String(row.storage_provider) as AdMediaAssetRecord['storage_provider'],
+        mime_type: String(row.mime_type) as AdMediaAssetRecord['mime_type'],
+        byte_size: Number(row.byte_size),
+        original_filename: String(row.original_filename || ''),
+        approval_status: String(row.approval_status) as AdMediaAssetRecord['approval_status'],
+        created_at: String(row.created_at),
+      };
+    },
+
+    async getAdMediaAssetById(id) {
+      const row = db
+        .prepare('SELECT * FROM ad_media_assets WHERE id = ?')
+        .get(Number(id)) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        id: Number(row.id),
+        user_id: row.user_id != null ? Number(row.user_id) : null,
+        storage_key: String(row.storage_key),
+        storage_provider: String(row.storage_provider) as AdMediaAssetRecord['storage_provider'],
+        mime_type: String(row.mime_type) as AdMediaAssetRecord['mime_type'],
+        byte_size: Number(row.byte_size),
+        original_filename: String(row.original_filename || ''),
+        approval_status: String(row.approval_status) as AdMediaAssetRecord['approval_status'],
+        created_at: String(row.created_at),
+      };
+    },
+
+    async getBankSettings(): Promise<BankSettingsRecord> {
+      const row = db.prepare('SELECT * FROM bank_settings WHERE id = 1').get() as
+        | Record<string, unknown>
+        | undefined;
+      if (!row) {
+        return {
+          id: 1,
+          bank_name: '',
+          account_holder: '',
+          iban: '',
+          payment_description: '',
+          instructions: '',
+          updated_at: new Date().toISOString(),
+        };
+      }
+      return {
+        id: Number(row.id),
+        bank_name: String(row.bank_name || ''),
+        account_holder: String(row.account_holder || ''),
+        iban: String(row.iban || ''),
+        payment_description: String(row.payment_description || ''),
+        instructions: String(row.instructions || ''),
+        updated_at: String(row.updated_at || ''),
+        updated_by: row.updated_by != null ? Number(row.updated_by) : null,
+      };
+    },
+
+    async updateBankSettings(adminId, input): Promise<BankSettingsRecord> {
+      db.prepare(`
+        INSERT INTO bank_settings (id, bank_name, account_holder, iban, payment_description, instructions, updated_at, updated_by)
+        VALUES (1, ?, ?, ?, ?, ?, datetime('now'), ?)
+        ON CONFLICT(id) DO UPDATE SET
+          bank_name = excluded.bank_name,
+          account_holder = excluded.account_holder,
+          iban = excluded.iban,
+          payment_description = excluded.payment_description,
+          instructions = excluded.instructions,
+          updated_at = datetime('now'),
+          updated_by = excluded.updated_by
+      `).run(
+        input.bank_name,
+        input.account_holder,
+        input.iban,
+        input.payment_description,
+        input.instructions,
+        Number(adminId)
+      );
+      return this.getBankSettings();
+    },
+
+    async expireEndedAds() {
+      return expireEndedSqliteAds();
+    },
+
+    async listPublicPlacements(deviceType = 'all') {
+      expireEndedSqliteAds();
+      const nowIso = new Date().toISOString();
+      const where: string[] = [
+        'p.is_active = 1',
+        "p.status = 'active'",
+        '(p.starts_at IS NULL OR datetime(p.starts_at) <= datetime(?))',
+        '(p.ends_at IS NULL OR datetime(p.ends_at) > datetime(?))',
+      ];
+      const params: Array<string> = [nowIso, nowIso];
+      if (deviceType === 'desktop' || deviceType === 'mobile') {
+        where.push('p.device_type = ?');
+        params.push(deviceType);
+      }
+      const rows = db
+        .prepare(`
+          SELECT p.*,
+                 c.server_name as campaign_server_name,
+                 c.banner_title as campaign_title,
+                 c.banner_subtitle as campaign_subtitle,
+                 c.banner_image as campaign_image,
+                 c.target_url as campaign_target_url,
+                 c.status as campaign_status,
+                 c.image_approval_status as campaign_image_approval_status,
+                 c.ends_at as campaign_ends_at
+          FROM ad_placements p
+          LEFT JOIN advertising_campaigns c ON c.id = p.campaign_id
+          WHERE ${where.join(' AND ')}
+          ORDER BY p.id ASC
+        `)
+        .all(...params) as Array<Record<string, unknown>>;
+
+      return rows
+        .filter((r) => {
+          if (r.campaign_id != null) {
+            if (r.campaign_status !== 'active') return false;
+            if (r.campaign_image_approval_status && r.campaign_image_approval_status !== 'approved') {
+              return false;
+            }
+          }
+          return true;
+        })
+        .map((r) => formatPlacementRowSqlite(r));
+    },
+
+    async listAdminPlacements() {
+      expireEndedSqliteAds();
+      const rows = db
+        .prepare(`
+          SELECT p.*,
+                 c.server_name as campaign_server_name,
+                 c.banner_title as campaign_title,
+                 c.banner_subtitle as campaign_subtitle,
+                 c.banner_image as campaign_image,
+                 c.target_url as campaign_target_url
+          FROM ad_placements p
+          LEFT JOIN advertising_campaigns c ON c.id = p.campaign_id
+          ORDER BY p.id ASC
+        `)
+        .all() as Array<Record<string, unknown>>;
+      return rows.map((r) => formatPlacementRowSqlite(r));
+    },
+
+    async updateAdPlacement(slotOrId, input) {
+      const isNumeric = Number.isInteger(Number(slotOrId)) && Number(slotOrId) > 0;
+      const existing = (
+        isNumeric
+          ? db.prepare('SELECT * FROM ad_placements WHERE id = ?').get(Number(slotOrId))
+          : db.prepare('SELECT * FROM ad_placements WHERE slot_key = ?').get(String(slotOrId))
+      ) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+
+      const isActive =
+        input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active);
+      const status =
+        input.status !== undefined
+          ? input.status
+          : isActive
+            ? 'active'
+            : String(existing.status) === 'expired'
+              ? 'expired'
+              : 'inactive';
+      const campaignId =
+        input.campaign_id !== undefined ? input.campaign_id : (existing.campaign_id as number | null);
+      const title = input.title !== undefined ? input.title : String(existing.title || '');
+      const subtitle = input.subtitle !== undefined ? input.subtitle : String(existing.subtitle || '');
+      const imageUrl = input.image_url !== undefined ? input.image_url : String(existing.image_url || '');
+      const targetUrl =
+        input.target_url !== undefined ? input.target_url : String(existing.target_url || '');
+      const startsAt =
+        input.starts_at !== undefined ? input.starts_at : (existing.starts_at as string | null);
+      const endsAt = input.ends_at !== undefined ? input.ends_at : (existing.ends_at as string | null);
+      const cooldownHours =
+        input.popup_cooldown_hours !== undefined
+          ? Math.max(1, Number(input.popup_cooldown_hours))
+          : Number(existing.popup_cooldown_hours || 12);
+      const deviceType =
+        input.device_type === 'desktop' || input.device_type === 'mobile'
+          ? input.device_type
+          : (String(existing.device_type) as 'desktop' | 'mobile');
+
+      db.prepare(`
+        UPDATE ad_placements
+        SET is_active = ?, campaign_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+            starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, device_type = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        isActive,
+        campaignId,
+        title,
+        subtitle,
+        imageUrl,
+        targetUrl,
+        startsAt,
+        endsAt,
+        cooldownHours,
+        status,
+        deviceType,
+        Number(existing.id)
+      );
+
+      const updated = db
+        .prepare(`
+          SELECT p.*,
+                 c.server_name as campaign_server_name,
+                 c.banner_title as campaign_title,
+                 c.banner_subtitle as campaign_subtitle,
+                 c.banner_image as campaign_image,
+                 c.target_url as campaign_target_url
+          FROM ad_placements p
+          LEFT JOIN advertising_campaigns c ON c.id = p.campaign_id
+          WHERE p.id = ?
+        `)
+        .get(Number(existing.id)) as Record<string, unknown>;
+      return formatPlacementRowSqlite(updated);
+    },
+
     async getAdminAnalytics() {
+      expireEndedSqliteAds();
       const dailyVisitors = (
         db
           .prepare(
@@ -641,16 +1104,25 @@ export function createSqliteStore(): DataStore {
           .prepare("SELECT COUNT(*) as c FROM page_views WHERE page_type = 'server_detail'")
           .get() as { c: number }
       ).c;
-      const adImpressions = (
-        db
-          .prepare("SELECT COUNT(*) as c FROM advertisement_events WHERE event_type = 'impression'")
-          .get() as { c: number }
-      ).c;
-      const adClicks = (
-        db
-          .prepare("SELECT COUNT(*) as c FROM advertisement_events WHERE event_type = 'click'")
-          .get() as { c: number }
-      ).c;
+      const adCounts = db
+        .prepare(`
+          SELECT
+            SUM(CASE WHEN event_type = 'impression' THEN 1 ELSE 0 END) as imps,
+            SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) as clicks,
+            SUM(CASE WHEN event_type = 'impression' AND COALESCE(device_type, 'desktop') = 'desktop' THEN 1 ELSE 0 END) as desktopImps,
+            SUM(CASE WHEN event_type = 'impression' AND device_type = 'mobile' THEN 1 ELSE 0 END) as mobileImps,
+            SUM(CASE WHEN event_type = 'click' AND COALESCE(device_type, 'desktop') = 'desktop' THEN 1 ELSE 0 END) as desktopClicks,
+            SUM(CASE WHEN event_type = 'click' AND device_type = 'mobile' THEN 1 ELSE 0 END) as mobileClicks
+          FROM advertisement_events
+        `)
+        .get() as Record<string, number | null>;
+
+      const adImpressions = Number(adCounts.imps || 0);
+      const adClicks = Number(adCounts.clicks || 0);
+      const desktopAdImpressions = Number(adCounts.desktopImps || 0);
+      const mobileAdImpressions = Number(adCounts.mobileImps || 0);
+      const desktopAdClicks = Number(adCounts.desktopClicks || 0);
+      const mobileAdClicks = Number(adCounts.mobileClicks || 0);
       const ctrPercent = adImpressions > 0 ? Number(((adClicks / adImpressions) * 100).toFixed(2)) : 0;
 
       const dailyViewsMap = new Map<string, { visitors: number; pageViews: number; detailViews: number }>();
@@ -674,22 +1146,35 @@ export function createSqliteStore(): DataStore {
         });
       }
 
-      const adDailyMap = new Map<string, { impressions: number; clicks: number }>();
+      const adDailyMap = new Map<
+        string,
+        { impressions: number; clicks: number; desktopImpressions: number; mobileImpressions: number }
+      >();
       const adDailyRows = db
         .prepare(`
           SELECT date(created_at) as d,
                  SUM(CASE WHEN event_type = 'impression' THEN 1 ELSE 0 END) as impressions,
-                 SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) as clicks
+                 SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) as clicks,
+                 SUM(CASE WHEN event_type = 'impression' AND COALESCE(device_type, 'desktop') = 'desktop' THEN 1 ELSE 0 END) as desktopImpressions,
+                 SUM(CASE WHEN event_type = 'impression' AND device_type = 'mobile' THEN 1 ELSE 0 END) as mobileImpressions
           FROM advertisement_events
           WHERE datetime(created_at) >= datetime('now', '-13 days')
           GROUP BY date(created_at)
         `)
-        .all() as Array<{ d: string; impressions: number; clicks: number }>;
+        .all() as Array<{
+        d: string;
+        impressions: number;
+        clicks: number;
+        desktopImpressions: number;
+        mobileImpressions: number;
+      }>;
 
       for (const row of adDailyRows) {
         adDailyMap.set(row.d, {
           impressions: Number(row.impressions),
           clicks: Number(row.clicks),
+          desktopImpressions: Number(row.desktopImpressions || 0),
+          mobileImpressions: Number(row.mobileImpressions || 0),
         });
       }
 
@@ -699,7 +1184,12 @@ export function createSqliteStore(): DataStore {
         const isoDate = d.toISOString().slice(0, 10);
         const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
         const pv = dailyViewsMap.get(isoDate) || { visitors: 0, pageViews: 0, detailViews: 0 };
-        const ad = adDailyMap.get(isoDate) || { impressions: 0, clicks: 0 };
+        const ad = adDailyMap.get(isoDate) || {
+          impressions: 0,
+          clicks: 0,
+          desktopImpressions: 0,
+          mobileImpressions: 0,
+        };
         dailySeries.push({
           date: isoDate,
           label,
@@ -708,6 +1198,8 @@ export function createSqliteStore(): DataStore {
           detailViews: pv.detailViews,
           impressions: ad.impressions,
           clicks: ad.clicks,
+          desktopImpressions: ad.desktopImpressions,
+          mobileImpressions: ad.mobileImpressions,
         });
       }
 
@@ -767,7 +1259,9 @@ export function createSqliteStore(): DataStore {
         .prepare(`
           SELECT c.id, c.server_name, c.banner_title, c.status,
                  SUM(CASE WHEN e.event_type = 'impression' THEN 1 ELSE 0 END) as impressions,
-                 SUM(CASE WHEN e.event_type = 'click' THEN 1 ELSE 0 END) as clicks
+                 SUM(CASE WHEN e.event_type = 'click' THEN 1 ELSE 0 END) as clicks,
+                 SUM(CASE WHEN e.event_type = 'impression' AND COALESCE(e.device_type, 'desktop') = 'desktop' THEN 1 ELSE 0 END) as desktop_impressions,
+                 SUM(CASE WHEN e.event_type = 'impression' AND e.device_type = 'mobile' THEN 1 ELSE 0 END) as mobile_impressions
           FROM advertising_campaigns c
           LEFT JOIN advertisement_events e ON e.campaign_id = c.id
           GROUP BY c.id
@@ -785,6 +1279,8 @@ export function createSqliteStore(): DataStore {
             status: String(row.status),
             impressions: imps,
             clicks,
+            desktop_impressions: Number(row.desktop_impressions || 0),
+            mobile_impressions: Number(row.mobile_impressions || 0),
             ctr: imps > 0 ? Number(((clicks / imps) * 100).toFixed(2)) : 0,
           };
         });
@@ -795,8 +1291,12 @@ export function createSqliteStore(): DataStore {
         monthlyVisitors: Number(monthlyVisitors),
         totalPageViews: Number(totalPageViews),
         serverDetailViews: Number(serverDetailViews),
-        adImpressions: Number(adImpressions),
-        adClicks: Number(adClicks),
+        adImpressions,
+        adClicks,
+        desktopAdImpressions,
+        mobileAdImpressions,
+        desktopAdClicks,
+        mobileAdClicks,
         ctrPercent,
         dailySeries,
         weeklySeries,
@@ -1025,7 +1525,7 @@ export function createSqliteStore(): DataStore {
           return {
             ...row,
             price_tl: Number(row.price_tl),
-            duration_days: Number(row.duration_days),
+            duration_days: FIXED_AD_DURATION_DAYS,
             features: parseJsonSafe<string[]>(row.features, []),
             is_active: Boolean(row.is_active),
           };
@@ -1041,7 +1541,7 @@ export function createSqliteStore(): DataStore {
 
       const name = String(input.name ?? existing.name).trim();
       const priceTl = Number(input.price_tl ?? existing.price_tl);
-      const durationDays = Math.max(1, Number(input.duration_days ?? existing.duration_days));
+      const durationDays = FIXED_AD_DURATION_DAYS;
       const description = String(input.description ?? existing.description).trim();
       const isActive =
         input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active);
@@ -1061,28 +1561,41 @@ export function createSqliteStore(): DataStore {
       return {
         ...updated,
         price_tl: Number(updated.price_tl),
-        duration_days: Number(updated.duration_days),
+        duration_days: FIXED_AD_DURATION_DAYS,
         features: parseJsonSafe<string[]>(updated.features, []),
         is_active: Boolean(updated.is_active),
       };
     },
 
     async listAdminCampaigns() {
+      expireEndedSqliteAds();
       return db
         .prepare(
           `SELECT c.*, p.name as package_name, p.price_tl, u.username,
                   (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'impression') as impressions,
-                  (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'click') as clicks
+                  (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'click') as clicks,
+                  (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'impression' AND COALESCE(e.device_type, 'desktop') = 'desktop') as desktop_impressions,
+                  (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'impression' AND e.device_type = 'mobile') as mobile_impressions
            FROM advertising_campaigns c
            JOIN advertising_packages p ON p.id = c.package_id
            LEFT JOIN users u ON u.id = c.user_id
            ORDER BY c.created_at DESC`
         )
         .all()
-        .map((r) => ({
-          ...r,
-          is_demo: Boolean((r as Record<string, unknown>).is_demo),
-        }));
+        .map((r) => {
+          const row = r as Record<string, unknown>;
+          const imps = Number(row.impressions || 0);
+          const clicks = Number(row.clicks || 0);
+          return {
+            ...row,
+            impressions: imps,
+            clicks,
+            desktop_impressions: Number(row.desktop_impressions || 0),
+            mobile_impressions: Number(row.mobile_impressions || 0),
+            ctr: imps > 0 ? Number(((clicks / imps) * 100).toFixed(2)) : 0,
+            is_demo: Boolean(row.is_demo),
+          };
+        });
     },
 
     async createAdminCampaign(adminId, input) {
@@ -1091,13 +1604,20 @@ export function createSqliteStore(): DataStore {
         .get(Number(input.package_id)) as Record<string, unknown> | undefined;
       if (!pkg) return null;
 
-      const durationDays = Number(pkg.duration_days || 30);
+      const safeDeviceTarget =
+        input.device_target === 'desktop' || input.device_target === 'mobile'
+          ? input.device_target
+          : 'all';
+      const nowIso = new Date().toISOString();
+      const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+
       const info = db
         .prepare(`
           INSERT INTO advertising_campaigns (
             user_id, package_id, server_id, server_name, placement, banner_title,
-            banner_subtitle, banner_image, target_url, status, starts_at, ends_at, is_demo
-          ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', ?), 0)
+            banner_subtitle, banner_image, target_url, status, starts_at, ends_at, is_demo,
+            image_asset_id, image_approval_status, device_target, placement_slot
+          ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'approved', ?, ?)
         `)
         .run(
           Number(adminId),
@@ -1109,7 +1629,11 @@ export function createSqliteStore(): DataStore {
           input.banner_image,
           input.target_url,
           input.status,
-          `+${durationDays} days`
+          nowIso,
+          endsIso,
+          input.image_asset_id ?? null,
+          safeDeviceTarget,
+          input.placement_slot ?? null
         );
 
       return { id: Number(info.lastInsertRowid) };
@@ -1122,9 +1646,12 @@ export function createSqliteStore(): DataStore {
         .get(idNum) as Record<string, unknown> | undefined;
       if (!existing) return false;
 
+      const nextImgApproval = input.image_approval_status ?? String(existing.image_approval_status || 'approved');
       db.prepare(`
         UPDATE advertising_campaigns
-        SET status = ?, banner_title = ?, banner_subtitle = ?, banner_image = ?, target_url = ?
+        SET status = ?, banner_title = ?, banner_subtitle = ?, banner_image = ?, target_url = ?,
+            image_approval_status = ?, image_rejection_reason = ?, rejection_reason = ?,
+            device_target = ?, placement_slot = ?, updated_at = datetime('now')
         WHERE id = ?
       `).run(
         String(input.status ?? existing.status),
@@ -1132,15 +1659,107 @@ export function createSqliteStore(): DataStore {
         String(input.banner_subtitle ?? existing.banner_subtitle).trim(),
         String(input.banner_image ?? existing.banner_image),
         String(input.target_url ?? existing.target_url),
+        nextImgApproval,
+        input.image_rejection_reason !== undefined
+          ? input.image_rejection_reason
+          : (existing.image_rejection_reason as string | null),
+        input.rejection_reason !== undefined
+          ? input.rejection_reason
+          : (existing.rejection_reason as string | null),
+        String(input.device_target ?? existing.device_target ?? 'all'),
+        input.placement_slot !== undefined
+          ? input.placement_slot
+          : (existing.placement_slot as string | null),
         idNum
       );
+
+      if (existing.image_asset_id != null && input.image_approval_status) {
+        db.prepare('UPDATE ad_media_assets SET approval_status = ? WHERE id = ?').run(
+          nextImgApproval,
+          Number(existing.image_asset_id)
+        );
+      }
       return true;
+    },
+
+    async reviewAdminCampaign(id, _adminId, action, reason) {
+      const idNum = Number(id);
+      const camp = db
+        .prepare('SELECT * FROM advertising_campaigns WHERE id = ?')
+        .get(idNum) as Record<string, unknown> | undefined;
+      if (!camp) return { ok: false, error: 'Kampanya bulunamadı.' };
+
+      const nowIso = new Date().toISOString();
+      const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+
+      if (action === 'approve' || action === 'activate') {
+        const payRow = db
+          .prepare('SELECT status FROM payments WHERE campaign_id = ? ORDER BY id DESC LIMIT 1')
+          .get(idNum) as { status: string } | undefined;
+        if (payRow && payRow.status !== 'approved') {
+          return {
+            ok: false,
+            error: 'Ödeme onaylanmadan kampanya yayına alınamaz. Önce ödemeyi onaylayın.',
+          };
+        }
+
+        const startsAt = camp.starts_at ? String(camp.starts_at) : nowIso;
+        const endsAt = camp.ends_at && new Date(String(camp.ends_at)).getTime() > Date.now()
+          ? String(camp.ends_at)
+          : endsIso;
+
+        db.prepare(`
+          UPDATE advertising_campaigns
+          SET status = 'active',
+              image_approval_status = 'approved',
+              image_rejection_reason = NULL,
+              rejection_reason = NULL,
+              starts_at = ?,
+              ends_at = ?,
+              updated_at = ?
+          WHERE id = ?
+        `).run(startsAt, endsAt, nowIso, idNum);
+
+        if (camp.image_asset_id != null) {
+          db.prepare("UPDATE ad_media_assets SET approval_status = 'approved' WHERE id = ?").run(
+            Number(camp.image_asset_id)
+          );
+        }
+        return { ok: true };
+      }
+
+      if (action === 'pause') {
+        db.prepare(
+          "UPDATE advertising_campaigns SET status = 'paused', updated_at = ? WHERE id = ?"
+        ).run(nowIso, idNum);
+        return { ok: true };
+      }
+
+      // action === 'reject'
+      const cleanReason = reason?.trim() || 'Kampanya veya afiş görseli onaylanmadı.';
+      db.prepare(`
+        UPDATE advertising_campaigns
+        SET status = 'rejected',
+            image_approval_status = 'rejected',
+            image_rejection_reason = ?,
+            rejection_reason = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(cleanReason, cleanReason, nowIso, idNum);
+
+      if (camp.image_asset_id != null) {
+        db.prepare("UPDATE ad_media_assets SET approval_status = 'rejected' WHERE id = ?").run(
+          Number(camp.image_asset_id)
+        );
+      }
+      return { ok: true };
     },
 
     async listAdminPayments() {
       return db
         .prepare(`
-          SELECT pay.*, u.username, u.email as user_email, pkg.name as package_name, cmp.server_name
+          SELECT pay.*, u.username, u.email as user_email, pkg.name as package_name,
+                 cmp.server_name, cmp.banner_image, cmp.image_approval_status, cmp.status as campaign_status
           FROM payments pay
           JOIN users u ON u.id = pay.user_id
           JOIN advertising_packages pkg ON pkg.id = pay.package_id
@@ -1158,35 +1777,64 @@ export function createSqliteStore(): DataStore {
       if (!pay) return { ok: false };
 
       if (action === 'approve') {
-        const pkg = db
-          .prepare('SELECT duration_days FROM advertising_packages WHERE id = ?')
-          .get(Number(pay.package_id)) as { duration_days: number } | undefined;
-        const days = pkg?.duration_days ?? 30;
+        const nowIso = new Date().toISOString();
+        const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
 
         db.prepare(`
           UPDATE payments
-          SET status = 'approved', admin_note = ?, verified_by = ?, verified_at = datetime('now')
+          SET status = 'approved', admin_note = ?, rejection_reason = NULL, verified_by = ?, verified_at = ?
           WHERE id = ?
-        `).run(adminNote || 'Havale/EFT onaylandı', Number(adminId), idNum);
+        `).run(adminNote || 'Havale/EFT onaylandı', Number(adminId), nowIso, idNum);
+
+        const camp = db
+          .prepare('SELECT id, image_asset_id FROM advertising_campaigns WHERE id = ?')
+          .get(Number(pay.campaign_id)) as { id: number; image_asset_id: number | null } | undefined;
 
         db.prepare(`
           UPDATE advertising_campaigns
-          SET status = 'active', starts_at = datetime('now'), ends_at = datetime('now', ?)
+          SET status = 'active',
+              image_approval_status = 'approved',
+              image_rejection_reason = NULL,
+              rejection_reason = NULL,
+              starts_at = ?,
+              ends_at = ?,
+              updated_at = ?
           WHERE id = ?
-        `).run(`+${days} days`, Number(pay.campaign_id));
+        `).run(nowIso, endsIso, nowIso, Number(pay.campaign_id));
+
+        if (camp?.image_asset_id != null) {
+          db.prepare("UPDATE ad_media_assets SET approval_status = 'approved' WHERE id = ?").run(
+            Number(camp.image_asset_id)
+          );
+        }
 
         return { ok: true };
       }
 
+      if (action === 'cancel') {
+        const cleanNote = adminNote || 'Ödeme iptal edildi.';
+        db.prepare(`
+          UPDATE payments
+          SET status = 'cancelled', admin_note = ?, rejection_reason = ?, verified_by = ?, verified_at = datetime('now')
+          WHERE id = ?
+        `).run(cleanNote, cleanNote, Number(adminId), idNum);
+
+        db.prepare(
+          "UPDATE advertising_campaigns SET status = 'rejected', rejection_reason = ?, updated_at = datetime('now') WHERE id = ?"
+        ).run(cleanNote, Number(pay.campaign_id));
+        return { ok: true };
+      }
+
+      const rejectReason = adminNote || 'Banka hesabında ödeme doğrulanamadı.';
       db.prepare(`
         UPDATE payments
-        SET status = 'rejected', admin_note = ?, verified_by = ?, verified_at = datetime('now')
+        SET status = 'rejected', admin_note = ?, rejection_reason = ?, verified_by = ?, verified_at = datetime('now')
         WHERE id = ?
-      `).run(adminNote || 'Ödeme doğrulanamadı', Number(adminId), idNum);
+      `).run(rejectReason, rejectReason, Number(adminId), idNum);
 
-      db.prepare("UPDATE advertising_campaigns SET status = 'rejected' WHERE id = ?").run(
-        Number(pay.campaign_id)
-      );
+      db.prepare(
+        "UPDATE advertising_campaigns SET status = 'rejected', rejection_reason = ?, updated_at = datetime('now') WHERE id = ?"
+      ).run(rejectReason, Number(pay.campaign_id));
       return { ok: true };
     },
 

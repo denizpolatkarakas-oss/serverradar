@@ -1,9 +1,10 @@
 import { ChevronLeft, ChevronRight, RotateCcw, Search } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { MobileInlineAd } from '../components/AdPlacements.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest } from '../lib/api.ts';
-import type { Category, ServerItem } from '../types/index.ts';
+import type { AdPlacement, Category, ServerItem } from '../types/index.ts';
 
 interface DirectoryResponse {
   servers: ServerItem[];
@@ -15,7 +16,11 @@ interface DirectoryResponse {
   };
 }
 
-export function DirectoryPage() {
+export function DirectoryPage({
+  mobileInlinePlacement,
+}: {
+  mobileInlinePlacement?: AdPlacement;
+} = {}) {
   const { search, navigate, setSeoMeta } = useRouter();
   const params = new URLSearchParams(search);
 
@@ -291,6 +296,8 @@ export function DirectoryPage() {
                 <ServerCard key={srv.id} server={srv} />
               ))}
             </div>
+
+            <MobileInlineAd placement={mobileInlinePlacement} />
 
             {/* Pagination */}
             {pagination.totalPages > 1 && (

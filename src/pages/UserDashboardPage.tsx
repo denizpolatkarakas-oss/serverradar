@@ -1,10 +1,23 @@
-import { Edit3, LogOut, Megaphone, PlusCircle, Server, Shield, User } from 'lucide-react';
+import {
+  Ban,
+  Edit3,
+  LogOut,
+  Megaphone,
+  Monitor,
+  PlusCircle,
+  Server,
+  Shield,
+  Smartphone,
+  User,
+} from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { ResilientImage } from '../components/ResilientImage.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import {
   apiRequest,
   ARTWORK_PRESETS,
+  formatDateTimeTr,
   formatDateTr,
   formatTL,
   getStatusLabel,
@@ -71,6 +84,10 @@ export function UserDashboardPage() {
   const [curPass, setCurPass] = useState('');
   const [newPass, setNewPass] = useState('');
   const [profMsg, setProfMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Campaign analytics & action state
+  const [campMsg, setCampMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [seriesPeriod, setSeriesPeriod] = useState<'daily' | 'weekly'>('daily');
 
   useEffect(() => {
     setSeoMeta('Kullanıcı Paneli – ServerRadar', 'Sunucu başvurularınızı ve profilinizi yönetin.');
@@ -237,6 +254,22 @@ export function UserDashboardPage() {
       setProfMsg({
         type: 'err',
         text: err instanceof Error ? err.message : 'Profil güncellenemedi.',
+      });
+    }
+  };
+
+  const handleCancelCampaign = async (campaignId: EntityId) => {
+    setCampMsg(null);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/user/campaigns/${campaignId}/cancel`, {
+        method: 'PATCH',
+      });
+      setCampMsg({ type: 'ok', text: res.message });
+      await loadDashboardData();
+    } catch (err) {
+      setCampMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Kampanya iptal edilemedi.',
       });
     }
   };
@@ -677,66 +710,288 @@ export function UserDashboardPage() {
         {/* Tab 3: My Advertising Campaigns & Payments */}
         {tab === 'campaigns' && (
           <div className="space-y-6">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-xl font-bold text-[#F5F2EB]">
-                Reklam Kampanyalarım ve Ödemeler
-              </h2>
-              <button
-                type="button"
-                onClick={() => navigate('/reklam')}
-                className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
-              >
-                Yeni Reklam Başvurusu
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-xl font-bold text-[#F5F2EB]">
+                  Reklam Kampanyalarım ve Ödemeler
+                </h2>
+                <p className="text-xs text-[#9A958C] mt-0.5">
+                  Kampanya durumlarınızı, ödeme onaylarını ve cihaz bazlı reklam analitiğinizi takip edin.
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="inline-flex rounded-lg bg-[#101218] border border-white/[0.08] p-1">
+                  <button
+                    type="button"
+                    onClick={() => setSeriesPeriod('daily')}
+                    className={`px-3 py-1 rounded text-xs font-medium cursor-pointer ${
+                      seriesPeriod === 'daily'
+                        ? 'bg-[#D4AF37] text-[#08090D]'
+                        : 'text-[#9A958C] hover:text-white'
+                    }`}
+                  >
+                    Günlük (7 Gün)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSeriesPeriod('weekly')}
+                    className={`px-3 py-1 rounded text-xs font-medium cursor-pointer ${
+                      seriesPeriod === 'weekly'
+                        ? 'bg-[#D4AF37] text-[#08090D]'
+                        : 'text-[#9A958C] hover:text-white'
+                    }`}
+                  >
+                    Haftalık
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigate('/reklam')}
+                  className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+                >
+                  Yeni Reklam Başvurusu
+                </button>
+              </div>
             </div>
+
+            {campMsg && (
+              <div
+                className={`rounded-lg px-4 py-3 text-sm border ${
+                  campMsg.type === 'ok'
+                    ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-300'
+                    : 'bg-rose-950/30 border-rose-500/30 text-rose-300'
+                }`}
+              >
+                {campMsg.text}
+              </div>
+            )}
 
             {campaigns.length === 0 ? (
               <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-10 text-center text-sm text-[#9A958C]">
                 Henüz reklam kampanyası talebiniz bulunmuyor.
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-5">
                 {campaigns.map((camp) => {
                   const pay = payments.find((p) => String(p.campaign_id) === String(camp.id));
+                  const imps = camp.impressions ?? 0;
+                  const clicks = camp.clicks ?? 0;
+                  const ctr = camp.ctr ?? (imps > 0 ? Number(((clicks / imps) * 100).toFixed(2)) : 0);
+                  const paymentStatusLabel =
+                    pay?.status === 'approved'
+                      ? 'Ödeme Onaylandı'
+                      : pay?.status === 'rejected'
+                        ? 'Ödeme Reddedildi'
+                        : pay?.status === 'cancelled'
+                          ? 'İptal Edildi'
+                          : 'Ödeme Onayı Bekliyor';
+
+                  const campStatusLabel =
+                    camp.status === 'active'
+                      ? 'Yayında'
+                      : camp.status === 'pending_payment'
+                        ? 'Onay Bekliyor'
+                        : camp.status === 'paused'
+                          ? 'Duraklatıldı'
+                          : camp.status === 'expired'
+                            ? 'Süresi Doldu (7 Gün)'
+                            : 'Reddedildi';
+
+                  const rejectionMsg =
+                    camp.rejection_reason ||
+                    camp.image_rejection_reason ||
+                    pay?.rejection_reason ||
+                    (pay?.status === 'rejected' ? pay.admin_note : null);
+
                   return (
                     <div
                       key={camp.id}
-                      className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-3"
+                      className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 sm:p-6 space-y-5"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <h3 className="font-display text-base font-bold text-[#F5F2EB]">
-                            {camp.server_name}
-                          </h3>
-                          <p className="text-xs text-[#9A958C]">
-                            {camp.package_name} · {formatTL(camp.price_tl ?? 0)}
-                          </p>
+                      <div className="flex flex-col md:flex-row gap-5">
+                        <div className="w-full md:w-56 h-32 rounded-lg overflow-hidden border border-white/[0.08] bg-[#08090D] shrink-0">
+                          <ResilientImage
+                            src={camp.banner_image}
+                            alt={camp.banner_title}
+                            fallbackTitle={camp.server_name}
+                            useBearerAuth
+                            className="w-full h-full object-cover"
+                          />
                         </div>
-                        <span
-                          className={`text-xs font-medium ${
-                            camp.status === 'active'
-                              ? 'text-emerald-400'
-                              : camp.status === 'rejected'
-                                ? 'text-rose-400'
-                                : 'text-[#E8C966]'
-                          }`}
-                        >
-                          {camp.status === 'active'
-                            ? 'Yayında'
-                            : camp.status === 'pending_payment'
-                              ? 'Ödeme Onayı Bekliyor'
-                              : camp.status === 'rejected'
-                                ? 'Reddedildi'
-                                : camp.status}
-                        </span>
+
+                        <div className="flex-1 min-w-0 space-y-2">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                              <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
+                                {camp.server_name}
+                              </h3>
+                              <p className="text-xs text-[#9A958C]">
+                                {camp.package_name} · {formatTL(camp.price_tl ?? pay?.amount_tl ?? 0)} · 7 Gün Sabit
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span
+                                className={`px-2.5 py-1 rounded font-semibold ${
+                                  camp.status === 'active'
+                                    ? 'bg-emerald-500/15 text-emerald-400'
+                                    : camp.status === 'rejected'
+                                      ? 'bg-rose-500/15 text-rose-400'
+                                      : camp.status === 'expired'
+                                        ? 'bg-white/10 text-[#9A958C]'
+                                        : 'bg-[#D4AF37]/15 text-[#E8C966]'
+                                }`}
+                              >
+                                {campStatusLabel}
+                              </span>
+                              {pay && (
+                                <span
+                                  className={`px-2.5 py-1 rounded font-medium ${
+                                    pay.status === 'approved'
+                                      ? 'bg-emerald-500/10 text-emerald-300'
+                                      : pay.status === 'rejected' || pay.status === 'cancelled'
+                                        ? 'bg-rose-500/10 text-rose-300'
+                                        : 'bg-amber-500/10 text-amber-300'
+                                  }`}
+                                >
+                                  {paymentStatusLabel}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-sm font-medium text-[#E8E6E1]">{camp.banner_title}</div>
+                          {camp.banner_subtitle && (
+                            <p className="text-xs text-[#9A958C]">{camp.banner_subtitle}</p>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-4 text-xs text-[#9A958C] pt-1">
+                            <span>
+                              Görsel Durumu:{' '}
+                              <strong
+                                className={
+                                  camp.image_approval_status === 'approved'
+                                    ? 'text-emerald-400'
+                                    : camp.image_approval_status === 'rejected'
+                                      ? 'text-rose-400'
+                                      : 'text-[#E8C966]'
+                                }
+                              >
+                                {camp.image_approval_status === 'approved'
+                                  ? 'Onaylı'
+                                  : camp.image_approval_status === 'rejected'
+                                    ? 'Reddedildi'
+                                    : 'İnceleniyor'}
+                              </strong>
+                            </span>
+                            {camp.starts_at && camp.ends_at && (
+                              <span className="font-mono-tabular">
+                                Yayın: {formatDateTimeTr(camp.starts_at)} – {formatDateTimeTr(camp.ends_at)}
+                              </span>
+                            )}
+                          </div>
+
+                          {rejectionMsg && (
+                            <div className="rounded-lg bg-rose-950/30 border border-rose-500/25 px-3 py-2 text-xs text-rose-300">
+                              Açıklama / Red Nedeni: {rejectionMsg}
+                            </div>
+                          )}
+
+                          {camp.status === 'pending_payment' && (
+                            <div className="pt-1">
+                              <button
+                                type="button"
+                                onClick={() => handleCancelCampaign(camp.id)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs text-rose-300 hover:border-rose-500/40 cursor-pointer"
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                                <span>Başvuruyu İptal Et</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
 
-                      <p className="text-xs text-[#D1CCC2]">{camp.banner_title}</p>
+                      {/* Analytics V2 Metrics */}
+                      <div className="pt-4 border-t border-white/[0.06] space-y-4">
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                          <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-3">
+                            <div className="text-[11px] text-[#9A958C]">Toplam Gösterim</div>
+                            <div className="font-mono-tabular text-lg font-bold text-[#F5F2EB] mt-0.5">
+                              {imps}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-3">
+                            <div className="text-[11px] text-[#9A958C]">Toplam Tıklama</div>
+                            <div className="font-mono-tabular text-lg font-bold text-[#F5F2EB] mt-0.5">
+                              {clicks}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-3">
+                            <div className="text-[11px] text-[#9A958C]">Tıklama Oranı (CTR)</div>
+                            <div className="font-mono-tabular text-lg font-bold text-[#E8C966] mt-0.5">
+                              %{ctr}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-3">
+                            <div className="flex items-center gap-1 text-[11px] text-[#9A958C]">
+                              <Monitor className="w-3 h-3" />
+                              <span>Masaüstü Gösterim</span>
+                            </div>
+                            <div className="font-mono-tabular text-lg font-bold text-[#D1CCC2] mt-0.5">
+                              {camp.desktop_impressions ?? 0}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-3">
+                            <div className="flex items-center gap-1 text-[11px] text-[#9A958C]">
+                              <Smartphone className="w-3 h-3" />
+                              <span>Mobil Gösterim</span>
+                            </div>
+                            <div className="font-mono-tabular text-lg font-bold text-[#D1CCC2] mt-0.5">
+                              {camp.mobile_impressions ?? 0}
+                            </div>
+                          </div>
+                        </div>
 
-                      <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between text-xs font-mono-tabular text-[#9A958C]">
-                        <span>Gösterim: {camp.impressions ?? 0}</span>
-                        <span>Tıklama: {camp.clicks ?? 0}</span>
-                        {pay && <span>Ref: {pay.reference_code}</span>}
+                        {seriesPeriod === 'daily' && camp.daily_series && camp.daily_series.length > 0 && (
+                          <div className="grid grid-cols-7 gap-2">
+                            {camp.daily_series.map((day) => (
+                              <div
+                                key={day.date}
+                                className="rounded-lg bg-[#08090D] border border-white/[0.05] p-2 text-center"
+                              >
+                                <div className="text-[10px] text-[#7D786F]">{day.label}</div>
+                                <div className="font-mono-tabular text-xs font-semibold text-[#F5F2EB] mt-1">
+                                  {day.impressions} göst.
+                                </div>
+                                <div className="font-mono-tabular text-[11px] text-[#E8C966]">
+                                  {day.clicks} tık
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {seriesPeriod === 'weekly' && (
+                          <div className="flex flex-wrap gap-2">
+                            {camp.weekly_series && camp.weekly_series.length > 0 ? (
+                              camp.weekly_series.map((w) => (
+                                <div
+                                  key={w.week}
+                                  className="rounded-lg bg-[#08090D] border border-white/[0.05] px-3 py-2 text-xs font-mono-tabular"
+                                >
+                                  <span className="text-[#9A958C]">{w.week}: </span>
+                                  <span className="text-[#F5F2EB]">{w.impressions} göst.</span>
+                                  <span className="text-[#E8C966]"> · {w.clicks} tık</span>
+                                </div>
+                              ))
+                            ) : (
+                              <div className="text-xs text-[#7D786F]">
+                                Henüz haftalık gösterim veya tıklama kaydı oluşmadı.
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );

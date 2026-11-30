@@ -5,7 +5,7 @@ import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest } from '../lib/api.ts';
 
 export function LoginPage() {
-  const { login, bootstrapAdmin, bootstrapStatus } = useAuth();
+  const { login, bootstrapAdmin, bootstrapStatus, loading: authLoading, refreshBootstrap } = useAuth();
   const { navigate, search, setSeoMeta } = useRouter();
   const autoSetup = new URLSearchParams(search).get('setup') === 'admin';
 
@@ -25,7 +25,8 @@ export function LoginPage() {
 
   useEffect(() => {
     setSeoMeta('Giriş Yap – ServerRadar', 'ServerRadar hesabınıza giriş yapın.');
-  }, [setSeoMeta]);
+    refreshBootstrap();
+  }, [setSeoMeta, refreshBootstrap]);
 
   useEffect(() => {
     if (autoSetup) setShowAdminSetup(true);
@@ -139,7 +140,7 @@ export function LoginPage() {
         </div>
 
         {/* First-Run Admin Claim Box (Only visible when no admin exists and no env passcode set) */}
-        {bootstrapStatus.needsAdminSetup && (
+        {!authLoading && bootstrapStatus.needsAdminSetup && !bootstrapStatus.hasAdmin && (
           <div className="rounded-xl bg-[#11141F] border border-[#D4AF37]/40 p-6">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-2.5">

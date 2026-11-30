@@ -80,6 +80,43 @@ export async function apiRequest<T>(
   return data as T;
 }
 
+export async function apiUploadFile<T>(url: string, file: File): Promise<T> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const headers = new Headers();
+  const token = getAuthToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && token && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    const errMsg =
+      typeof data?.error === 'string'
+        ? data.error
+        : `Dosya yüklenemedi (${res.status}).`;
+    throw new ApiError(errMsg, res.status);
+  }
+  return data as T;
+}
+
+export function getClientDeviceType(): 'desktop' | 'mobile' {
+  if (typeof window !== 'undefined' && window.innerWidth < 768) {
+    return 'mobile';
+  }
+  return 'desktop';
+}
+
 export function safeExternalUrl(url: string | undefined | null): string | null {
   if (!url) return null;
   const trimmed = url.trim();
@@ -132,6 +169,21 @@ export function getStatusLabel(status: string): string {
       return 'Yaklaşan Açılış';
     case 'closed':
       return 'Kapalı';
+    case 'pending':
+    case 'pending_payment':
+      return 'Onay Bekliyor';
+    case 'active':
+      return 'Aktif';
+    case 'paused':
+      return 'Duraklatıldı';
+    case 'approved':
+      return 'Onaylandı';
+    case 'rejected':
+      return 'Reddedildi';
+    case 'cancelled':
+      return 'İptal Edildi';
+    case 'expired':
+      return 'Süresi Doldu';
     default:
       return status;
   }
