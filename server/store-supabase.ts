@@ -1,0 +1,1914 @@
+import { slugifyTr } from './auth.ts';
+import type {
+  AuthUserRecord,
+  AuthUserWithHash,
+  DataStore,
+  EntityId,
+  ServerSubmissionInput,
+} from './store-types.ts';
+import { getSupabaseServerClient } from './supabase.ts';
+
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  if (raw == null) return fallback;
+  if (typeof raw !== 'string') return raw as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function toPositiveInt(id: EntityId): number | null {
+  const num = Number(id);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+interface PgErrorLike {
+  message?: string;
+  code?: string;
+  details?: string;
+  hint?: string;
+}
+
+function formatPgError(err: PgErrorLike, context: string, status?: number): string {
+  const parts = [err.message, err.code ? `code=${err.code}` : '', err.details, err.hint, status ? `status=${status}` : '']
+    .map((p) => (typeof p === 'string' ? p.trim() : ''))
+    .filter(Boolean);
+  return `Supabase (${context}): ${parts.join(' | ') || 'Bilinmeyen hata'}`;
+}
+
+function assertOk<T>(
+  result: { data: T; error: PgErrorLike | null; status?: number },
+  context: string
+): T {
+  if (result.error) {
+    throw new Error(formatPgError(result.error, context, result.status));
+  }
+  return result.data;
+}
+
+function assertSingle(
+  result: { data: unknown; error: PgErrorLike | null; status?: number },
+  context: string
+): Record<string, unknown> {
+  if (result.error) {
+    throw new Error(formatPgError(result.error, context, result.status));
+  }
+  if (!result.data || typeof result.data !== 'object') {
+    throw new Error(`Supabase (${context}): Kayıt döndürülmedi.`);
+  }
+  return result.data as Record<string, unknown>;
+}
+
+function formatUserRow(row: Record<string, unknown>): AuthUserRecord {
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    username: String(row.username),
+    full_name: String(row.full_name),
+    role: row.role === 'admin' ? 'admin' : 'user',
+    discord_tag: row.discord_tag != null ? String(row.discord_tag) : null,
+    status: row.status === 'suspended' ? 'suspended' : 'active',
+    created_at: String(row.created_at),
+  };
+}
+
+function formatServerRow(row: Record<string, unknown>) {
+  return {
+    id: Number(row.id),
+    owner_id: row.owner_id != null ? String(row.owner_id) : null,
+    category_id: row.category_id != null ? Number(row.category_id) : null,
+    name: String(row.name),
+    slug: String(row.slug),
+    short_description: String(row.short_description),
+    description: String(row.description),
+    server_type: String(row.server_type),
+    level_range: String(row.level_range),
+    rates: parseJsonSafe(row.rates, { exp: '%100', drop: '%100', yang: '%100' }),
+    opening_date: String(row.opening_date),
+    status: String(row.status),
+    is_featured: Boolean(row.is_featured),
+    is_sponsored: Boolean(row.is_sponsored),
+    cover_image: String(row.cover_image),
+    logo_variant: String(row.logo_variant || 'dragon'),
+    screenshots: parseJsonSafe<string[]>(row.screenshots, []),
+    website_url: String(row.website_url),
+    discord_url: String(row.discord_url),
+    social_links: parseJsonSafe(row.social_links, {}),
+    votes: Number(row.votes || 0),
+    detail_views: Number(row.detail_views || 0),
+    is_demo: Boolean(row.is_demo),
+    created_at: String(row.created_at),
+  };
+}
+
+function formatSubmissionRow(
+  row: Record<string, unknown>,
+  userMeta?: { username?: string; email?: string }
+) {
+  return {
+    id: Number(row.id),
+    user_id: String(row.user_id),
+    username: userMeta?.username ?? (row.username ? String(row.username) : undefined),
+    user_email: userMeta?.email ?? (row.user_email ? String(row.user_email) : undefined),
+    approved_server_id: row.approved_server_id != null ? Number(row.approved_server_id) : null,
+    name: String(row.name),
+    slug: String(row.slug),
+    category_id: row.category_id != null ? Number(row.category_id) : null,
+    server_type: String(row.server_type),
+    level_range: String(row.level_range),
+    rates: parseJsonSafe(row.rates, { exp: '%100', drop: '%100', yang: '%100' }),
+    opening_date: String(row.opening_date),
+    status: String(row.status),
+    short_description: String(row.short_description),
+    description: String(row.description),
+    cover_image: String(row.cover_image),
+    logo_variant: String(row.logo_variant || 'dragon'),
+    screenshots: parseJsonSafe<string[]>(row.screenshots, []),
+    website_url: String(row.website_url),
+    discord_url: String(row.discord_url),
+    social_links: parseJsonSafe(row.social_links, {}),
+    approval_status: String(row.approval_status),
+    admin_note: row.admin_note ? String(row.admin_note) : null,
+    reviewed_at: row.reviewed_at ? String(row.reviewed_at) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function formatPackageRow(row: Record<string, unknown>) {
+  return {
+    ...row,
+    id: Number(row.id),
+    price_tl: Number(row.price_tl),
+    duration_days: Number(row.duration_days),
+    features: parseJsonSafe<string[]>(row.features, []),
+    is_active: Boolean(row.is_active),
+    sort_order: Number(row.sort_order || 0),
+  };
+}
+
+function getIsoWeekKey(date: Date): string {
+  const startOfYear = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  const dayOfYear = Math.floor((date.getTime() - startOfYear.getTime()) / 86400000);
+  const weekNum = Math.floor((dayOfYear + startOfYear.getUTCDay()) / 7);
+  return `${date.getUTCFullYear()}-W${String(weekNum).padStart(2, '0')}`;
+}
+
+async function getUniqueSlug(baseName: string, table: 'servers' | 'categories'): Promise<string> {
+  const supabase = getSupabaseServerClient();
+  const base = slugifyTr(baseName);
+  let candidate = base;
+  let counter = 2;
+  while (true) {
+    const res = await supabase
+      .from(table)
+      .select('id')
+      .eq('slug', candidate)
+      .maybeSingle();
+    if (res.error) {
+      throw new Error(`Supabase (slug:${table}): ${res.error.message}`);
+    }
+    if (!res.data) return candidate;
+    candidate = `${base}-${counter}`;
+    counter += 1;
+  }
+}
+
+async function fetchUsersMap(
+  userIds: string[]
+): Promise<Map<string, { username: string; email: string }>> {
+  const uniqueIds = [...new Set(userIds.filter(Boolean))];
+  const map = new Map<string, { username: string; email: string }>();
+  if (uniqueIds.length === 0) return map;
+
+  const supabase = getSupabaseServerClient();
+  const data = assertOk(
+    await supabase.from('users').select('id, username, email').in('id', uniqueIds),
+    'usersMap'
+  );
+  for (const row of data || []) {
+    map.set(String(row.id), {
+      username: String(row.username),
+      email: String(row.email),
+    });
+  }
+  return map;
+}
+
+export function createSupabaseStore(): DataStore {
+  return {
+    mode: 'supabase',
+
+    async getAdminCount() {
+      const supabase = getSupabaseServerClient();
+      const res = await supabase
+        .from('users')
+        .select('id', { count: 'exact' })
+        .eq('role', 'admin')
+        .limit(1);
+      if (res.error) throw new Error(formatPgError(res.error, 'getAdminCount', res.status));
+      return res.count ?? 0;
+    },
+
+    async findUserById(id: EntityId) {
+      const cleanId = String(id).trim();
+      if (!cleanId) return null;
+      const supabase = getSupabaseServerClient();
+      const data = assertOk(
+        await supabase
+          .from('users')
+          .select('id, email, username, full_name, role, discord_tag, status, created_at')
+          .eq('id', cleanId)
+          .maybeSingle(),
+        'findUserById'
+      );
+      return data ? formatUserRow(data as Record<string, unknown>) : null;
+    },
+
+    async findUserByEmailWithHash(email: string) {
+      const supabase = getSupabaseServerClient();
+      const data = assertOk(
+        await supabase
+          .from('users')
+          .select('id, email, username, full_name, password_hash, role, discord_tag, status, created_at')
+          .eq('email', email)
+          .maybeSingle(),
+        'findUserByEmailWithHash'
+      );
+      if (!data) return null;
+      const row = data as Record<string, unknown>;
+      return {
+        ...formatUserRow(row),
+        password_hash: String(row.password_hash || ''),
+      } satisfies AuthUserWithHash;
+    },
+
+    async findUserConflict(email: string, username: string) {
+      const supabase = getSupabaseServerClient();
+      const [byEmail, byUsername] = await Promise.all([
+        supabase.from('users').select('id').eq('email', email).limit(1).maybeSingle(),
+        supabase.from('users').select('id').eq('username', username).limit(1).maybeSingle(),
+      ]);
+      if (byEmail.error) throw new Error(`Supabase (findUserConflict:email): ${byEmail.error.message}`);
+      if (byUsername.error) {
+        throw new Error(`Supabase (findUserConflict:username): ${byUsername.error.message}`);
+      }
+      return Boolean(byEmail.data || byUsername.data);
+    },
+
+    async createUser(input) {
+      const supabase = getSupabaseServerClient();
+      const data = assertOk(
+        await supabase
+          .from('users')
+          .insert({
+            email: input.email,
+            username: input.username,
+            full_name: input.full_name,
+            password_hash: input.password_hash,
+            role: input.role,
+            discord_tag: input.discord_tag ?? null,
+            status: 'active',
+          })
+          .select('id, email, username, full_name, role, discord_tag, status, created_at')
+          .single(),
+        'createUser'
+      );
+      return formatUserRow(data as Record<string, unknown>);
+    },
+
+    async updateUserProfile(userId, input) {
+      const supabase = getSupabaseServerClient();
+      const patch: Record<string, unknown> = {
+        full_name: input.full_name,
+        discord_tag: input.discord_tag,
+      };
+      if (input.password_hash) {
+        patch.password_hash = input.password_hash;
+      }
+      const data = assertOk(
+        await supabase
+          .from('users')
+          .update(patch)
+          .eq('id', String(userId))
+          .select('id, email, username, full_name, role, discord_tag, status, created_at')
+          .single(),
+        'updateUserProfile'
+      );
+      return formatUserRow(data as Record<string, unknown>);
+    },
+
+    async getUserPasswordHash(userId) {
+      const supabase = getSupabaseServerClient();
+      const data = assertOk(
+        await supabase.from('users').select('password_hash').eq('id', String(userId)).maybeSingle(),
+        'getUserPasswordHash'
+      );
+      return data ? String(data.password_hash || '') : null;
+    },
+
+    async createPasswordReset(userId, tokenHash, expiresAt) {
+      const supabase = getSupabaseServerClient();
+      assertOk(
+        await supabase.from('password_resets').insert({
+          user_id: String(userId),
+          token_hash: tokenHash,
+          expires_at: expiresAt,
+          used: false,
+        }),
+        'createPasswordReset'
+      );
+    },
+
+    async findLatestPasswordReset(userId, tokenHash) {
+      const supabase = getSupabaseServerClient();
+      const data = assertOk(
+        await supabase
+          .from('password_resets')
+          .select('id, expires_at, used')
+          .eq('user_id', String(userId))
+          .eq('token_hash', tokenHash)
+          .order('id', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        'findLatestPasswordReset'
+      );
+      if (!data) return null;
+      return {
+        id: Number(data.id),
+        expires_at: String(data.expires_at),
+        used: Boolean(data.used),
+      };
+    },
+
+    async completePasswordReset(resetId, userId, passwordHash) {
+      const supabase = getSupabaseServerClient();
+      assertOk(
+        await supabase
+          .from('users')
+          .update({ password_hash: passwordHash })
+          .eq('id', String(userId)),
+        'completePasswordReset:user'
+      );
+      assertOk(
+        await supabase
+          .from('password_resets')
+          .update({ used: true })
+          .eq('id', Number(resetId)),
+        'completePasswordReset:reset'
+      );
+    },
+
+    async getHomeData() {
+      const supabase = getSupabaseServerClient();
+      const [
+        featuredRows,
+        recentRows,
+        upcomingRows,
+        allStatsRows,
+        categoriesRows,
+        bannersRows,
+        announcementsRows,
+      ] = await Promise.all([
+        supabase
+          .from('servers')
+          .select('*')
+          .or('is_featured.eq.true,is_sponsored.eq.true')
+          .order('is_sponsored', { ascending: false })
+          .order('votes', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(6),
+        supabase
+          .from('servers')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(6),
+        supabase
+          .from('servers')
+          .select('*')
+          .eq('status', 'upcoming')
+          .order('opening_date', { ascending: true })
+          .limit(6),
+        supabase
+          .from('servers')
+          .select('id, status, is_demo, server_type, detail_views, votes, is_featured'),
+        supabase.from('categories').select('*').order('sort_order', { ascending: true }).order('id', { ascending: true }),
+        supabase
+          .from('advertising_campaigns')
+          .select('*, advertising_packages(name)')
+          .eq('status', 'active')
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('announcements')
+          .select('*')
+          .eq('is_active', true)
+          .order('published_at', { ascending: false })
+          .limit(4),
+      ]);
+
+      const featured = (assertOk(featuredRows, 'home:featured') || []).map((r) =>
+        formatServerRow(r as Record<string, unknown>)
+      );
+      const recent = (assertOk(recentRows, 'home:recent') || []).map((r) =>
+        formatServerRow(r as Record<string, unknown>)
+      );
+      const upcoming = (assertOk(upcomingRows, 'home:upcoming') || []).map((r) =>
+        formatServerRow(r as Record<string, unknown>)
+      );
+      const statRows = assertOk(allStatsRows, 'home:stats') || [];
+      const rawCategories = assertOk(categoriesRows, 'home:categories') || [];
+      const rawBanners = assertOk(bannersRows, 'home:banners') || [];
+      const rawAnnouncements = assertOk(announcementsRows, 'home:announcements') || [];
+
+      const typeCountMap = new Map<string, number>();
+      let activeServers = 0;
+      let upcomingServers = 0;
+      let demoCount = 0;
+      let realCount = 0;
+
+      for (const s of statRows) {
+        const sType = String(s.server_type);
+        typeCountMap.set(sType, (typeCountMap.get(sType) || 0) + 1);
+        if (s.status === 'online') activeServers += 1;
+        if (s.status === 'upcoming') upcomingServers += 1;
+        if (s.is_demo) demoCount += 1;
+        else realCount += 1;
+      }
+
+      const topPopularIds = [...statRows]
+        .sort((a, b) => {
+          const scoreA = Number(a.detail_views || 0) + Number(a.votes || 0) * 3;
+          const scoreB = Number(b.detail_views || 0) + Number(b.votes || 0) * 3;
+          if (scoreB !== scoreA) return scoreB - scoreA;
+          return Number(Boolean(b.is_featured)) - Number(Boolean(a.is_featured));
+        })
+        .slice(0, 6)
+        .map((r) => Number(r.id));
+
+      let popular: ReturnType<typeof formatServerRow>[] = [];
+      if (topPopularIds.length > 0) {
+        const popData = assertOk(
+          await supabase.from('servers').select('*').in('id', topPopularIds),
+          'home:popular'
+        );
+        const byId = new Map(
+          (popData || []).map((r) => [Number(r.id), formatServerRow(r as Record<string, unknown>)])
+        );
+        popular = topPopularIds
+          .map((id) => byId.get(id))
+          .filter((item): item is ReturnType<typeof formatServerRow> => Boolean(item));
+      }
+
+      const categories = rawCategories.map((c) => ({
+        ...c,
+        id: Number(c.id),
+        sort_order: Number(c.sort_order || 0),
+        server_count: typeCountMap.get(String(c.name)) || 0,
+      }));
+
+      const banners = rawBanners.map((b) => {
+        const row = b as Record<string, unknown>;
+        const pkgRel = row.advertising_packages as { name?: string } | null | undefined;
+        const { advertising_packages: _omit, ...rest } = row;
+        return {
+          ...rest,
+          id: Number(rest.id),
+          package_id: Number(rest.package_id),
+          server_id: rest.server_id != null ? Number(rest.server_id) : null,
+          user_id: rest.user_id != null ? String(rest.user_id) : null,
+          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
+          is_demo: Boolean(rest.is_demo),
+        };
+      });
+
+      const announcements = rawAnnouncements.map((a) => ({
+        ...a,
+        id: Number(a.id),
+        is_active: Boolean(a.is_active),
+      }));
+
+      return {
+        featured,
+        recent,
+        upcoming,
+        popular,
+        categories,
+        banners,
+        announcements,
+        stats: {
+          totalServers: statRows.length,
+          activeServers,
+          upcomingServers,
+          totalCategories: categories.length,
+          demoCount,
+          realCount,
+          backendMode: 'supabase',
+          supabaseConfigured: true,
+        },
+      };
+    },
+
+    async listCategories() {
+      const supabase = getSupabaseServerClient();
+      const [catRes, srvRes] = await Promise.all([
+        supabase
+          .from('categories')
+          .select('*')
+          .order('sort_order', { ascending: true })
+          .order('id', { ascending: true }),
+        supabase.from('servers').select('server_type'),
+      ]);
+      const cats = assertOk(catRes, 'listCategories:categories') || [];
+      const srvs = assertOk(srvRes, 'listCategories:servers') || [];
+      const counts = new Map<string, number>();
+      for (const s of srvs) {
+        const key = String(s.server_type);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+      return cats.map((c) => ({
+        ...c,
+        id: Number(c.id),
+        sort_order: Number(c.sort_order || 0),
+        server_count: counts.get(String(c.name)) || 0,
+      }));
+    },
+
+    async listServers({ q, type, status, dateFilter, sort, page, limit }) {
+      const supabase = getSupabaseServerClient();
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const applyFilters = (builder: any): any => {
+        let query = builder;
+        if (q) {
+          const safeQ = q.replace(/[,().*%]/g, ' ').trim();
+          if (safeQ) {
+            const pattern = `%${safeQ}%`;
+            query = query.or(
+              `name.ilike.${pattern},short_description.ilike.${pattern},server_type.ilike.${pattern}`
+            );
+          }
+        }
+        if (type && type !== 'Tümü') {
+          query = query.eq('server_type', type);
+        }
+        if (status && status !== 'all') {
+          query = query.eq('status', status);
+        }
+        const now = Date.now();
+        const minus1d = new Date(now - 86400000).toISOString();
+        const nowIso = new Date(now).toISOString();
+        if (dateFilter === 'this_week') {
+          const plus7d = new Date(now + 7 * 86400000).toISOString();
+          query = query.gte('opening_date', minus1d).lte('opening_date', plus7d);
+        } else if (dateFilter === 'this_month') {
+          const plus30d = new Date(now + 30 * 86400000).toISOString();
+          query = query.gte('opening_date', minus1d).lte('opening_date', plus30d);
+        } else if (dateFilter === 'opened') {
+          query = query.lte('opening_date', nowIso);
+        } else if (dateFilter === 'upcoming_only') {
+          query = query.gt('opening_date', nowIso);
+        }
+        return query;
+      };
+
+      if (sort === 'popular') {
+        const lightRows = (assertOk(
+          await applyFilters(
+            supabase.from('servers').select('id, detail_views, votes, is_featured')
+          ),
+          'listServers:popular'
+        ) || []) as Array<Record<string, unknown>>;
+
+        const sorted = [...lightRows].sort((a, b) => {
+          const scoreA = Number(a.detail_views || 0) + Number(a.votes || 0) * 3;
+          const scoreB = Number(b.detail_views || 0) + Number(b.votes || 0) * 3;
+          if (scoreB !== scoreA) return scoreB - scoreA;
+          return Number(Boolean(b.is_featured)) - Number(Boolean(a.is_featured));
+        });
+
+        const total = sorted.length;
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const safePage = Math.min(page, totalPages);
+        const offset = (safePage - 1) * limit;
+        const pageIds = sorted.slice(offset, offset + limit).map((r) => Number(r.id));
+
+        if (pageIds.length === 0) {
+          return {
+            servers: [],
+            pagination: { page: safePage, limit, total, totalPages },
+          };
+        }
+
+        const fullRows =
+          assertOk(
+            await supabase.from('servers').select('*').in('id', pageIds),
+            'listServers:popularRows'
+          ) || [];
+        const byId = new Map(
+          fullRows.map((r) => [Number(r.id), formatServerRow(r as Record<string, unknown>)])
+        );
+        return {
+          servers: pageIds
+            .map((id) => byId.get(id))
+            .filter((s): s is ReturnType<typeof formatServerRow> => Boolean(s)),
+          pagination: { page: safePage, limit, total, totalPages },
+        };
+      }
+
+      const countRes = await applyFilters(
+        supabase.from('servers').select('id', { count: 'exact', head: true })
+      );
+      if (countRes.error) {
+        throw new Error(`Supabase (listServers:count): ${countRes.error.message}`);
+      }
+      const total = countRes.count ?? 0;
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const safePage = Math.min(page, totalPages);
+      const offset = (safePage - 1) * limit;
+
+      let dataQuery = applyFilters(supabase.from('servers').select('*'));
+      if (sort === 'newest') {
+        dataQuery = dataQuery
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false });
+      } else if (sort === 'opening_soon') {
+        dataQuery = dataQuery.order('opening_date', { ascending: true });
+      } else {
+        dataQuery = dataQuery
+          .order('is_sponsored', { ascending: false })
+          .order('is_featured', { ascending: false })
+          .order('votes', { ascending: false })
+          .order('created_at', { ascending: false });
+      }
+
+      const rows = (assertOk(
+        await dataQuery.range(offset, offset + limit - 1),
+        'listServers:rows'
+      ) || []) as Array<Record<string, unknown>>;
+
+      return {
+        servers: rows.map((r) => formatServerRow(r)),
+        pagination: { page: safePage, limit, total, totalPages },
+      };
+    },
+
+    async getServerBySlug(slug) {
+      const supabase = getSupabaseServerClient();
+      const row = assertOk(
+        await supabase.from('servers').select('*').eq('slug', slug).maybeSingle(),
+        'getServerBySlug'
+      );
+      if (!row) return null;
+
+      const server = formatServerRow(row as Record<string, unknown>);
+      const relatedRows =
+        assertOk(
+          await supabase
+            .from('servers')
+            .select('*')
+            .neq('id', Number(server.id))
+            .eq('server_type', server.server_type)
+            .order('is_featured', { ascending: false })
+            .order('votes', { ascending: false })
+            .limit(3),
+          'getServerBySlug:related'
+        ) || [];
+
+      return {
+        server,
+        related: relatedRows.map((r) => formatServerRow(r as Record<string, unknown>)),
+      };
+    },
+
+    async voteServer(serverId) {
+      const idNum = toPositiveInt(serverId);
+      if (!idNum) return null;
+      const supabase = getSupabaseServerClient();
+      const existing = assertOk(
+        await supabase.from('servers').select('id, votes').eq('id', idNum).maybeSingle(),
+        'voteServer:get'
+      );
+      if (!existing) return null;
+
+      const nextVotes = Number(existing.votes || 0) + 1;
+      const updated = assertSingle(
+        await supabase
+          .from('servers')
+          .update({ votes: nextVotes })
+          .eq('id', idNum)
+          .select('votes')
+          .single(),
+        'voteServer:update'
+      );
+      return { votes: Number(updated.votes) };
+    },
+
+    async listActivePackages() {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('advertising_packages')
+            .select('*')
+            .eq('is_active', true)
+            .order('sort_order', { ascending: true })
+            .order('id', { ascending: true }),
+          'listActivePackages'
+        ) || [];
+      return rows.map((r) => formatPackageRow(r as Record<string, unknown>));
+    },
+
+    async createContactMessage(input) {
+      const supabase = getSupabaseServerClient();
+      assertOk(
+        await supabase.from('contact_messages').insert({
+          name: input.name,
+          email: input.email,
+          subject: input.subject,
+          message: input.message,
+        }),
+        'createContactMessage'
+      );
+    },
+
+    async recordPageView({ path, page_type, server_id, visitor_hash }) {
+      const supabase = getSupabaseServerClient();
+      let srvId: number | null = null;
+      if (server_id != null) {
+        srvId = toPositiveInt(server_id);
+        if (!srvId) return false;
+        const existing = assertOk(
+          await supabase.from('servers').select('id, detail_views').eq('id', srvId).maybeSingle(),
+          'recordPageView:server'
+        );
+        if (!existing) return false;
+        assertOk(
+          await supabase
+            .from('servers')
+            .update({ detail_views: Number(existing.detail_views || 0) + 1 })
+            .eq('id', srvId),
+          'recordPageView:increment'
+        );
+      }
+
+      assertOk(
+        await supabase.from('page_views').insert({
+          path,
+          page_type,
+          server_id: srvId,
+          visitor_hash,
+        }),
+        'recordPageView:insert'
+      );
+      return true;
+    },
+
+    async recordAdEvent({ campaign_id, event_type, visitor_hash }) {
+      const campId = toPositiveInt(campaign_id);
+      if (!campId) return false;
+      const supabase = getSupabaseServerClient();
+      const existing = assertOk(
+        await supabase.from('advertising_campaigns').select('id').eq('id', campId).maybeSingle(),
+        'recordAdEvent:campaign'
+      );
+      if (!existing) return false;
+
+      assertOk(
+        await supabase.from('advertisement_events').insert({
+          campaign_id: campId,
+          event_type,
+          visitor_hash,
+        }),
+        'recordAdEvent:insert'
+      );
+      return true;
+    },
+
+    async listUserSubmissions(userId) {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('server_submissions')
+            .select('*')
+            .eq('user_id', String(userId))
+            .order('created_at', { ascending: false }),
+          'listUserSubmissions'
+        ) || [];
+      return rows.map((r) => formatSubmissionRow(r as Record<string, unknown>));
+    },
+
+    async createUserSubmission(userId, input: ServerSubmissionInput) {
+      const supabase = getSupabaseServerClient();
+      const catRow = assertOk(
+        await supabase.from('categories').select('id').eq('name', input.server_type).maybeSingle(),
+        'createUserSubmission:cat'
+      );
+      const slug = await getUniqueSlug(input.name, 'servers');
+
+      const created = assertOk(
+        await supabase
+          .from('server_submissions')
+          .insert({
+            user_id: String(userId),
+            name: input.name,
+            slug,
+            category_id: catRow ? Number(catRow.id) : null,
+            server_type: input.server_type,
+            level_range: input.level_range,
+            rates: input.rates,
+            opening_date: input.opening_date,
+            status: input.status,
+            short_description: input.short_description,
+            description: input.description,
+            cover_image: input.cover_image,
+            logo_variant: input.logo_variant,
+            screenshots: input.screenshots,
+            website_url: input.website_url,
+            discord_url: input.discord_url,
+            social_links: input.social_links,
+            approval_status: 'pending',
+          })
+          .select('*')
+          .single(),
+        'createUserSubmission:insert'
+      );
+      return formatSubmissionRow(created as Record<string, unknown>);
+    },
+
+    async updateUserSubmission(subId, userId, input) {
+      const idNum = toPositiveInt(subId);
+      if (!idNum) return null;
+      const supabase = getSupabaseServerClient();
+      const existing = assertOk(
+        await supabase
+          .from('server_submissions')
+          .select('*')
+          .eq('id', idNum)
+          .eq('user_id', String(userId))
+          .maybeSingle(),
+        'updateUserSubmission:get'
+      );
+      if (!existing) return null;
+
+      const name = String(input.name ?? existing.name).trim();
+      const serverType = String(input.server_type ?? existing.server_type).trim();
+      const levelRange = String(input.level_range ?? existing.level_range).trim();
+      const openingDate = String(input.opening_date ?? existing.opening_date).trim();
+      const status = String(input.status ?? existing.status);
+      const shortDesc = String(input.short_description ?? existing.short_description).trim();
+      const desc = String(input.description ?? existing.description).trim();
+      const coverImage = String(input.cover_image ?? existing.cover_image);
+      const websiteUrl = String(input.website_url ?? existing.website_url);
+      const discordUrl = String(input.discord_url ?? existing.discord_url);
+      const rates = input.rates ?? parseJsonSafe(existing.rates, { exp: '%100', drop: '%100', yang: '%100' });
+      const nextApprovalStatus =
+        existing.approval_status === 'rejected' ? 'pending' : String(existing.approval_status);
+      const nowIso = new Date().toISOString();
+
+      const updated = assertOk(
+        await supabase
+          .from('server_submissions')
+          .update({
+            name,
+            server_type: serverType,
+            level_range: levelRange,
+            rates,
+            opening_date: openingDate,
+            status,
+            short_description: shortDesc,
+            description: desc,
+            cover_image: coverImage,
+            website_url: websiteUrl,
+            discord_url: discordUrl,
+            approval_status: nextApprovalStatus,
+            updated_at: nowIso,
+          })
+          .eq('id', idNum)
+          .eq('user_id', String(userId))
+          .select('*')
+          .single(),
+        'updateUserSubmission:update'
+      );
+
+      if (existing.approved_server_id && nextApprovalStatus === 'approved') {
+        assertOk(
+          await supabase
+            .from('servers')
+            .update({
+              name,
+              server_type: serverType,
+              level_range: levelRange,
+              rates,
+              opening_date: openingDate,
+              status,
+              short_description: shortDesc,
+              description: desc,
+              cover_image: coverImage,
+              website_url: websiteUrl,
+              discord_url: discordUrl,
+            })
+            .eq('id', Number(existing.approved_server_id))
+            .eq('owner_id', String(userId)),
+          'updateUserSubmission:syncServer'
+        );
+      }
+
+      return formatSubmissionRow(updated as Record<string, unknown>);
+    },
+
+    async listUserCampaignsAndPayments(userId) {
+      const supabase = getSupabaseServerClient();
+      const uid = String(userId);
+      const [campRes, payRes] = await Promise.all([
+        supabase
+          .from('advertising_campaigns')
+          .select('*, advertising_packages(name, price_tl)')
+          .eq('user_id', uid)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('payments')
+          .select('*, advertising_packages(name), advertising_campaigns(server_name)')
+          .eq('user_id', uid)
+          .order('created_at', { ascending: false }),
+      ]);
+
+      const rawCampaigns = assertOk(campRes, 'listUserCampaigns:camps') || [];
+      const rawPayments = assertOk(payRes, 'listUserCampaigns:payments') || [];
+
+      const campIds = rawCampaigns.map((c) => Number(c.id));
+      const eventCounts = new Map<number, { impressions: number; clicks: number }>();
+      if (campIds.length > 0) {
+        const events =
+          assertOk(
+            await supabase
+              .from('advertisement_events')
+              .select('campaign_id, event_type')
+              .in('campaign_id', campIds),
+            'listUserCampaigns:events'
+          ) || [];
+        for (const ev of events) {
+          const cid = Number(ev.campaign_id);
+          const cur = eventCounts.get(cid) || { impressions: 0, clicks: 0 };
+          if (ev.event_type === 'impression') cur.impressions += 1;
+          else if (ev.event_type === 'click') cur.clicks += 1;
+          eventCounts.set(cid, cur);
+        }
+      }
+
+      const campaigns = rawCampaigns.map((c) => {
+        const row = c as Record<string, unknown>;
+        const pkgRel = row.advertising_packages as { name?: string; price_tl?: number } | null | undefined;
+        const { advertising_packages: _omit, ...rest } = row;
+        const cid = Number(rest.id);
+        const counts = eventCounts.get(cid) || { impressions: 0, clicks: 0 };
+        return {
+          ...rest,
+          id: cid,
+          user_id: rest.user_id != null ? String(rest.user_id) : null,
+          package_id: Number(rest.package_id),
+          server_id: rest.server_id != null ? Number(rest.server_id) : null,
+          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
+          price_tl: pkgRel?.price_tl != null ? Number(pkgRel.price_tl) : undefined,
+          impressions: counts.impressions,
+          clicks: counts.clicks,
+          is_demo: Boolean(rest.is_demo),
+        };
+      });
+
+      const payments = rawPayments.map((p) => {
+        const row = p as Record<string, unknown>;
+        const pkgRel = row.advertising_packages as { name?: string } | null | undefined;
+        const cmpRel = row.advertising_campaigns as { server_name?: string } | null | undefined;
+        const { advertising_packages: _p, advertising_campaigns: _c, ...rest } = row;
+        return {
+          ...rest,
+          id: Number(rest.id),
+          campaign_id: Number(rest.campaign_id),
+          user_id: String(rest.user_id),
+          package_id: Number(rest.package_id),
+          amount_tl: Number(rest.amount_tl),
+          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
+          server_name: cmpRel?.server_name ? String(cmpRel.server_name) : undefined,
+        };
+      });
+
+      return { campaigns, payments };
+    },
+
+    async createUserCampaignAndPayment(userId, input) {
+      const pkgId = toPositiveInt(input.package_id);
+      if (!pkgId) return null;
+      const supabase = getSupabaseServerClient();
+      const pkg = assertOk(
+        await supabase
+          .from('advertising_packages')
+          .select('*')
+          .eq('id', pkgId)
+          .eq('is_active', true)
+          .maybeSingle(),
+        'createUserCampaign:pkg'
+      );
+      if (!pkg) return null;
+
+      const srvId = input.server_id != null ? toPositiveInt(input.server_id) : null;
+      const camp = assertSingle(
+        await supabase
+          .from('advertising_campaigns')
+          .insert({
+            user_id: String(userId),
+            package_id: pkgId,
+            server_id: srvId,
+            server_name: input.server_name,
+            placement: String(pkg.placement),
+            banner_title: input.banner_title,
+            banner_subtitle: input.banner_subtitle,
+            banner_image: input.banner_image,
+            target_url: input.target_url,
+            status: 'pending_payment',
+            is_demo: false,
+          })
+          .select('id')
+          .single(),
+        'createUserCampaign:camp'
+      );
+
+      const campaignId = Number(camp.id);
+      assertOk(
+        await supabase.from('payments').insert({
+          campaign_id: campaignId,
+          user_id: String(userId),
+          package_id: pkgId,
+          amount_tl: Number(pkg.price_tl),
+          currency: 'TRY',
+          payment_method: input.payment_method,
+          reference_code: input.reference_code,
+          sender_name: input.sender_name,
+          status: 'pending',
+        }),
+        'createUserCampaign:payment'
+      );
+
+      return { campaignId };
+    },
+
+    async getAdminAnalytics() {
+      const supabase = getSupabaseServerClient();
+      const now = Date.now();
+      const ago1d = now - 86400000;
+      const ago7d = now - 7 * 86400000;
+      const ago30d = now - 30 * 86400000;
+      const ago13dIso = new Date(now - 13 * 86400000).toISOString();
+      const ago56d = now - 56 * 86400000;
+      const ago180dIso = new Date(now - 180 * 86400000).toISOString();
+
+      const [
+        totalPvRes,
+        detailPvRes,
+        impRes,
+        clickRes,
+        pvWindowRes,
+        adWindowRes,
+        topServersRes,
+        campaignsRes,
+        allAdEventsRes,
+      ] = await Promise.all([
+        supabase.from('page_views').select('id', { count: 'exact', head: true }),
+        supabase
+          .from('page_views')
+          .select('id', { count: 'exact', head: true })
+          .eq('page_type', 'server_detail'),
+        supabase
+          .from('advertisement_events')
+          .select('id', { count: 'exact', head: true })
+          .eq('event_type', 'impression'),
+        supabase
+          .from('advertisement_events')
+          .select('id', { count: 'exact', head: true })
+          .eq('event_type', 'click'),
+        supabase
+          .from('page_views')
+          .select('visitor_hash, page_type, created_at')
+          .gte('created_at', ago180dIso),
+        supabase
+          .from('advertisement_events')
+          .select('event_type, created_at')
+          .gte('created_at', ago13dIso),
+        supabase
+          .from('servers')
+          .select('id, name, slug, server_type, detail_views, votes, is_demo')
+          .order('detail_views', { ascending: false })
+          .order('votes', { ascending: false })
+          .limit(8),
+        supabase
+          .from('advertising_campaigns')
+          .select('id, server_name, banner_title, status')
+          .order('created_at', { ascending: false }),
+        supabase.from('advertisement_events').select('campaign_id, event_type'),
+      ]);
+
+      if (totalPvRes.error) throw new Error(`Supabase (analytics:pvTotal): ${totalPvRes.error.message}`);
+      if (detailPvRes.error) throw new Error(`Supabase (analytics:pvDetail): ${detailPvRes.error.message}`);
+      if (impRes.error) throw new Error(`Supabase (analytics:imps): ${impRes.error.message}`);
+      if (clickRes.error) throw new Error(`Supabase (analytics:clicks): ${clickRes.error.message}`);
+
+      const pvRows = assertOk(pvWindowRes, 'analytics:pvWindow') || [];
+      const adRecentRows = assertOk(adWindowRes, 'analytics:adWindow') || [];
+      const topServers = assertOk(topServersRes, 'analytics:topServers') || [];
+      const campaigns = assertOk(campaignsRes, 'analytics:campaigns') || [];
+      const allAdEvents = assertOk(allAdEventsRes, 'analytics:allAdEvents') || [];
+
+      const dailyVisitorsSet = new Set<string>();
+      const weeklyVisitorsSet = new Set<string>();
+      const monthlyVisitorsSet = new Set<string>();
+
+      const dailyViewsMap = new Map<
+        string,
+        { visitors: Set<string>; pageViews: number; detailViews: number }
+      >();
+      const weeklyMap = new Map<string, { visitors: Set<string>; pageViews: number }>();
+      const monthlyMap = new Map<string, { visitors: Set<string>; pageViews: number }>();
+
+      const ago13dTs = now - 13 * 86400000;
+
+      for (const row of pvRows) {
+        const ts = new Date(String(row.created_at)).getTime();
+        if (Number.isNaN(ts)) continue;
+        const hash = String(row.visitor_hash);
+        const dt = new Date(ts);
+
+        if (ts >= ago1d) dailyVisitorsSet.add(hash);
+        if (ts >= ago7d) weeklyVisitorsSet.add(hash);
+        if (ts >= ago30d) monthlyVisitorsSet.add(hash);
+
+        if (ts >= ago13dTs) {
+          const isoDay = dt.toISOString().slice(0, 10);
+          const cur = dailyViewsMap.get(isoDay) || {
+            visitors: new Set<string>(),
+            pageViews: 0,
+            detailViews: 0,
+          };
+          cur.visitors.add(hash);
+          cur.pageViews += 1;
+          if (row.page_type === 'server_detail') cur.detailViews += 1;
+          dailyViewsMap.set(isoDay, cur);
+        }
+
+        if (ts >= ago56d) {
+          const wk = getIsoWeekKey(dt);
+          const curW = weeklyMap.get(wk) || { visitors: new Set<string>(), pageViews: 0 };
+          curW.visitors.add(hash);
+          curW.pageViews += 1;
+          weeklyMap.set(wk, curW);
+        }
+
+        const mo = dt.toISOString().slice(0, 7);
+        const curM = monthlyMap.get(mo) || { visitors: new Set<string>(), pageViews: 0 };
+        curM.visitors.add(hash);
+        curM.pageViews += 1;
+        monthlyMap.set(mo, curM);
+      }
+
+      const adDailyMap = new Map<string, { impressions: number; clicks: number }>();
+      for (const row of adRecentRows) {
+        const isoDay = new Date(String(row.created_at)).toISOString().slice(0, 10);
+        const cur = adDailyMap.get(isoDay) || { impressions: 0, clicks: 0 };
+        if (row.event_type === 'impression') cur.impressions += 1;
+        else if (row.event_type === 'click') cur.clicks += 1;
+        adDailyMap.set(isoDay, cur);
+      }
+
+      const dailySeries = [];
+      for (let i = 13; i >= 0; i -= 1) {
+        const d = new Date(now - i * 86400000);
+        const isoDate = d.toISOString().slice(0, 10);
+        const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
+        const pv = dailyViewsMap.get(isoDate);
+        const ad = adDailyMap.get(isoDate) || { impressions: 0, clicks: 0 };
+        dailySeries.push({
+          date: isoDate,
+          label,
+          visitors: pv ? pv.visitors.size : 0,
+          pageViews: pv ? pv.pageViews : 0,
+          detailViews: pv ? pv.detailViews : 0,
+          impressions: ad.impressions,
+          clicks: ad.clicks,
+        });
+      }
+
+      const weeklySeries = [...weeklyMap.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([week, val]) => ({
+          week,
+          visitors: val.visitors.size,
+          pageViews: val.pageViews,
+        }));
+
+      const monthlySeries = [...monthlyMap.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([month, val]) => ({
+          month,
+          visitors: val.visitors.size,
+          pageViews: val.pageViews,
+        }));
+
+      const mostViewedServers = topServers.map((r) => ({
+        id: Number(r.id),
+        name: String(r.name),
+        slug: String(r.slug),
+        server_type: String(r.server_type),
+        views: Number(r.detail_views || 0),
+        votes: Number(r.votes || 0),
+        is_demo: Boolean(r.is_demo),
+      }));
+
+      const campEventCounts = new Map<number, { impressions: number; clicks: number }>();
+      for (const ev of allAdEvents) {
+        const cid = Number(ev.campaign_id);
+        const cur = campEventCounts.get(cid) || { impressions: 0, clicks: 0 };
+        if (ev.event_type === 'impression') cur.impressions += 1;
+        else if (ev.event_type === 'click') cur.clicks += 1;
+        campEventCounts.set(cid, cur);
+      }
+
+      const campaignPerformance = campaigns.map((c) => {
+        const cid = Number(c.id);
+        const counts = campEventCounts.get(cid) || { impressions: 0, clicks: 0 };
+        return {
+          id: cid,
+          server_name: String(c.server_name),
+          banner_title: String(c.banner_title),
+          status: String(c.status),
+          impressions: counts.impressions,
+          clicks: counts.clicks,
+          ctr:
+            counts.impressions > 0
+              ? Number(((counts.clicks / counts.impressions) * 100).toFixed(2))
+              : 0,
+        };
+      });
+
+      const adImpressions = impRes.count ?? 0;
+      const adClicks = clickRes.count ?? 0;
+
+      return {
+        dailyVisitors: dailyVisitorsSet.size,
+        weeklyVisitors: weeklyVisitorsSet.size,
+        monthlyVisitors: monthlyVisitorsSet.size,
+        totalPageViews: totalPvRes.count ?? 0,
+        serverDetailViews: detailPvRes.count ?? 0,
+        adImpressions,
+        adClicks,
+        ctrPercent: adImpressions > 0 ? Number(((adClicks / adImpressions) * 100).toFixed(2)) : 0,
+        dailySeries,
+        weeklySeries,
+        monthlySeries,
+        mostViewedServers,
+        campaignPerformance,
+      };
+    },
+
+    async listAdminSubmissions() {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('server_submissions')
+            .select('*')
+            .order('created_at', { ascending: false }),
+          'listAdminSubmissions'
+        ) || [];
+
+      const userMap = await fetchUsersMap(rows.map((r) => String(r.user_id)));
+      const formatted = rows.map((r) =>
+        formatSubmissionRow(r as Record<string, unknown>, userMap.get(String(r.user_id)))
+      );
+      return formatted.sort((a, b) => {
+        const aPending = a.approval_status === 'pending' ? 0 : 1;
+        const bPending = b.approval_status === 'pending' ? 0 : 1;
+        return aPending - bPending;
+      });
+    },
+
+    async reviewSubmission(subId, adminId, action, adminNote) {
+      const idNum = toPositiveInt(subId);
+      if (!idNum) return { notFound: true };
+      const supabase = getSupabaseServerClient();
+      const sub = assertOk(
+        await supabase.from('server_submissions').select('*').eq('id', idNum).maybeSingle(),
+        'reviewSubmission:get'
+      );
+      if (!sub) return { notFound: true };
+
+      const nowIso = new Date().toISOString();
+
+      if (action === 'approve') {
+        let approvedServerId = sub.approved_server_id ? Number(sub.approved_server_id) : null;
+        if (!approvedServerId) {
+          const uniqueSlug = await getUniqueSlug(String(sub.name), 'servers');
+          const inserted = assertSingle(
+            await supabase
+              .from('servers')
+              .insert({
+                owner_id: String(sub.user_id),
+                category_id: sub.category_id != null ? Number(sub.category_id) : null,
+                name: String(sub.name),
+                slug: uniqueSlug,
+                short_description: String(sub.short_description),
+                description: String(sub.description),
+                server_type: String(sub.server_type),
+                level_range: String(sub.level_range),
+                rates: parseJsonSafe(sub.rates, { exp: '%100', drop: '%100', yang: '%100' }),
+                opening_date: String(sub.opening_date),
+                status: String(sub.status),
+                is_featured: false,
+                is_sponsored: false,
+                cover_image: String(sub.cover_image),
+                logo_variant: String(sub.logo_variant || 'dragon'),
+                screenshots: parseJsonSafe<string[]>(sub.screenshots, []),
+                website_url: String(sub.website_url),
+                discord_url: String(sub.discord_url),
+                social_links: parseJsonSafe(sub.social_links, {}),
+                is_demo: false,
+              })
+              .select('id')
+              .single(),
+            'reviewSubmission:insertServer'
+          );
+          approvedServerId = Number(inserted.id);
+        }
+
+        assertOk(
+          await supabase
+            .from('server_submissions')
+            .update({
+              approval_status: 'approved',
+              approved_server_id: approvedServerId,
+              admin_note: adminNote,
+              reviewed_by: String(adminId),
+              reviewed_at: nowIso,
+              updated_at: nowIso,
+            })
+            .eq('id', idNum),
+          'reviewSubmission:approve'
+        );
+
+        return { approvedServerId };
+      }
+
+      assertOk(
+        await supabase
+          .from('server_submissions')
+          .update({
+            approval_status: 'rejected',
+            admin_note: adminNote || 'Başvuru kriterleri karşılanmadı.',
+            reviewed_by: String(adminId),
+            reviewed_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', idNum),
+        'reviewSubmission:reject'
+      );
+
+      return {};
+    },
+
+    async listAdminServers() {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('servers')
+            .select('*')
+            .order('is_demo', { ascending: true })
+            .order('created_at', { ascending: false }),
+          'listAdminServers'
+        ) || [];
+      return rows.map((r) => formatServerRow(r as Record<string, unknown>));
+    },
+
+    async createAdminServer(adminId, input) {
+      const supabase = getSupabaseServerClient();
+      const catRow = assertOk(
+        await supabase.from('categories').select('id').eq('name', input.server_type).maybeSingle(),
+        'createAdminServer:cat'
+      );
+      const slug = await getUniqueSlug(input.name, 'servers');
+
+      const created = assertOk(
+        await supabase
+          .from('servers')
+          .insert({
+            owner_id: String(adminId),
+            category_id: catRow ? Number(catRow.id) : null,
+            name: input.name,
+            slug,
+            short_description: input.short_description,
+            description: input.description,
+            server_type: input.server_type,
+            level_range: input.level_range,
+            rates: input.rates,
+            opening_date: input.opening_date,
+            status: input.status,
+            is_featured: Boolean(input.is_featured),
+            is_sponsored: Boolean(input.is_sponsored),
+            cover_image: input.cover_image,
+            logo_variant: input.logo_variant,
+            screenshots: input.screenshots,
+            website_url: input.website_url,
+            discord_url: input.discord_url,
+            social_links: input.social_links || {},
+            is_demo: false,
+          })
+          .select('*')
+          .single(),
+        'createAdminServer:insert'
+      );
+      return formatServerRow(created as Record<string, unknown>);
+    },
+
+    async updateAdminServer(id, input) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return null;
+      const supabase = getSupabaseServerClient();
+      const existing = assertOk(
+        await supabase.from('servers').select('*').eq('id', idNum).maybeSingle(),
+        'updateAdminServer:get'
+      );
+      if (!existing) return null;
+
+      const updated = assertOk(
+        await supabase
+          .from('servers')
+          .update({
+            name: String(input.name ?? existing.name).trim(),
+            server_type: String(input.server_type ?? existing.server_type).trim(),
+            level_range: String(input.level_range ?? existing.level_range).trim(),
+            rates: input.rates ?? parseJsonSafe(existing.rates, { exp: '%100', drop: '%100', yang: '%100' }),
+            opening_date: String(input.opening_date ?? existing.opening_date).trim(),
+            status: String(input.status ?? existing.status),
+            short_description: String(input.short_description ?? existing.short_description).trim(),
+            description: String(input.description ?? existing.description).trim(),
+            is_featured:
+              input.is_featured !== undefined ? Boolean(input.is_featured) : Boolean(existing.is_featured),
+            is_sponsored:
+              input.is_sponsored !== undefined
+                ? Boolean(input.is_sponsored)
+                : Boolean(existing.is_sponsored),
+            cover_image: String(input.cover_image ?? existing.cover_image),
+            website_url: String(input.website_url ?? existing.website_url),
+            discord_url: String(input.discord_url ?? existing.discord_url),
+          })
+          .eq('id', idNum)
+          .select('*')
+          .single(),
+        'updateAdminServer:update'
+      );
+
+      return formatServerRow(updated as Record<string, unknown>);
+    },
+
+    async deleteServer(id) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return;
+      const supabase = getSupabaseServerClient();
+      assertOk(await supabase.from('servers').delete().eq('id', idNum), 'deleteServer');
+    },
+
+    async clearDemoData() {
+      const supabase = getSupabaseServerClient();
+      assertOk(await supabase.from('servers').delete().eq('is_demo', true), 'clearDemoData:servers');
+      assertOk(
+        await supabase.from('advertising_campaigns').delete().eq('is_demo', true),
+        'clearDemoData:campaigns'
+      );
+    },
+
+    async createCategory({ name, description, sort_order }) {
+      const supabase = getSupabaseServerClient();
+      const slug = await getUniqueSlug(name, 'categories');
+      const created = assertOk(
+        await supabase
+          .from('categories')
+          .insert({ name, slug, description, sort_order })
+          .select('*')
+          .single(),
+        'createCategory'
+      );
+      return {
+        ...created,
+        id: Number(created.id),
+        sort_order: Number(created.sort_order || 0),
+      };
+    },
+
+    async updateCategory(id, { name, description, sort_order }) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return null;
+      const supabase = getSupabaseServerClient();
+      const updated = assertOk(
+        await supabase
+          .from('categories')
+          .update({ name, description, sort_order })
+          .eq('id', idNum)
+          .select('*')
+          .maybeSingle(),
+        'updateCategory'
+      );
+      if (!updated) return null;
+      return {
+        ...updated,
+        id: Number(updated.id),
+        sort_order: Number(updated.sort_order || 0),
+      };
+    },
+
+    async deleteCategory(id) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return;
+      const supabase = getSupabaseServerClient();
+      assertOk(await supabase.from('categories').delete().eq('id', idNum), 'deleteCategory');
+    },
+
+    async listAdminPackages() {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('advertising_packages')
+            .select('*')
+            .order('sort_order', { ascending: true })
+            .order('id', { ascending: true }),
+          'listAdminPackages'
+        ) || [];
+      return rows.map((r) => formatPackageRow(r as Record<string, unknown>));
+    },
+
+    async updatePackage(id, input) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return null;
+      const supabase = getSupabaseServerClient();
+      const existing = assertOk(
+        await supabase.from('advertising_packages').select('*').eq('id', idNum).maybeSingle(),
+        'updatePackage:get'
+      );
+      if (!existing) return null;
+
+      const updated = assertOk(
+        await supabase
+          .from('advertising_packages')
+          .update({
+            name: String(input.name ?? existing.name).trim(),
+            price_tl: Number(input.price_tl ?? existing.price_tl),
+            duration_days: Math.max(1, Number(input.duration_days ?? existing.duration_days)),
+            description: String(input.description ?? existing.description).trim(),
+            features: Array.isArray(input.features)
+              ? input.features
+              : parseJsonSafe<string[]>(existing.features, []),
+            is_active:
+              input.is_active !== undefined ? Boolean(input.is_active) : Boolean(existing.is_active),
+          })
+          .eq('id', idNum)
+          .select('*')
+          .single(),
+        'updatePackage:update'
+      );
+      return formatPackageRow(updated as Record<string, unknown>);
+    },
+
+    async listAdminCampaigns() {
+      const supabase = getSupabaseServerClient();
+      const [campRes, eventsRes] = await Promise.all([
+        supabase
+          .from('advertising_campaigns')
+          .select('*, advertising_packages(name, price_tl)')
+          .order('created_at', { ascending: false }),
+        supabase.from('advertisement_events').select('campaign_id, event_type'),
+      ]);
+
+      const rawCampaigns = assertOk(campRes, 'listAdminCampaigns:camps') || [];
+      const events = assertOk(eventsRes, 'listAdminCampaigns:events') || [];
+
+      const userMap = await fetchUsersMap(
+        rawCampaigns.map((c) => (c.user_id != null ? String(c.user_id) : ''))
+      );
+
+      const eventCounts = new Map<number, { impressions: number; clicks: number }>();
+      for (const ev of events) {
+        const cid = Number(ev.campaign_id);
+        const cur = eventCounts.get(cid) || { impressions: 0, clicks: 0 };
+        if (ev.event_type === 'impression') cur.impressions += 1;
+        else if (ev.event_type === 'click') cur.clicks += 1;
+        eventCounts.set(cid, cur);
+      }
+
+      return rawCampaigns.map((c) => {
+        const row = c as Record<string, unknown>;
+        const pkgRel = row.advertising_packages as { name?: string; price_tl?: number } | null | undefined;
+        const { advertising_packages: _omit, ...rest } = row;
+        const cid = Number(rest.id);
+        const uid = rest.user_id != null ? String(rest.user_id) : null;
+        const counts = eventCounts.get(cid) || { impressions: 0, clicks: 0 };
+        return {
+          ...rest,
+          id: cid,
+          user_id: uid,
+          username: uid ? userMap.get(uid)?.username : undefined,
+          package_id: Number(rest.package_id),
+          server_id: rest.server_id != null ? Number(rest.server_id) : null,
+          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
+          price_tl: pkgRel?.price_tl != null ? Number(pkgRel.price_tl) : undefined,
+          impressions: counts.impressions,
+          clicks: counts.clicks,
+          is_demo: Boolean(rest.is_demo),
+        };
+      });
+    },
+
+    async createAdminCampaign(adminId, input) {
+      const pkgId = toPositiveInt(input.package_id);
+      if (!pkgId) return null;
+      const supabase = getSupabaseServerClient();
+      const pkg = assertOk(
+        await supabase.from('advertising_packages').select('*').eq('id', pkgId).maybeSingle(),
+        'createAdminCampaign:pkg'
+      );
+      if (!pkg) return null;
+
+      const durationDays = Number(pkg.duration_days || 30);
+      const startsAt = new Date();
+      const endsAt = new Date(startsAt.getTime() + durationDays * 86400000);
+
+      const created = assertSingle(
+        await supabase
+          .from('advertising_campaigns')
+          .insert({
+            user_id: String(adminId),
+            package_id: pkgId,
+            server_id: null,
+            server_name: input.server_name,
+            placement: String(pkg.placement),
+            banner_title: input.banner_title,
+            banner_subtitle: input.banner_subtitle,
+            banner_image: input.banner_image,
+            target_url: input.target_url,
+            status: input.status,
+            starts_at: startsAt.toISOString(),
+            ends_at: endsAt.toISOString(),
+            is_demo: false,
+          })
+          .select('id')
+          .single(),
+        'createAdminCampaign:insert'
+      );
+      return { id: Number(created.id) };
+    },
+
+    async updateAdminCampaign(id, input) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return false;
+      const supabase = getSupabaseServerClient();
+      const existing = assertOk(
+        await supabase.from('advertising_campaigns').select('*').eq('id', idNum).maybeSingle(),
+        'updateAdminCampaign:get'
+      );
+      if (!existing) return false;
+
+      assertOk(
+        await supabase
+          .from('advertising_campaigns')
+          .update({
+            status: String(input.status ?? existing.status),
+            banner_title: String(input.banner_title ?? existing.banner_title).trim(),
+            banner_subtitle: String(input.banner_subtitle ?? existing.banner_subtitle).trim(),
+            banner_image: String(input.banner_image ?? existing.banner_image),
+            target_url: String(input.target_url ?? existing.target_url),
+          })
+          .eq('id', idNum),
+        'updateAdminCampaign:update'
+      );
+      return true;
+    },
+
+    async listAdminPayments() {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('payments')
+            .select('*, advertising_packages(name), advertising_campaigns(server_name)')
+            .order('created_at', { ascending: false }),
+          'listAdminPayments'
+        ) || [];
+
+      const userMap = await fetchUsersMap(rows.map((r) => String(r.user_id)));
+
+      const mapped = rows.map((p) => {
+        const row = p as Record<string, unknown>;
+        const pkgRel = row.advertising_packages as { name?: string } | null | undefined;
+        const cmpRel = row.advertising_campaigns as { server_name?: string } | null | undefined;
+        const { advertising_packages: _p, advertising_campaigns: _c, ...rest } = row;
+        const uid = String(rest.user_id);
+        const uMeta = userMap.get(uid);
+        return {
+          ...rest,
+          id: Number(rest.id),
+          campaign_id: Number(rest.campaign_id),
+          user_id: uid,
+          username: uMeta?.username,
+          user_email: uMeta?.email,
+          package_id: Number(rest.package_id),
+          amount_tl: Number(rest.amount_tl),
+          status: String(rest.status || 'pending'),
+          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
+          server_name: cmpRel?.server_name ? String(cmpRel.server_name) : undefined,
+        };
+      });
+
+      return mapped.sort((a, b) => {
+        const aPending = a.status === 'pending' ? 0 : 1;
+        const bPending = b.status === 'pending' ? 0 : 1;
+        return aPending - bPending;
+      });
+    },
+
+    async verifyPayment(paymentId, adminId, action, adminNote) {
+      const idNum = toPositiveInt(paymentId);
+      if (!idNum) return { ok: false };
+      const supabase = getSupabaseServerClient();
+      const pay = assertOk(
+        await supabase.from('payments').select('*').eq('id', idNum).maybeSingle(),
+        'verifyPayment:get'
+      );
+      if (!pay) return { ok: false };
+
+      const nowIso = new Date().toISOString();
+
+      if (action === 'approve') {
+        const pkg = assertOk(
+          await supabase
+            .from('advertising_packages')
+            .select('duration_days')
+            .eq('id', Number(pay.package_id))
+            .maybeSingle(),
+          'verifyPayment:pkg'
+        );
+        const days = pkg?.duration_days != null ? Number(pkg.duration_days) : 30;
+        const endsIso = new Date(Date.now() + days * 86400000).toISOString();
+
+        assertOk(
+          await supabase
+            .from('payments')
+            .update({
+              status: 'approved',
+              admin_note: adminNote || 'Havale/EFT onaylandı',
+              verified_by: String(adminId),
+              verified_at: nowIso,
+            })
+            .eq('id', idNum),
+          'verifyPayment:approvePay'
+        );
+
+        assertOk(
+          await supabase
+            .from('advertising_campaigns')
+            .update({
+              status: 'active',
+              starts_at: nowIso,
+              ends_at: endsIso,
+            })
+            .eq('id', Number(pay.campaign_id)),
+          'verifyPayment:activateCamp'
+        );
+
+        return { ok: true };
+      }
+
+      assertOk(
+        await supabase
+          .from('payments')
+          .update({
+            status: 'rejected',
+            admin_note: adminNote || 'Ödeme doğrulanamadı',
+            verified_by: String(adminId),
+            verified_at: nowIso,
+          })
+          .eq('id', idNum),
+        'verifyPayment:rejectPay'
+      );
+
+      assertOk(
+        await supabase
+          .from('advertising_campaigns')
+          .update({ status: 'rejected' })
+          .eq('id', Number(pay.campaign_id)),
+        'verifyPayment:rejectCamp'
+      );
+
+      return { ok: true };
+    },
+
+    async listUsers() {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('users')
+            .select('id, email, username, full_name, role, discord_tag, status, created_at')
+            .order('created_at', { ascending: false }),
+          'listUsers'
+        ) || [];
+      return rows.map((r) => formatUserRow(r as Record<string, unknown>));
+    },
+
+    async updateAdminUser(targetId, input) {
+      const cleanId = String(targetId).trim();
+      if (!cleanId) return null;
+      const existing = await this.findUserById(cleanId);
+      if (!existing) return null;
+
+      const supabase = getSupabaseServerClient();
+      const updated = assertOk(
+        await supabase
+          .from('users')
+          .update({
+            role: input.role ?? existing.role,
+            status: input.status ?? existing.status,
+          })
+          .eq('id', cleanId)
+          .select('id, email, username, full_name, role, discord_tag, status, created_at')
+          .single(),
+        'updateAdminUser'
+      );
+      return formatUserRow(updated as Record<string, unknown>);
+    },
+
+    async listAnnouncements() {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('announcements')
+            .select('*')
+            .order('published_at', { ascending: false }),
+          'listAnnouncements'
+        ) || [];
+      return rows.map((a) => ({
+        ...a,
+        id: Number(a.id),
+        is_active: Boolean(a.is_active),
+      }));
+    },
+
+    async createAnnouncement({ title, summary, category }) {
+      const supabase = getSupabaseServerClient();
+      const created = assertOk(
+        await supabase
+          .from('announcements')
+          .insert({
+            title,
+            summary,
+            category,
+            is_active: true,
+          })
+          .select('*')
+          .single(),
+        'createAnnouncement'
+      );
+      return {
+        ...created,
+        id: Number(created.id),
+        is_active: Boolean(created.is_active),
+      };
+    },
+
+    async deleteAnnouncement(id) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return;
+      const supabase = getSupabaseServerClient();
+      assertOk(
+        await supabase.from('announcements').delete().eq('id', idNum),
+        'deleteAnnouncement'
+      );
+    },
+
+    async listContactMessages() {
+      const supabase = getSupabaseServerClient();
+      const rows =
+        assertOk(
+          await supabase
+            .from('contact_messages')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(50),
+          'listContactMessages'
+        ) || [];
+      return rows.map((r) => ({
+        ...r,
+        id: Number(r.id),
+      }));
+    },
+  };
+}

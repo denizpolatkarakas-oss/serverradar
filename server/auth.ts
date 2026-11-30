@@ -29,12 +29,16 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export interface TokenPayload {
-  uid: number;
+  uid: string | number;
   role: 'user' | 'admin';
   exp: number;
 }
 
-export function signToken(userId: number, role: 'user' | 'admin', ttlSeconds = 60 * 60 * 24): string {
+export function signToken(
+  userId: string | number,
+  role: 'user' | 'admin',
+  ttlSeconds = 60 * 60 * 24
+): string {
   const payload: TokenPayload = {
     uid: userId,
     role,
@@ -68,7 +72,8 @@ export function verifyToken(token: string): TokenPayload | null {
 
   try {
     const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TokenPayload;
-    if (!decoded || typeof decoded.uid !== 'number' || typeof decoded.exp !== 'number') {
+    const validUid = typeof decoded?.uid === 'number' || (typeof decoded?.uid === 'string' && decoded.uid.length > 0);
+    if (!decoded || !validUid || typeof decoded.exp !== 'number') {
       return null;
     }
     if (decoded.exp < Math.floor(Date.now() / 1000)) {

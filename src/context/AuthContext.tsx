@@ -6,7 +6,7 @@ interface BootstrapStatus {
   needsAdminSetup: boolean;
   hasAdmin: boolean;
   supabaseConfigured: boolean;
-  backendMode: 'local_sqlite' | 'supabase_ready';
+  backendMode: 'local_sqlite' | 'supabase';
 }
 
 interface AuthContextValue {

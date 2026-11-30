@@ -12,6 +12,7 @@ import {
 import type {
   AdvertisingCampaign,
   Category,
+  EntityId,
   PaymentRecord,
   ServerSubmission,
   UserProfile,
@@ -32,7 +33,7 @@ export function UserDashboardPage() {
   const [loading, setLoading] = useState(true);
 
   // Submit / Edit server form state
-  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editingId, setEditingId] = useState<EntityId | null>(null);
   const [srvName, setSrvName] = useState('');
   const [srvType, setSrvType] = useState('Orta Emek');
   const [srvLevel, setSrvLevel] = useState('1-105');
@@ -671,7 +672,7 @@ export function UserDashboardPage() {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {campaigns.map((camp) => {
-                  const pay = payments.find((p) => p.campaign_id === camp.id);
+                  const pay = payments.find((p) => String(p.campaign_id) === String(camp.id));
                   return (
                     <div
                       key={camp.id}

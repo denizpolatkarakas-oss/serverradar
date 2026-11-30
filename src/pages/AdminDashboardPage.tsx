@@ -32,6 +32,7 @@ import type {
   AnalyticsOverview,
   Announcement,
   Category,
+  EntityId,
   PaymentRecord,
   PlatformStats,
   ServerItem,
@@ -66,7 +67,7 @@ export function AdminDashboardPage() {
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [contactMessages, setContactMessages] = useState<
-    Array<{ id: number; name: string; email: string; subject: string; message: string; created_at: string }>
+    Array<{ id: EntityId; name: string; email: string; subject: string; message: string; created_at: string }>
   >([]);
 
   // Server editor modal state
@@ -80,7 +81,7 @@ export function AdminDashboardPage() {
   const [editingPkg, setEditingPkg] = useState<AdvertisingPackage | null>(null);
 
   // New Banner form state
-  const [bannerPkgId, setBannerPkgId] = useState<number>(4);
+  const [bannerPkgId, setBannerPkgId] = useState<EntityId>('');
   const [bannerServerName, setBannerServerName] = useState('');
   const [bannerTitle, setBannerTitle] = useState('');
   const [bannerSubtitle, setBannerSubtitle] = useState('');
@@ -125,7 +126,7 @@ export function AdminDashboardPage() {
         apiRequest<{ announcements: Announcement[] }>('/api/admin/announcements'),
         apiRequest<{
           messages: Array<{
-            id: number;
+            id: EntityId;
             name: string;
             email: string;
             subject: string;
@@ -212,7 +213,7 @@ export function AdminDashboardPage() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleReviewSubmission = async (id: number, action: 'approve' | 'reject') => {
+  const handleReviewSubmission = async (id: EntityId, action: 'approve' | 'reject') => {
     try {
       const note =
         action === 'reject'
@@ -268,7 +269,7 @@ export function AdminDashboardPage() {
     }
   };
 
-  const handleDeleteServer = async (id: number) => {
+  const handleDeleteServer = async (id: EntityId) => {
     try {
       await apiRequest(`/api/admin/servers/${id}`, { method: 'DELETE' });
       notify('ok', 'Sunucu silindi.');
@@ -306,7 +307,7 @@ export function AdminDashboardPage() {
     }
   };
 
-  const handleDeleteCategory = async (id: number) => {
+  const handleDeleteCategory = async (id: EntityId) => {
     try {
       await apiRequest(`/api/admin/categories/${id}`, { method: 'DELETE' });
       notify('ok', 'Kategori silindi.');
@@ -357,7 +358,7 @@ export function AdminDashboardPage() {
     }
   };
 
-  const handleCampaignStatus = async (id: number, status: string) => {
+  const handleCampaignStatus = async (id: EntityId, status: string) => {
     try {
       await apiRequest(`/api/admin/campaigns/${id}`, {
         method: 'PATCH',
@@ -369,7 +370,7 @@ export function AdminDashboardPage() {
     }
   };
 
-  const handleVerifyPayment = async (id: number, action: 'approve' | 'reject') => {
+  const handleVerifyPayment = async (id: EntityId, action: 'approve' | 'reject') => {
     try {
       const res = await apiRequest<{ message: string }>(`/api/admin/payments/${id}/verify`, {
         method: 'POST',
@@ -1189,7 +1190,7 @@ export function AdminDashboardPage() {
                     </h3>
                     <select
                       value={bannerPkgId}
-                      onChange={(e) => setBannerPkgId(Number(e.target.value))}
+                      onChange={(e) => setBannerPkgId(e.target.value)}
                       className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
                     >
                       {packages.map((p) => (
@@ -1425,7 +1426,7 @@ export function AdminDashboardPage() {
                             {formatDateTimeTr(u.created_at)}
                           </td>
                           <td className="px-4 py-3 text-right space-x-2">
-                            {u.id !== user.id && (
+                            {String(u.id) !== String(user.id) && (
                               <>
                                 <button
                                   type="button"

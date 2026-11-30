@@ -1,3 +1,4 @@
+export type EntityId = string | number;
 export type UserRole = 'user' | 'admin';
 export type UserStatus = 'active' | 'suspended';
 export type ServerStatus = 'online' | 'upcoming' | 'closed';
@@ -6,7 +7,7 @@ export type CampaignStatus = 'pending_payment' | 'active' | 'paused' | 'rejected
 export type PaymentStatus = 'pending' | 'approved' | 'rejected';
 
 export interface UserProfile {
-  id: number;
+  id: EntityId;
   email: string;
   username: string;
   full_name: string;
@@ -17,7 +18,7 @@ export interface UserProfile {
 }
 
 export interface Category {
-  id: number;
+  id: EntityId;
   name: string;
   slug: string;
   description: string;
@@ -38,9 +39,9 @@ export interface ServerSocialLinks {
 }
 
 export interface ServerItem {
-  id: number;
-  owner_id: number | null;
-  category_id: number | null;
+  id: EntityId;
+  owner_id: EntityId | null;
+  category_id: EntityId | null;
   name: string;
   slug: string;
   short_description: string;
@@ -65,14 +66,14 @@ export interface ServerItem {
 }
 
 export interface ServerSubmission {
-  id: number;
-  user_id: number;
+  id: EntityId;
+  user_id: EntityId;
   username?: string;
   user_email?: string;
-  approved_server_id: number | null;
+  approved_server_id: EntityId | null;
   name: string;
   slug: string;
-  category_id: number | null;
+  category_id: EntityId | null;
   server_type: string;
   level_range: string;
   rates: ServerRates;
@@ -94,7 +95,7 @@ export interface ServerSubmission {
 }
 
 export interface AdvertisingPackage {
-  id: number;
+  id: EntityId;
   name: string;
   slug: string;
   price_tl: number;
@@ -107,13 +108,13 @@ export interface AdvertisingPackage {
 }
 
 export interface AdvertisingCampaign {
-  id: number;
-  user_id: number | null;
+  id: EntityId;
+  user_id: EntityId | null;
   username?: string;
-  package_id: number;
+  package_id: EntityId;
   package_name?: string;
   price_tl?: number;
-  server_id: number | null;
+  server_id: EntityId | null;
   server_name: string;
   placement: string;
   banner_title: string;
@@ -130,12 +131,12 @@ export interface AdvertisingCampaign {
 }
 
 export interface PaymentRecord {
-  id: number;
-  campaign_id: number;
-  user_id: number;
+  id: EntityId;
+  campaign_id: EntityId;
+  user_id: EntityId;
   username?: string;
   user_email?: string;
-  package_id: number;
+  package_id: EntityId;
   package_name?: string;
   server_name?: string;
   amount_tl: number;
@@ -150,7 +151,7 @@ export interface PaymentRecord {
 }
 
 export interface Announcement {
-  id: number;
+  id: EntityId;
   title: string;
   summary: string;
   category: string;
@@ -165,7 +166,7 @@ export interface PlatformStats {
   totalCategories: number;
   demoCount: number;
   realCount: number;
-  backendMode: 'local_sqlite' | 'supabase_ready';
+  backendMode: 'local_sqlite' | 'supabase';
   supabaseConfigured: boolean;
 }
 
@@ -198,7 +199,7 @@ export interface AnalyticsOverview {
     pageViews: number;
   }>;
   mostViewedServers: Array<{
-    id: number;
+    id: EntityId;
     name: string;
     slug: string;
     server_type: string;
@@ -207,7 +208,7 @@ export interface AnalyticsOverview {
     is_demo: boolean;
   }>;
   campaignPerformance: Array<{
-    id: number;
+    id: EntityId;
     server_name: string;
     banner_title: string;
     status: CampaignStatus;

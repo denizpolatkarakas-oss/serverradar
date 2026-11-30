@@ -2,7 +2,7 @@ import { ArrowRight, Megaphone } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, safeExternalUrl } from '../lib/api.ts';
-import type { AdvertisingCampaign } from '../types/index.ts';
+import type { AdvertisingCampaign, EntityId } from '../types/index.ts';
 import { ResilientImage } from './ResilientImage.tsx';
 
 interface AdBannerProps {
@@ -12,16 +12,16 @@ interface AdBannerProps {
 export function AdBanner({ campaign }: AdBannerProps) {
   const { navigate } = useRouter();
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const impressionTrackedRef = useRef<number | null>(null);
+  const impressionTrackedRef = useRef<EntityId | null>(null);
 
   useEffect(() => {
-    if (!campaign || impressionTrackedRef.current === campaign.id) return;
+    if (!campaign || String(impressionTrackedRef.current) === String(campaign.id)) return;
     const node = containerRef.current;
     if (!node) return;
 
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && impressionTrackedRef.current !== campaign.id) {
+        if (entries.some((e) => e.isIntersecting) && String(impressionTrackedRef.current) !== String(campaign.id)) {
           impressionTrackedRef.current = campaign.id;
           apiRequest('/api/analytics/ad-event', {
             method: 'POST',

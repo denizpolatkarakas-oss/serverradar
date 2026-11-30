@@ -3,14 +3,14 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, ARTWORK_PRESETS, formatTL } from '../lib/api.ts';
-import type { AdvertisingPackage } from '../types/index.ts';
+import type { AdvertisingPackage, EntityId } from '../types/index.ts';
 
 export function AdvertisingPage() {
   const { user } = useAuth();
   const { navigate, setSeoMeta } = useRouter();
   const [packages, setPackages] = useState<AdvertisingPackage[]>([]);
   const [loading, setLoading] = useState(true);
-  const [selectedPkgId, setSelectedPkgId] = useState<number | null>(null);
+  const [selectedPkgId, setSelectedPkgId] = useState<EntityId | null>(null);
 
   const [serverName, setServerName] = useState('');
   const [bannerTitle, setBannerTitle] = useState('');
@@ -45,7 +45,7 @@ export function AdvertisingPage() {
     }
   }, [user, senderName]);
 
-  const selectedPkg = packages.find((p) => p.id === selectedPkgId) || null;
+  const selectedPkg = packages.find((p) => String(p.id) === String(selectedPkgId)) || null;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -117,7 +117,7 @@ export function AdvertisingPage() {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
             {packages.map((pkg) => {
-              const isSelected = pkg.id === selectedPkgId;
+              const isSelected = String(pkg.id) === String(selectedPkgId);
               return (
                 <div
                   key={pkg.id}
@@ -215,7 +215,7 @@ export function AdvertisingPage() {
                   </label>
                   <select
                     value={selectedPkgId ?? ''}
-                    onChange={(e) => setSelectedPkgId(Number(e.target.value))}
+                    onChange={(e) => setSelectedPkgId(e.target.value)}
                     className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB] focus:outline-none focus:border-[#D4AF37]"
                   >
                     {packages.map((p) => (
