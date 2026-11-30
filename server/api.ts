@@ -49,12 +49,12 @@ async function readBody(c: Context<ApiAppEnv>): Promise<Record<string, unknown>>
 export function createApiApp(
   resolveContext: (c: Context) => ApiRuntimeContext
 ): Hono<ApiAppEnv> {
-  const app = new Hono<ApiAppEnv>();
+  const app = new Hono<ApiAppEnv>({ strict: false });
 
   // Track vote cooldowns in memory per visitor hash + server id
   const voteCooldowns = new Map<string, number>();
 
-  app.use('/api/*', async (c, next) => {
+  app.use('*', async (c, next) => {
     const runtime = resolveContext(c);
     c.set('runtime', runtime);
 
@@ -143,7 +143,7 @@ export function createApiApp(
       const envPasscodeSet = Boolean(runtime.adminPasscode?.trim());
       return c.json({
         ok: true,
-        backendMode: runtime.store.mode,
+        backendMode: runtime.store.mode === 'supabase' ? 'supabase' : 'sqlite',
         supabaseConfigured: runtime.supabaseConfigured,
         needsAdminSetup: adminCount === 0 && !envPasscodeSet,
       });
@@ -1273,8 +1273,8 @@ export function createApiApp(
     return c.json({ messages });
   });
 
-  // Catch-all 404 for unknown /api/* routes so they never return SPA HTML
-  app.all('/api/*', (c) => {
+  // Return JSON 404 for unmatched /api/* routes so they never fall back to SPA HTML
+  app.notFound((c) => {
     return c.json({ error: 'API uç noktası bulunamadı.' }, 404);
   });
 

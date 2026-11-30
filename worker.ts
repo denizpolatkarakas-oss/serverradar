@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import type { ExecutionContext } from 'hono';
 import { createApiApp } from './server/api.ts';
 import { createSupabaseStore } from './server/store-supabase.ts';
 import { isSupabaseConfigured, type SupabaseRuntimeEnv } from './server/supabase.ts';
@@ -47,15 +47,24 @@ const apiApp = createApiApp((c) => {
   };
 });
 
-const workerApp = new Hono<{ Bindings: WorkerEnv }>();
+export default {
+  async fetch(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const normalizedPath = url.pathname.replace(/\/{2,}/g, '/');
 
-workerApp.route('/', apiApp);
+    if (normalizedPath === '/api' || normalizedPath.startsWith('/api/')) {
+      if (normalizedPath !== url.pathname) {
+        url.pathname = normalizedPath;
+        const normalizedRequest = new Request(url.toString(), request);
+        return apiApp.fetch(normalizedRequest, env, ctx);
+      }
+      return apiApp.fetch(request, env, ctx);
+    }
 
-workerApp.all('*', async (c) => {
-  if (c.env?.ASSETS) {
-    return await c.env.ASSETS.fetch(c.req.raw);
-  }
-  return c.text('Statik varlık bağlamı (ASSETS) yapılandırılmamış.', 500);
-});
+    if (env?.ASSETS) {
+      return await env.ASSETS.fetch(request);
+    }
 
-export default workerApp;
+    return new Response('Statik varlık bağlamı (ASSETS) yapılandırılmamış.', { status: 500 });
+  },
+};
