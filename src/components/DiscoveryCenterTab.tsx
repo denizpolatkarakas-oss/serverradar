@@ -1,0 +1,1934 @@
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Compass,
+  ExternalLink,
+  Eye,
+  FileText,
+  Globe,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings,
+  ShieldAlert,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useRouter } from '../context/RouterContext.tsx';
+import { apiRequest, formatDateTimeTr } from '../lib/api.ts';
+import type {
+  DiscoveryCandidate,
+  DiscoveryCandidateStatus,
+  DiscoveryOverviewStats,
+  DiscoveryScan,
+  DiscoveryScanLog,
+  DiscoverySettings,
+  DiscoverySource,
+  DiscoverySourceType,
+} from '../types/index.ts';
+
+type SubTab =
+  | 'overview'
+  | 'new'
+  | 'pending_approval'
+  | 'published'
+  | 'rejected'
+  | 'sources'
+  | 'scans';
+
+const SERVER_TAG_OPTIONS = [
+  'Emek',
+  'Orta Emek',
+  'Farm',
+  'PvP',
+  'PvM',
+  'Kolay',
+  'Zor',
+  'Global',
+  'Diğer',
+];
+
+const SOURCE_TYPE_LABELS: Record<DiscoverySourceType, string> = {
+  listing_site: 'Listeleme Sitesi',
+  forum: 'Forum',
+  rss: 'RSS / Atom',
+  sitemap: 'Sitemap XML',
+  announcement: 'Duyuru Sayfası',
+  blog: 'Blog',
+  discord_directory: 'Discord Tanıtım',
+  search_discovery: 'Arama Keşfi',
+};
+
+function getVerificationLabel(status: DiscoveryCandidate['verification_status']): {
+  text: string;
+  cls: string;
+} {
+  switch (status) {
+    case 'verified':
+      return { text: 'Doğrulandı', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' };
+    case 'partial':
+      return { text: 'Kısmi Doğrulandı', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' };
+    case 'conflicted':
+      return { text: 'Çelişkili Veri', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' };
+    default:
+      return { text: 'Doğrulanmadı', cls: 'bg-white/[0.06] text-[#9A958C] border-white/[0.12]' };
+  }
+}
+
+function getScanStatusBadge(status: DiscoveryScan['status']): { text: string; cls: string } {
+  switch (status) {
+    case 'completed':
+      return { text: 'Tamamlandı', cls: 'bg-emerald-500/15 text-emerald-300' };
+    case 'running':
+      return { text: 'Çalışıyor', cls: 'bg-[#D4AF37]/20 text-[#E8C966]' };
+    case 'paused':
+      return { text: 'Duraklatıldı / Kuyrukta', cls: 'bg-amber-500/15 text-amber-300' };
+    case 'failed':
+      return { text: 'Hata Aldı', cls: 'bg-rose-500/15 text-rose-300' };
+    default:
+      return { text: 'Sırada', cls: 'bg-white/[0.08] text-[#9A958C]' };
+  }
+}
+
+interface DiscoveryCenterTabProps {
+  onPublishedServer?: () => Promise<void> | void;
+  onBadgeCountChange?: (count: number) => void;
+}
+
+export function DiscoveryCenterTab({
+  onPublishedServer,
+  onBadgeCountChange,
+}: DiscoveryCenterTabProps) {
+  const { navigate } = useRouter();
+  const [subTab, setSubTab] = useState<SubTab>('overview');
+  const [loading, setLoading] = useState(true);
+  const [schemaReady, setSchemaReady] = useState(true);
+  const [schemaDiagnostic, setSchemaDiagnostic] = useState<string | null>(null);
+  const [bannerMsg, setBannerMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [overview, setOverview] = useState<DiscoveryOverviewStats | null>(null);
+  const [settings, setSettings] = useState<DiscoverySettings | null>(null);
+  const [candidates, setCandidates] = useState<DiscoveryCandidate[]>([]);
+  const [sources, setSources] = useState<DiscoverySource[]>([]);
+  const [scans, setScans] = useState<DiscoveryScan[]>([]);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [minConfidenceFilter, setMinConfidenceFilter] = useState(0);
+
+  // Active scan loop state
+  const [scanBusy, setScanBusy] = useState(false);
+  const [activeScan, setActiveScan] = useState<DiscoveryScan | null>(null);
+
+  // Candidate detail modal
+  const [selectedCandidate, setSelectedCandidate] = useState<DiscoveryCandidate | null>(null);
+  const [editForm, setEditForm] = useState<Partial<DiscoveryCandidate>>({});
+  const [savingCandidate, setSavingCandidate] = useState(false);
+  const [recheckingId, setRecheckingId] = useState<number | null>(null);
+
+  // Inline Reject modal
+  const [rejectTarget, setRejectTarget] = useState<DiscoveryCandidate | null>(null);
+  const [rejectReason, setRejectReason] = useState('Doğrulanamayan veya eksik Metin2 sunucu verisi.');
+
+  // Add/Edit Source form
+  const [newSourceName, setNewSourceName] = useState('');
+  const [newSourceUrl, setNewSourceUrl] = useState('');
+  const [newSourceType, setNewSourceType] = useState<DiscoverySourceType>('listing_site');
+  const [newSourceReliability, setNewSourceReliability] = useState(75);
+  const [newSourceNotes, setNewSourceNotes] = useState('');
+  const [editingSource, setEditingSource] = useState<DiscoverySource | null>(null);
+
+  // Scan logs drawer
+  const [selectedScanForLogs, setSelectedScanForLogs] = useState<DiscoveryScan | null>(null);
+  const [scanLogs, setScanLogs] = useState<DiscoveryScanLog[]>([]);
+  const [logsLoading, setLogsLoading] = useState(false);
+
+  // Settings form state
+  const [settingsDraft, setSettingsDraft] = useState<Partial<DiscoverySettings>>({});
+  const [searchPatternsText, setSearchPatternsText] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  const loadDiscoveryData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const ov = await apiRequest<{
+        schemaReady: boolean;
+        diagnostic?: string;
+        stats: DiscoveryOverviewStats | null;
+        settings: DiscoverySettings | null;
+      }>('/api/admin/discovery/overview');
+
+      if (!ov.schemaReady) {
+        setSchemaReady(false);
+        setSchemaDiagnostic(
+          ov.diagnostic ||
+            'Keşif tabloları henüz veritabanında oluşturulmamış. Lütfen supabase/migration_discovery.sql dosyasını Supabase SQL Editor içinde çalıştırın.'
+        );
+        setLoading(false);
+        return;
+      }
+
+      setSchemaReady(true);
+      setSchemaDiagnostic(null);
+      setOverview(ov.stats);
+      setSettings(ov.settings);
+      if (ov.settings) {
+        setSettingsDraft(ov.settings);
+        setSearchPatternsText((ov.settings.search_patterns || []).join('\n'));
+      }
+
+      if (ov.stats && onBadgeCountChange) {
+        onBadgeCountChange(
+          ov.stats.newCount + ov.stats.pendingApprovalCount + ov.stats.pendingSourcesCount
+        );
+      }
+
+      const [candRes, srcRes, scanRes] = await Promise.all([
+        apiRequest<{ candidates: DiscoveryCandidate[] }>('/api/admin/discovery/candidates?status=all&limit=200'),
+        apiRequest<{ sources: DiscoverySource[] }>('/api/admin/discovery/sources'),
+        apiRequest<{ scans: DiscoveryScan[] }>('/api/admin/discovery/scans'),
+      ]);
+
+      setCandidates(candRes.candidates);
+      setSources(srcRes.sources);
+      setScans(scanRes.scans);
+
+      const runningOrPaused =
+        scanRes.scans.find((s) => s.status === 'running' || (s.status === 'paused' && s.cursor_state?.queue?.length > 0)) ||
+        null;
+      setActiveScan(runningOrPaused);
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Keşif verileri yüklenemedi.',
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, [onBadgeCountChange]);
+
+  useEffect(() => {
+    loadDiscoveryData();
+  }, [loadDiscoveryData]);
+
+  const runChunkLoop = async (initialScan: DiscoveryScan, autoContinue = true) => {
+    let current = initialScan;
+    setActiveScan(current);
+    let safetySteps = 0;
+
+    while (
+      autoContinue &&
+      current.status === 'paused' &&
+      (current.cursor_state?.queue?.length || 0) > 0 &&
+      safetySteps < 15
+    ) {
+      safetySteps += 1;
+      const stepRes = await apiRequest<{ scan: DiscoveryScan; message: string }>(
+        `/api/admin/discovery/scans/${current.id}/step`,
+        { method: 'POST' }
+      );
+      current = stepRes.scan;
+      setActiveScan(current);
+    }
+    return current;
+  };
+
+  const handleStartScan = async (
+    scanType: 'manual' | 'source' | 'retry_failed' | 'search' | 'resume',
+    targetSourceId?: number,
+    resumeScanId?: number
+  ) => {
+    setScanBusy(true);
+    setBannerMsg(null);
+    try {
+      const res = await apiRequest<{ scan: DiscoveryScan; message: string }>(
+        '/api/admin/discovery/scans',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            scan_type: scanType,
+            target_source_id: targetSourceId,
+            resume_scan_id: resumeScanId,
+          }),
+        }
+      );
+
+      const finalScan = await runChunkLoop(res.scan, true);
+      setBannerMsg({
+        type: finalScan.status === 'failed' ? 'err' : 'ok',
+        text: finalScan.summary || res.message,
+      });
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Tarama çalıştırılamadı.',
+      });
+      await loadDiscoveryData();
+    } finally {
+      setScanBusy(false);
+    }
+  };
+
+  const handleTriggerCronTest = async () => {
+    setScanBusy(true);
+    setBannerMsg(null);
+    try {
+      const res = await apiRequest<{ skipped?: boolean; reason?: string; scan?: DiscoveryScan }>(
+        '/api/admin/discovery/cron/trigger',
+        { method: 'POST' }
+      );
+      if (res.skipped) {
+        setBannerMsg({ type: 'err', text: res.reason || 'Cron taraması atlandı.' });
+      } else if (res.scan) {
+        const finalScan = await runChunkLoop(res.scan, true);
+        setBannerMsg({
+          type: 'ok',
+          text: finalScan.summary || 'Otomatik tarama görevi tamamlandı.',
+        });
+      }
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Cron tetiklenemedi.',
+      });
+    } finally {
+      setScanBusy(false);
+    }
+  };
+
+  const handleMarkNotificationRead = async () => {
+    try {
+      await apiRequest('/api/admin/discovery/notifications/read', { method: 'POST' });
+      await loadDiscoveryData();
+    } catch {
+      // ignore
+    }
+  };
+
+  const openCandidateModal = (cand: DiscoveryCandidate) => {
+    setSelectedCandidate(cand);
+    setEditForm({
+      server_name: cand.server_name,
+      website_url: cand.website_url || '',
+      discord_url: cand.discord_url || '',
+      opening_date: cand.opening_date || '',
+      opening_time: cand.opening_time || '',
+      max_level: cand.max_level || '',
+      server_tags: [...cand.server_tags],
+      server_type: cand.server_type || cand.server_tags[0] || 'Emek',
+      description: cand.description || '',
+      logo_url: cand.logo_url || '',
+    });
+  };
+
+  const handleRecheckCandidate = async (candidateId: number) => {
+    setRecheckingId(candidateId);
+    try {
+      const res = await apiRequest<{ candidate: DiscoveryCandidate; notes: string }>(
+        `/api/admin/discovery/candidates/${candidateId}/recheck`,
+        { method: 'POST' }
+      );
+      setBannerMsg({ type: 'ok', text: res.notes });
+      if (selectedCandidate?.id === candidateId) {
+        openCandidateModal(res.candidate);
+      }
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Yeniden doğrulama başarısız.',
+      });
+    } finally {
+      setRecheckingId(null);
+    }
+  };
+
+  const handleSaveCandidateDraft = async (moveToPending = false) => {
+    if (!selectedCandidate) return;
+    setSavingCandidate(true);
+    try {
+      const res = await apiRequest<{ candidate: DiscoveryCandidate }>(
+        `/api/admin/discovery/candidates/${selectedCandidate.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            ...editForm,
+            status: moveToPending ? 'pending_approval' : selectedCandidate.status,
+            clear_conflicts: true,
+          }),
+        }
+      );
+      setBannerMsg({
+        type: 'ok',
+        text: moveToPending
+          ? 'Aday bilgileri güncellendi ve Onay Bekleyenler listesine alındı.'
+          : 'Aday bilgileri kaydedildi.',
+      });
+      setSelectedCandidate(res.candidate);
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Aday kaydedilemedi.',
+      });
+    } finally {
+      setSavingCandidate(false);
+    }
+  };
+
+  const handleApproveAndPublish = async (cand: DiscoveryCandidate, useModalForm = false) => {
+    setSavingCandidate(true);
+    try {
+      const payload = useModalForm ? editForm : {};
+      const res = await apiRequest<{ message: string; serverId: number; slug: string }>(
+        `/api/admin/discovery/candidates/${cand.id}/approve`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      );
+      setBannerMsg({ type: 'ok', text: res.message });
+      setSelectedCandidate(null);
+      await loadDiscoveryData();
+      if (onPublishedServer) await onPublishedServer();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Sunucu yayına alınamadı.',
+      });
+    } finally {
+      setSavingCandidate(false);
+    }
+  };
+
+  const handleConfirmReject = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!rejectTarget) return;
+    setSavingCandidate(true);
+    try {
+      const res = await apiRequest<{ message: string }>(
+        `/api/admin/discovery/candidates/${rejectTarget.id}/reject`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: rejectReason }),
+        }
+      );
+      setBannerMsg({ type: 'ok', text: res.message });
+      setRejectTarget(null);
+      setSelectedCandidate(null);
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Reddetme işlemi başarısız.',
+      });
+    } finally {
+      setSavingCandidate(false);
+    }
+  };
+
+  const handleAddSource = async (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiRequest('/api/admin/discovery/sources', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newSourceName,
+          base_url: newSourceUrl,
+          source_type: newSourceType,
+          reliability_score: newSourceReliability,
+          notes: newSourceNotes || null,
+        }),
+      });
+      setNewSourceName('');
+      setNewSourceUrl('');
+      setNewSourceNotes('');
+      setBannerMsg({ type: 'ok', text: 'Yeni keşif kaynağı eklendi.' });
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Kaynak eklenemedi.',
+      });
+    }
+  };
+
+  const handleSaveEditedSource = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingSource) return;
+    try {
+      await apiRequest(`/api/admin/discovery/sources/${editingSource.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(editingSource),
+      });
+      setEditingSource(null);
+      setBannerMsg({ type: 'ok', text: 'Kaynak ayarları güncellendi.' });
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Kaynak güncellenemedi.',
+      });
+    }
+  };
+
+  const handleUpdateSourceStatus = async (
+    src: DiscoverySource,
+    patch: Partial<DiscoverySource>
+  ) => {
+    try {
+      await apiRequest(`/api/admin/discovery/sources/${src.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Kaynak güncellenemedi.',
+      });
+    }
+  };
+
+  const handleDeleteSource = async (src: DiscoverySource) => {
+    try {
+      const res = await apiRequest<{ message?: string }>(`/api/admin/discovery/sources/${src.id}`, {
+        method: 'DELETE',
+      });
+      setBannerMsg({
+        type: 'ok',
+        text: res.message || 'Kaynak kaldırıldı; mevcut aday kayıtları korundu.',
+      });
+      await loadDiscoveryData();
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Kaynak silinemedi.',
+      });
+    }
+  };
+
+  const handleOpenScanLogs = async (scan: DiscoveryScan) => {
+    setSelectedScanForLogs(scan);
+    setLogsLoading(true);
+    try {
+      const res = await apiRequest<{ logs: DiscoveryScanLog[] }>(
+        `/api/admin/discovery/scans/${scan.id}/logs`
+      );
+      setScanLogs(res.logs);
+    } catch {
+      setScanLogs([]);
+    } finally {
+      setLogsLoading(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingSettings(true);
+    try {
+      const patterns = searchPatternsText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const res = await apiRequest<{ settings: DiscoverySettings }>(
+        '/api/admin/discovery/settings',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            ...settingsDraft,
+            search_patterns: patterns,
+          }),
+        }
+      );
+      setSettings(res.settings);
+      setBannerMsg({ type: 'ok', text: 'Tarama ve zamanlama (Cron) ayarları kaydedildi.' });
+    } catch (err) {
+      setBannerMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Ayarlar kaydedilemedi.',
+      });
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  if (loading && !overview && schemaReady) {
+    return (
+      <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-8 text-center text-sm text-[#9A958C]">
+        Sunucu Keşif Merkezi yükleniyor...
+      </div>
+    );
+  }
+
+  if (!schemaReady) {
+    return (
+      <div className="rounded-xl bg-[#101218] border border-amber-500/30 p-6 space-y-4">
+        <div className="flex items-start gap-3">
+          <ShieldAlert className="w-6 h-6 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-2">
+            <h2 className="font-display text-lg font-bold text-[#F5F2EB]">
+              Keşif Altyapısı Veritabanı Kurulumu Bekleniyor
+            </h2>
+            <p className="text-sm text-[#C8C3BA] leading-relaxed">{schemaDiagnostic}</p>
+            <p className="text-xs text-[#9A958C]">
+              Projedeki <code className="text-[#E8C966]">supabase/migration_discovery.sql</code> dosyasını
+              Supabase SQL Editor üzerinde çalıştırdıktan sonra aşağıdaki buton ile bağlantıyı yeniden
+              kontrol edebilirsiniz.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={loadDiscoveryData}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>Bağlantıyı Yeniden Kontrol Et</span>
+        </button>
+      </div>
+    );
+  }
+
+  const filterCandidatesByStatus = (status: DiscoveryCandidateStatus) => {
+    const q = searchQuery.trim().toLowerCase();
+    return candidates.filter((c) => {
+      if (c.status !== status) return false;
+      if (c.confidence_score < minConfidenceFilter) return false;
+      if (!q) return true;
+      return (
+        c.server_name.toLowerCase().includes(q) ||
+        (c.canonical_domain || '').toLowerCase().includes(q) ||
+        (c.server_tags || []).some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  };
+
+  const pendingSources = sources.filter((s) => s.approval_status === 'pending');
+  const approvedSources = sources.filter((s) => s.approval_status !== 'pending');
+
+  const subTabs: Array<{ id: SubTab; label: string; count?: number }> = [
+    { id: 'overview', label: 'Genel Bakış' },
+    { id: 'new', label: 'Yeni Bulunanlar', count: overview?.newCount },
+    { id: 'pending_approval', label: 'Onay Bekleyenler', count: overview?.pendingApprovalCount },
+    { id: 'published', label: 'Yayınlananlar', count: overview?.publishedCount },
+    { id: 'rejected', label: 'Reddedilenler', count: overview?.rejectedCount },
+    { id: 'sources', label: 'Kaynaklar', count: pendingSources.length },
+    { id: 'scans', label: 'Tarama Geçmişi & Cron' },
+  ];
+
+  const renderCandidateTable = (items: DiscoveryCandidate[], statusTab: DiscoveryCandidateStatus) => (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative flex-1 min-w-[220px] max-w-md">
+          <Search className="w-4 h-4 text-[#9A958C] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Sunucu adı, domain veya tür ara..."
+            className="w-full pl-9 pr-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB] placeholder:text-[#6E6A63]"
+          />
+        </div>
+        <div className="flex items-center gap-2 text-xs text-[#9A958C]">
+          <span>Min. Güven:</span>
+          <select
+            value={minConfidenceFilter}
+            onChange={(e) => setMinConfidenceFilter(Number(e.target.value))}
+            className="px-2.5 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB]"
+          >
+            <option value={0}>Tümü (0+)</option>
+            <option value={40}>40+</option>
+            <option value={65}>65+</option>
+            <option value={80}>80+</option>
+          </select>
+        </div>
+      </div>
+
+      {items.length === 0 ? (
+        <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-8 text-center text-sm text-[#9A958C]">
+          Bu kategoride listelenecek sunucu adayı bulunmuyor.
+        </div>
+      ) : (
+        <div className="rounded-xl bg-[#101218] border border-white/[0.08] overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-white/[0.08] text-[11px] uppercase tracking-wider text-[#9A958C]">
+                <th className="py-3 px-4">Sunucu & Alan Adı</th>
+                <th className="py-3 px-3">Tür / Seviye</th>
+                <th className="py-3 px-3">Açılış</th>
+                <th className="py-3 px-3">Güven / Doğrulama</th>
+                <th className="py-3 px-3">Kaynak</th>
+                <th className="py-3 px-4 text-right">İşlemler</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/[0.06] text-xs">
+              {items.map((cand) => {
+                const verBadge = getVerificationLabel(cand.verification_status);
+                return (
+                  <tr key={cand.id} className="hover:bg-white/[0.02]">
+                    <td className="py-3 px-4 align-top">
+                      <div className="font-semibold text-[#F5F2EB] flex items-center gap-2">
+                        <span>{cand.server_name}</span>
+                        {cand.conflicts.length > 0 && (
+                          <span
+                            title="Kaynaklar arasında çelişkili veri tespit edildi"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px]"
+                          >
+                            <AlertTriangle className="w-3 h-3" />
+                            Çelişki
+                          </span>
+                        )}
+                        {cand.duplicate_warnings.length > 0 && (
+                          <span
+                            title="Benzer/mükerrer aday uyarısı"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px]"
+                          >
+                            Benzerlik
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-[#9A958C] mt-0.5 flex flex-wrap items-center gap-2">
+                        {cand.website_url ? (
+                          <a
+                            href={cand.website_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-[#E8C966] hover:underline inline-flex items-center gap-1"
+                          >
+                            <span>{cand.canonical_domain || cand.website_url}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          <span>Resmi web sitesi henüz çıkarılamadı</span>
+                        )}
+                        {cand.discord_url && (
+                          <a
+                            href={cand.discord_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-indigo-300 hover:underline"
+                          >
+                            Discord
+                          </a>
+                        )}
+                      </div>
+                      {cand.status === 'rejected' && cand.rejection_reason && (
+                        <div className="text-[11px] text-rose-300 mt-1">
+                          Red nedeni: {cand.rejection_reason} (Tekrar görülme: {cand.rejected_count})
+                        </div>
+                      )}
+                    </td>
+
+                    <td className="py-3 px-3 align-top">
+                      <div className="text-[#E8E6E1] font-medium">
+                        {cand.server_tags.join(', ') || cand.server_type || 'Belirtilmedi'}
+                      </div>
+                      <div className="text-[11px] text-[#9A958C] mt-0.5 font-mono-tabular">
+                        {cand.max_level || 'Seviye belirtilmedi'}
+                      </div>
+                    </td>
+
+                    <td className="py-3 px-3 align-top font-mono-tabular">
+                      <div className="text-[#E8E6E1]">{cand.opening_date || 'Belirsiz'}</div>
+                      {cand.opening_time && (
+                        <div className="text-[11px] text-[#9A958C]">Saat {cand.opening_time}</div>
+                      )}
+                    </td>
+
+                    <td className="py-3 px-3 align-top">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-tabular font-bold text-[#E8C966]">
+                          %{cand.confidence_score}
+                        </span>
+                        <span className={`px-1.5 py-0.5 rounded border text-[10px] ${verBadge.cls}`}>
+                          {verBadge.text}
+                        </span>
+                      </div>
+                      {cand.missing_fields.length > 0 && (
+                        <div className="text-[10px] text-[#9A958C] mt-1">
+                          Eksik: {cand.missing_fields.slice(0, 3).join(', ')}
+                          {cand.missing_fields.length > 3 ? '...' : ''}
+                        </div>
+                      )}
+                    </td>
+
+                    <td className="py-3 px-3 align-top">
+                      <div className="font-mono-tabular text-[#E8E6E1]">
+                        {cand.source_count} kaynak
+                      </div>
+                      <div className="text-[10px] text-[#9A958C] mt-0.5">
+                        {formatDateTimeTr(cand.last_seen_at)}
+                      </div>
+                    </td>
+
+                    <td className="py-3 px-4 align-top text-right">
+                      <div className="inline-flex flex-wrap justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openCandidateModal(cand)}
+                          className="px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.1] text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer"
+                        >
+                          İncele / Düzenle
+                        </button>
+                        <button
+                          type="button"
+                          disabled={recheckingId === cand.id}
+                          onClick={() => handleRecheckCandidate(cand.id)}
+                          title="Kaynak sayfasını ve web sitesi erişimini yeniden araştır"
+                          className="p-1.5 rounded bg-[#161A24] border border-white/[0.1] text-[#9A958C] hover:text-white cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${recheckingId === cand.id ? 'animate-spin' : ''}`} />
+                        </button>
+                        {(statusTab === 'new' || statusTab === 'pending_approval') && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={savingCandidate}
+                              onClick={() => handleApproveAndPublish(cand, false)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Yayınla</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRejectTarget(cand)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 hover:bg-rose-500/25 cursor-pointer"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span>Reddet</span>
+                            </button>
+                          </>
+                        )}
+                        {statusTab === 'published' && cand.published_server_slug && (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/sunucu/${cand.published_server_slug}`)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#D4AF37]/15 border border-[#D4AF37]/30 text-[#E8C966] cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Sayfayı Aç</span>
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* Status Banner */}
+      {bannerMsg && (
+        <div
+          className={`rounded-xl px-4 py-3 text-xs border flex items-center justify-between gap-3 ${
+            bannerMsg.type === 'ok'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+          }`}
+        >
+          <span>{bannerMsg.text}</span>
+          <button type="button" onClick={() => setBannerMsg(null)} className="cursor-pointer opacity-70 hover:opacity-100">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Unread Scan Notification */}
+      {overview?.unreadScanNotification && (
+        <div className="rounded-xl bg-[#D4AF37]/10 border border-[#D4AF37]/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-[#F5F2EB]">
+            <Compass className="w-4 h-4 text-[#E8C966] shrink-0" />
+            <span>
+              <strong>Tarama Bildirimi:</strong>{' '}
+              {overview.unreadScanNotification.summary ||
+                `Son taramada ${overview.unreadScanNotification.candidates_found} yeni sunucu adayı keşfedildi.`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSubTab('new');
+                handleMarkNotificationRead();
+              }}
+              className="px-3 py-1.5 rounded bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+            >
+              Yeni Adayları İncele
+            </button>
+            <button
+              type="button"
+              onClick={handleMarkNotificationRead}
+              className="px-2.5 py-1.5 rounded bg-white/[0.06] text-xs text-[#C8C3BA] cursor-pointer"
+            >
+              Okundu
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Active / Paused Chunked Scan Bar */}
+      {(scanBusy || activeScan) && (
+        <div className="rounded-xl bg-[#101218] border border-[#D4AF37]/30 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-xs font-semibold text-[#E8C966] flex items-center gap-2">
+              <RefreshCw className={`w-3.5 h-3.5 ${scanBusy ? 'animate-spin' : ''}`} />
+              <span>
+                {scanBusy
+                  ? 'Gerçek internet kaynakları taranıyor...'
+                  : `Duraklatılmış Tarama (#${activeScan?.id})`}
+              </span>
+            </div>
+            {activeScan && (
+              <div className="text-xs text-[#9A958C] font-mono-tabular">
+                {activeScan.pages_checked} sayfa işlendi • {activeScan.candidates_found} yeni aday •{' '}
+                {activeScan.cursor_state?.queue?.length || 0} sayfa kuyrukta bekliyor
+              </div>
+            )}
+          </div>
+          {!scanBusy && activeScan && activeScan.status === 'paused' && (
+            <button
+              type="button"
+              onClick={() => handleStartScan('resume', undefined, activeScan.id)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Taramayı Sürdür</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Sub-tabs */}
+      <div className="flex flex-wrap gap-1.5 border-b border-white/[0.08] pb-3">
+        {subTabs.map((t) => {
+          const active = subTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubTab(t.id)}
+              className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                active
+                  ? 'bg-[#D4AF37] text-[#08090D] font-semibold'
+                  : 'bg-[#101218] border border-white/[0.08] text-[#B8B2A6] hover:text-white'
+              }`}
+            >
+              <span>{t.label}</span>
+              {t.count !== undefined && t.count > 0 && (
+                <span
+                  className={`font-mono-tabular text-[11px] px-1.5 py-0.5 rounded ${
+                    active ? 'bg-[#08090D]/20 text-[#08090D]' : 'bg-white/[0.08] text-[#E8C966]'
+                  }`}
+                >
+                  {t.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB 1: OVERVIEW */}
+      {subTab === 'overview' && overview && (
+        <div className="space-y-6">
+          <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="font-display text-lg font-bold text-[#F5F2EB]">
+                Otonom Metin2 Sunucu Keşif Motoru
+              </h2>
+              <p className="text-xs text-[#9A958C]">
+                Onaylı kaynakları, RSS akışlarını ve sitemap dosyalarını robots.txt kurallarına uyarak
+                tarar. Hiçbir sunucu yönetici onayı olmadan yayına alınmaz.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={scanBusy}
+                onClick={() => handleStartScan('manual')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold hover:bg-[#E8C966] cursor-pointer disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Hemen Tarama Başlat</span>
+              </button>
+              <button
+                type="button"
+                disabled={scanBusy}
+                onClick={() => handleStartScan('search')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer disabled:opacity-50"
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span>Arama Desenlerini Tara</span>
+              </button>
+              <button
+                type="button"
+                disabled={scanBusy || overview.errorSourcesCount === 0}
+                onClick={() => handleStartScan('retry_failed')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer disabled:opacity-40"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Hatalı Kaynakları Yenile ({overview.errorSourcesCount})</span>
+              </button>
+            </div>
+          </div>
+
+          {/* KPI Grid */}
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4">
+              <div className="text-[11px] text-[#9A958C]">Bugün Bulunan</div>
+              <div className="font-mono-tabular text-2xl font-bold text-[#E8C966] mt-1">
+                {overview.todayFound}
+              </div>
+              <div className="text-[11px] text-[#6E6A63] mt-1">Son 7 gün: {overview.weekFound}</div>
+            </div>
+            <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4">
+              <div className="text-[11px] text-[#9A958C]">Yeni Adaylar</div>
+              <div className="font-mono-tabular text-2xl font-bold text-[#F5F2EB] mt-1">
+                {overview.newCount}
+              </div>
+              <div className="text-[11px] text-[#6E6A63] mt-1">İnceleme bekliyor</div>
+            </div>
+            <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4">
+              <div className="text-[11px] text-[#9A958C]">Onay Bekleyen</div>
+              <div className="font-mono-tabular text-2xl font-bold text-sky-300 mt-1">
+                {overview.pendingApprovalCount}
+              </div>
+              <div className="text-[11px] text-[#6E6A63] mt-1">Düzenlenmiş adaylar</div>
+            </div>
+            <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4">
+              <div className="text-[11px] text-[#9A958C]">Yayına Alınan</div>
+              <div className="font-mono-tabular text-2xl font-bold text-emerald-300 mt-1">
+                {overview.publishedCount}
+              </div>
+              <div className="text-[11px] text-[#6E6A63] mt-1">Reddedilen: {overview.rejectedCount}</div>
+            </div>
+            <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4">
+              <div className="text-[11px] text-[#9A958C]">Aktif Kaynak</div>
+              <div className="font-mono-tabular text-2xl font-bold text-[#F5F2EB] mt-1">
+                {overview.activeSourcesCount}
+              </div>
+              <div className="text-[11px] text-[#6E6A63] mt-1">
+                Onay bekleyen: {overview.pendingSourcesCount}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4">
+              <div className="text-[11px] text-[#9A958C]">Günlük Cron</div>
+              <div className="text-sm font-semibold text-[#F5F2EB] mt-2">
+                {settings?.cron_enabled ? 'Aktif (06:00 TRT)' : 'Devre Dışı'}
+              </div>
+              <div className="text-[11px] text-[#6E6A63] font-mono-tabular mt-1">
+                {settings?.cron_schedule || '0 3 * * *'}
+              </div>
+            </div>
+          </div>
+
+          {/* Last Scan Summary Card */}
+          {overview.lastScan && (
+            <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#F5F2EB]">
+                  <Clock className="w-4 h-4 text-[#E8C966]" />
+                  <span>Son Tarama Özeti (#{overview.lastScan.id})</span>
+                  <span className={`px-2 py-0.5 rounded text-[11px] ${getScanStatusBadge(overview.lastScan.status).cls}`}>
+                    {getScanStatusBadge(overview.lastScan.status).text}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleOpenScanLogs(overview.lastScan!)}
+                  className="text-xs text-[#E8C966] hover:underline cursor-pointer"
+                >
+                  Log Kayıtlarını Gör
+                </button>
+              </div>
+              <p className="text-xs text-[#C8C3BA]">{overview.lastScan.summary || 'Özet yok.'}</p>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-1 text-xs font-mono-tabular text-[#9A958C]">
+                <div>Kaynak: {overview.lastScan.sources_checked}</div>
+                <div>Sayfa: {overview.lastScan.pages_checked}</div>
+                <div>Yeni Aday: {overview.lastScan.candidates_found}</div>
+                <div>Mükerrer/Atlanan: {overview.lastScan.duplicates_skipped}</div>
+                <div>Hata: {overview.lastScan.errors_count}</div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* CANDIDATE LIST TABS */}
+      {subTab === 'new' && renderCandidateTable(filterCandidatesByStatus('new'), 'new')}
+      {subTab === 'pending_approval' &&
+        renderCandidateTable(filterCandidatesByStatus('pending_approval'), 'pending_approval')}
+      {subTab === 'published' && renderCandidateTable(filterCandidatesByStatus('published'), 'published')}
+      {subTab === 'rejected' && renderCandidateTable(filterCandidatesByStatus('rejected'), 'rejected')}
+
+      {/* TAB 6: SOURCES MANAGEMENT */}
+      {subTab === 'sources' && (
+        <div className="space-y-6">
+          {/* Pending Discovered Sources Queue */}
+          {pendingSources.length > 0 && (
+            <div className="rounded-xl bg-[#101218] border border-amber-500/30 p-5 space-y-3">
+              <h3 className="font-display text-sm font-bold text-amber-300">
+                Keşfedilen Yeni Kaynaklar — Yönetici Onayı Bekliyor ({pendingSources.length})
+              </h3>
+              <div className="divide-y divide-white/[0.06]">
+                {pendingSources.map((src) => (
+                  <div key={src.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-semibold text-[#F5F2EB]">{src.name}</div>
+                      <div className="text-[#E8C966] break-all">{src.base_url}</div>
+                      {src.discovered_from_url && (
+                        <div className="text-[11px] text-[#9A958C]">
+                          Bulunduğu sayfa: {src.discovered_from_url}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateSourceStatus(src, {
+                            approval_status: 'approved',
+                            is_active: true,
+                          })
+                        }
+                        className="px-3 py-1.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 cursor-pointer"
+                      >
+                        Onayla ve Aktifleştir
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateSourceStatus(src, {
+                            approval_status: 'rejected',
+                            is_active: false,
+                          })
+                        }
+                        className="px-3 py-1.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 cursor-pointer"
+                      >
+                        Reddet
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Add New Source Form */}
+          <form
+            onSubmit={handleAddSource}
+            className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-4"
+          >
+            <h3 className="font-display text-sm font-bold text-[#F5F2EB] flex items-center gap-2">
+              <Plus className="w-4 h-4 text-[#E8C966]" />
+              <span>Yeni Keşif Kaynağı Ekle</span>
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+              <input
+                type="text"
+                required
+                value={newSourceName}
+                onChange={(e) => setNewSourceName(e.target.value)}
+                placeholder="Kaynak Adı (örn. Metin2List)"
+                className="px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB]"
+              />
+              <input
+                type="url"
+                required
+                value={newSourceUrl}
+                onChange={(e) => setNewSourceUrl(e.target.value)}
+                placeholder="https://ornek-site.com/..."
+                className="md:col-span-2 px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB]"
+              />
+              <select
+                value={newSourceType}
+                onChange={(e) => setNewSourceType(e.target.value as DiscoverySourceType)}
+                className="px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB]"
+              >
+                {Object.entries(SOURCE_TYPE_LABELS).map(([k, label]) => (
+                  <option key={k} value={k}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-center">
+              <div className="flex items-center gap-2 text-xs text-[#9A958C]">
+                <span>Güvenilirlik (10-100):</span>
+                <input
+                  type="number"
+                  min={10}
+                  max={100}
+                  value={newSourceReliability}
+                  onChange={(e) => setNewSourceReliability(Number(e.target.value))}
+                  className="w-20 px-2.5 py-1.5 rounded bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB]"
+                />
+              </div>
+              <input
+                type="text"
+                value={newSourceNotes}
+                onChange={(e) => setNewSourceNotes(e.target.value)}
+                placeholder="Notlar (opsiyonel)"
+                className="md:col-span-2 px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB]"
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+              >
+                Kaynağı Ekle
+              </button>
+            </div>
+          </form>
+
+          {/* Sources Table */}
+          <div className="rounded-xl bg-[#101218] border border-white/[0.08] overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-white/[0.08] text-[11px] uppercase tracking-wider text-[#9A958C]">
+                  <th className="py-3 px-4">Kaynak</th>
+                  <th className="py-3 px-3">Tür</th>
+                  <th className="py-3 px-3">Güven</th>
+                  <th className="py-3 px-3">Son Durum</th>
+                  <th className="py-3 px-4 text-right">İşlemler</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.06] text-xs">
+                {approvedSources.map((src) => (
+                  <tr key={src.id} className="hover:bg-white/[0.02]">
+                    <td className="py-3 px-4 align-top">
+                      <div className="font-semibold text-[#F5F2EB] flex items-center gap-2">
+                        <span>{src.name}</span>
+                        {!src.is_active && (
+                          <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-[#9A958C] text-[10px]">
+                            Pasif
+                          </span>
+                        )}
+                        {src.approval_status === 'rejected' && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[10px]">
+                            Reddedildi
+                          </span>
+                        )}
+                      </div>
+                      <a
+                        href={src.base_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] text-[#E8C966] hover:underline break-all"
+                      >
+                        {src.base_url}
+                      </a>
+                    </td>
+                    <td className="py-3 px-3 align-top text-[#C8C3BA]">
+                      {SOURCE_TYPE_LABELS[src.source_type] || src.source_type}
+                    </td>
+                    <td className="py-3 px-3 align-top font-mono-tabular text-[#E8C966]">
+                      %{src.reliability_score}
+                    </td>
+                    <td className="py-3 px-3 align-top">
+                      {src.last_error ? (
+                        <div className="text-rose-300 text-[11px] max-w-xs">
+                          Hata ({src.error_count}): {src.last_error}
+                        </div>
+                      ) : src.last_success_at ? (
+                        <div className="text-emerald-300 text-[11px]">
+                          Başarılı: {formatDateTimeTr(src.last_success_at)}
+                        </div>
+                      ) : (
+                        <div className="text-[#9A958C] text-[11px]">Henüz taranmadı</div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 align-top text-right">
+                      <div className="inline-flex flex-wrap justify-end gap-1.5">
+                        <button
+                          type="button"
+                          disabled={scanBusy || src.approval_status === 'rejected'}
+                          onClick={() => handleStartScan('source', src.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#D4AF37]/15 border border-[#D4AF37]/30 text-[#E8C966] cursor-pointer disabled:opacity-40"
+                        >
+                          <Play className="w-3 h-3" />
+                          <span>Tara</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateSourceStatus(src, { is_active: !src.is_active })}
+                          className="px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.1] text-[#C8C3BA] cursor-pointer"
+                        >
+                          {src.is_active ? 'Pasifleştir' : 'Aktifleştir'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingSource(src)}
+                          className="px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.1] text-[#C8C3BA] cursor-pointer"
+                        >
+                          Düzenle
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSource(src)}
+                          title="Kaynağı sil (bulunan adaylar korunur)"
+                          className="p-1.5 rounded bg-rose-500/10 border border-rose-500/20 text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 7: SCANS HISTORY & CRON SETTINGS */}
+      {subTab === 'scans' && (
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+          {/* Scan History */}
+          <div className="xl:col-span-2 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                Tarama Geçmişi ve Loglar
+              </h3>
+              <button
+                type="button"
+                disabled={scanBusy}
+                onClick={handleTriggerCronTest}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs text-[#E8C966] hover:border-[#D4AF37] cursor-pointer disabled:opacity-50"
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Cron Rutinini Şimdi Çalıştır</span>
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-[#101218] border border-white/[0.08] overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-white/[0.08] text-[11px] uppercase tracking-wider text-[#9A958C]">
+                    <th className="py-3 px-4">Tarama</th>
+                    <th className="py-3 px-3">Durum</th>
+                    <th className="py-3 px-3">Sonuçlar</th>
+                    <th className="py-3 px-3">Süre</th>
+                    <th className="py-3 px-4 text-right">Detay</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.06] text-xs">
+                  {scans.map((sc) => {
+                    const sb = getScanStatusBadge(sc.status);
+                    return (
+                      <tr key={sc.id} className="hover:bg-white/[0.02]">
+                        <td className="py-3 px-4 align-top">
+                          <div className="font-semibold text-[#F5F2EB]">
+                            #{sc.id} • {sc.scan_type}
+                          </div>
+                          <div className="text-[11px] text-[#9A958C]">
+                            {formatDateTimeTr(sc.started_at)}
+                          </div>
+                          {sc.summary && (
+                            <div className="text-[11px] text-[#C8C3BA] mt-1 max-w-md">{sc.summary}</div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 align-top">
+                          <span className={`px-2 py-0.5 rounded text-[11px] ${sb.cls}`}>{sb.text}</span>
+                        </td>
+                        <td className="py-3 px-3 align-top font-mono-tabular text-[11px] text-[#C8C3BA]">
+                          <div>{sc.pages_checked} sayfa / {sc.sources_checked} kaynak</div>
+                          <div className="text-[#E8C966]">
+                            +{sc.candidates_found} yeni / {sc.duplicates_skipped} atlandı
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 align-top font-mono-tabular text-[#9A958C]">
+                          {(sc.duration_ms / 1000).toFixed(1)}s
+                        </td>
+                        <td className="py-3 px-4 align-top text-right">
+                          <div className="inline-flex gap-1.5">
+                            {sc.status === 'paused' && (sc.cursor_state?.queue?.length || 0) > 0 && (
+                              <button
+                                type="button"
+                                disabled={scanBusy}
+                                onClick={() => handleStartScan('resume', undefined, sc.id)}
+                                className="px-2.5 py-1.5 rounded bg-[#D4AF37] text-[#08090D] font-semibold cursor-pointer"
+                              >
+                                Devam Et
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleOpenScanLogs(sc)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.1] text-[#E8E6E1] cursor-pointer"
+                            >
+                              <FileText className="w-3 h-3" />
+                              <span>Loglar</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Cron & Limits Settings */}
+          <form
+            onSubmit={handleSaveSettings}
+            className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-4 h-fit"
+          >
+            <h3 className="font-display text-base font-bold text-[#F5F2EB] flex items-center gap-2">
+              <Settings className="w-4 h-4 text-[#E8C966]" />
+              <span>Zamanlama & Tarama Limitleri</span>
+            </h3>
+
+            <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#08090D] border border-white/[0.08] cursor-pointer">
+              <div>
+                <div className="text-xs font-semibold text-[#F5F2EB]">Otomatik Günlük Tarama (Cron)</div>
+                <div className="text-[11px] text-[#9A958C]">
+                  Her gün 06:00 TRT (03:00 UTC) otomatik çalışır
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(settingsDraft.cron_enabled)}
+                onChange={(e) =>
+                  setSettingsDraft((prev) => ({ ...prev, cron_enabled: e.target.checked }))
+                }
+                className="w-4 h-4 accent-[#D4AF37]"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#08090D] border border-white/[0.08] cursor-pointer">
+              <div>
+                <div className="text-xs font-semibold text-[#F5F2EB]">Yeni Kaynak Keşfi</div>
+                <div className="text-[11px] text-[#9A958C]">
+                  Bulunan yeni listeleri yönetici onayına düşürür
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(settingsDraft.discover_new_sources)}
+                onChange={(e) =>
+                  setSettingsDraft((prev) => ({
+                    ...prev,
+                    discover_new_sources: e.target.checked,
+                  }))
+                }
+                className="w-4 h-4 accent-[#D4AF37]"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Max Kaynak / Tarama</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={settingsDraft.max_sources_per_scan ?? 6}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, max_sources_per_scan: Number(e.target.value) }))
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Max Sayfa / Kaynak</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={settingsDraft.max_pages_per_source ?? 8}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, max_pages_per_source: Number(e.target.value) }))
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Max Sayfa / Adım</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={settingsDraft.max_pages_per_chunk ?? 6}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, max_pages_per_chunk: Number(e.target.value) }))
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Zaman Aşımı (ms)</label>
+                <input
+                  type="number"
+                  min={2000}
+                  max={10000}
+                  step={500}
+                  value={settingsDraft.request_timeout_ms ?? 6000}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, request_timeout_ms: Number(e.target.value) }))
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-[#9A958C] mb-1">
+                Arama Keşfi Sorgu Desenleri (Her satıra 1 sorgu)
+              </label>
+              <textarea
+                rows={4}
+                value={searchPatternsText}
+                onChange={(e) => setSearchPatternsText(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB]"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="w-full py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {savingSettings ? 'Kaydediliyor...' : 'Ayarları Kaydet'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* CANDIDATE DETAIL / EDIT / PUBLISH MODAL */}
+      {selectedCandidate && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-3xl rounded-2xl bg-[#101218] border border-white/[0.12] p-6 space-y-5 my-8">
+            <div className="flex items-start justify-between gap-4 border-b border-white/[0.08] pb-4">
+              <div>
+                <div className="text-xs text-[#E8C966] font-mono-tabular">
+                  Aday #{selectedCandidate.id} • Güven Skoru: %{selectedCandidate.confidence_score} •{' '}
+                  {selectedCandidate.source_count} kaynak
+                </div>
+                <h3 className="font-display text-xl font-bold text-[#F5F2EB] mt-0.5">
+                  {selectedCandidate.server_name}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedCandidate(null)}
+                className="p-1.5 rounded-lg bg-white/[0.06] text-[#9A958C] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Duplicate & Conflict Alerts */}
+            {selectedCandidate.conflicts.length > 0 && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 space-y-2 text-xs">
+                <div className="font-semibold text-amber-300 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4" />
+                  <span>Kaynaklar Arasında Çelişkili Alanlar Tespit Edildi</span>
+                </div>
+                {selectedCandidate.conflicts.map((conf) => (
+                  <div key={conf.field} className="text-[#E8E6E1] pl-2 border-l border-amber-500/40">
+                    <span className="font-semibold">{conf.field}:</span>{' '}
+                    {conf.values.map((v, i) => (
+                      <span key={i}>
+                        {i > 0 ? ' vs ' : ''}
+                        <code className="text-amber-200">{v.value}</code> ({v.source_name})
+                      </span>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {selectedCandidate.duplicate_warnings.length > 0 && (
+              <div className="rounded-xl bg-sky-500/10 border border-sky-500/30 p-3.5 space-y-1 text-xs">
+                <div className="font-semibold text-sky-300">Benzerlik / Mükerrer Uyarısı</div>
+                {selectedCandidate.duplicate_warnings.map((w, idx) => (
+                  <div key={idx} className="text-[#C8C3BA]">
+                    • {w.matched_name} — {w.reason}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {selectedCandidate.missing_fields.length > 0 && (
+              <div className="text-xs text-[#9A958C]">
+                <strong>Eksik alanlar:</strong> {selectedCandidate.missing_fields.join(', ')}
+              </div>
+            )}
+
+            {/* Editable Fields Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Sunucu Adı</label>
+                <input
+                  type="text"
+                  value={editForm.server_name || ''}
+                  onChange={(e) => setEditForm((p) => ({ ...p, server_name: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Maksimum Seviye</label>
+                <input
+                  type="text"
+                  placeholder="örn. 1-105"
+                  value={editForm.max_level || ''}
+                  onChange={(e) => setEditForm((p) => ({ ...p, max_level: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Resmi Web Sitesi URL</label>
+                <input
+                  type="url"
+                  value={editForm.website_url || ''}
+                  onChange={(e) => setEditForm((p) => ({ ...p, website_url: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Discord Davet URL</label>
+                <input
+                  type="url"
+                  value={editForm.discord_url || ''}
+                  onChange={(e) => setEditForm((p) => ({ ...p, discord_url: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Açılış Tarihi (YYYY-AA-GG)</label>
+                <input
+                  type="text"
+                  placeholder="2026-12-06"
+                  value={editForm.opening_date || ''}
+                  onChange={(e) => setEditForm((p) => ({ ...p, opening_date: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Açılış Saati</label>
+                <input
+                  type="text"
+                  placeholder="21:00"
+                  value={editForm.opening_time || ''}
+                  onChange={(e) => setEditForm((p) => ({ ...p, opening_time: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-[#9A958C] mb-1">Sunucu Türü Etiketleri</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {SERVER_TAG_OPTIONS.map((tag) => {
+                    const selected = (editForm.server_tags || []).includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => {
+                          const current = editForm.server_tags || [];
+                          const next = selected
+                            ? current.filter((t) => t !== tag)
+                            : [...current, tag];
+                          setEditForm((p) => ({
+                            ...p,
+                            server_tags: next,
+                            server_type: next[0] || 'Emek',
+                          }));
+                        }}
+                        className={`px-2.5 py-1 rounded border text-[11px] cursor-pointer ${
+                          selected
+                            ? 'bg-[#D4AF37] text-[#08090D] border-[#D4AF37] font-semibold'
+                            : 'bg-[#08090D] text-[#C8C3BA] border-white/[0.1]'
+                        }`}
+                      >
+                        {tag}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-[#9A958C] mb-1">Logo / Kapak Görseli URL</label>
+                <input
+                  type="text"
+                  value={editForm.logo_url || ''}
+                  onChange={(e) => setEditForm((p) => ({ ...p, logo_url: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-[#9A958C] mb-1">Kısa Açıklama / Tanıtım Özeti</label>
+                <textarea
+                  rows={3}
+                  value={editForm.description || ''}
+                  onChange={(e) => setEditForm((p) => ({ ...p, description: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+            </div>
+
+            {/* Source Provenance */}
+            <div className="rounded-xl bg-[#08090D] border border-white/[0.08] p-3.5 space-y-2">
+              <div className="text-xs font-semibold text-[#F5F2EB] flex items-center gap-1.5">
+                <Globe className="w-3.5 h-3.5 text-[#E8C966]" />
+                <span>Bulunduğu Kaynak Bağlantıları ({selectedCandidate.sources?.length || 0})</span>
+              </div>
+              <div className="space-y-1 max-h-36 overflow-y-auto text-[11px]">
+                {(selectedCandidate.sources || []).map((src) => (
+                  <div key={src.id} className="flex items-center justify-between gap-2 text-[#9A958C]">
+                    <span className="truncate">
+                      <strong className="text-[#C8C3BA]">{src.source_name}:</strong>{' '}
+                      <a
+                        href={src.source_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[#E8C966] hover:underline"
+                      >
+                        {src.source_url}
+                      </a>
+                    </span>
+                    <span className="shrink-0 font-mono-tabular">{formatDateTimeTr(src.last_checked_at)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Modal Footer Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/[0.08]">
+              <button
+                type="button"
+                disabled={recheckingId === selectedCandidate.id}
+                onClick={() => handleRecheckCandidate(selectedCandidate.id)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs text-[#E8E6E1] cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${recheckingId === selectedCandidate.id ? 'animate-spin' : ''}`}
+                />
+                <span>Tekrar Araştır</span>
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedCandidate.status !== 'published' && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={savingCandidate}
+                      onClick={() => setRejectTarget(selectedCandidate)}
+                      className="px-3.5 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300 cursor-pointer"
+                    >
+                      Reddet
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingCandidate}
+                      onClick={() => handleSaveCandidateDraft(true)}
+                      className="px-3.5 py-2 rounded-lg bg-sky-500/15 border border-sky-500/30 text-xs text-sky-300 cursor-pointer"
+                    >
+                      Kaydet ve Onay Bekleyenlere Al
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingCandidate}
+                      onClick={() => handleApproveAndPublish(selectedCandidate, true)}
+                      className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+                    >
+                      Onayla ve Yayına Al
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* INLINE REJECT REASON MODAL */}
+      {rejectTarget && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmReject}
+            className="w-full max-w-md rounded-2xl bg-[#101218] border border-white/[0.12] p-6 space-y-4"
+          >
+            <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
+              Adayı Reddet: {rejectTarget.server_name}
+            </h3>
+            <p className="text-xs text-[#9A958C]">
+              Reddedilen sunucu adayları ilerideki taramalarda otomatik olarak bastırılır ve tekrar
+              aktif aday kuyruğuna eklenmez.
+            </p>
+            <textarea
+              rows={3}
+              required
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-xs text-[#F5F2EB]"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="px-3.5 py-2 rounded-lg bg-[#161A24] text-xs text-[#C8C3BA] cursor-pointer"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="submit"
+                disabled={savingCandidate}
+                className="px-4 py-2 rounded-lg bg-rose-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                Reddetmeyi Onayla
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EDIT SOURCE MODAL */}
+      {editingSource && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEditedSource}
+            className="w-full max-w-lg rounded-2xl bg-[#101218] border border-white/[0.12] p-6 space-y-4 text-xs"
+          >
+            <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
+              Kaynağı Düzenle: {editingSource.name}
+            </h3>
+            <div>
+              <label className="block text-[11px] text-[#9A958C] mb-1">Kaynak Adı</label>
+              <input
+                type="text"
+                required
+                value={editingSource.name}
+                onChange={(e) => setEditingSource((p) => (p ? { ...p, name: e.target.value } : null))}
+                className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#9A958C] mb-1">URL</label>
+              <input
+                type="url"
+                required
+                value={editingSource.base_url}
+                onChange={(e) =>
+                  setEditingSource((p) => (p ? { ...p, base_url: e.target.value } : null))
+                }
+                className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Güvenilirlik (10-100)</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={100}
+                  value={editingSource.reliability_score}
+                  onChange={(e) =>
+                    setEditingSource((p) =>
+                      p ? { ...p, reliability_score: Number(e.target.value) } : null
+                    )
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">Tarama Aralığı (saat)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={168}
+                  value={editingSource.crawl_interval_hours}
+                  onChange={(e) =>
+                    setEditingSource((p) =>
+                      p ? { ...p, crawl_interval_hours: Number(e.target.value) } : null
+                    )
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.1] text-[#F5F2EB]"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingSource(null)}
+                className="px-3.5 py-2 rounded-lg bg-[#161A24] text-[#C8C3BA] cursor-pointer"
+              >
+                İptal
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] font-semibold cursor-pointer"
+              >
+                Kaydet
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* SCAN LOGS MODAL */}
+      {selectedScanForLogs && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl rounded-2xl bg-[#101218] border border-white/[0.12] p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
+                Tarama #{selectedScanForLogs.id} Log Kayıtları
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSelectedScanForLogs(null)}
+                className="p-1.5 rounded-lg bg-white/[0.06] text-[#9A958C] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {logsLoading ? (
+              <div className="text-xs text-[#9A958C] py-6 text-center">Loglar yükleniyor...</div>
+            ) : scanLogs.length === 0 ? (
+              <div className="text-xs text-[#9A958C] py-6 text-center">Kayıtlı log bulunamadı.</div>
+            ) : (
+              <div className="max-h-96 overflow-y-auto divide-y divide-white/[0.06] text-xs">
+                {scanLogs.map((log) => (
+                  <div key={log.id} className="py-2.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] uppercase ${
+                          log.level === 'error'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : log.level === 'warn'
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'bg-white/[0.06] text-[#9A958C]'
+                        }`}
+                      >
+                        {log.level}
+                      </span>
+                      <span className="text-[10px] text-[#6E6A63] font-mono-tabular">
+                        {formatDateTimeTr(log.created_at)}
+                      </span>
+                    </div>
+                    <div className="text-[#E8E6E1]">{log.message}</div>
+                    {log.url && <div className="text-[11px] text-[#9A958C] break-all">{log.url}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

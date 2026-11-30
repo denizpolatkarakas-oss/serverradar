@@ -1,0 +1,782 @@
+import { slugifyTr } from '../auth.ts';
+import type { EntityId } from '../store-types.ts';
+import { getSupabaseServerClient, type SupabaseRuntimeEnv } from '../supabase.ts';
+import type {
+  DiscoveryCandidate,
+  DiscoveryCandidateSource,
+  DiscoveryOverviewStats,
+  DiscoveryScan,
+  DiscoveryScanLog,
+  DiscoverySettings,
+  DiscoverySource,
+  DiscoveryStore,
+  ScanCursorState,
+} from './types.ts';
+
+function parseJson<T>(val: unknown, fallback: T): T {
+  if (val == null) return fallback;
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return val as T;
+}
+
+function formatPgError(err: { message: string; code?: string } | null, op: string): string {
+  if (!err) return `Supabase bilinmeyen hata (${op})`;
+  const safe = err.message.replace(/https?:\/\/[^\s'"]+/gi, '[URL]');
+  return `Supabase (${op}${err.code ? ` code=${err.code}` : ''}): ${safe}`;
+}
+
+function assertOk<T>(res: { data: T; error: { message: string; code?: string } | null }, op: string): T {
+  if (res.error) throw new Error(formatPgError(res.error, op));
+  return res.data;
+}
+
+function mapSource(row: Record<string, unknown>): DiscoverySource {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    base_url: String(row.base_url),
+    source_type: row.source_type as DiscoverySource['source_type'],
+    is_active: Boolean(row.is_active),
+    requires_approval: Boolean(row.requires_approval),
+    approval_status: (row.approval_status || 'approved') as DiscoverySource['approval_status'],
+    reliability_score: Number(row.reliability_score ?? 75),
+    crawl_interval_hours: Number(row.crawl_interval_hours ?? 24),
+    discovered_from_url: row.discovered_from_url ? String(row.discovered_from_url) : null,
+    last_scanned_at: row.last_scanned_at ? String(row.last_scanned_at) : null,
+    last_success_at: row.last_success_at ? String(row.last_success_at) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    error_count: Number(row.error_count ?? 0),
+    notes: row.notes ? String(row.notes) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function mapCandidate(row: Record<string, unknown>, slugMap?: Map<number, string>): DiscoveryCandidate {
+  const pubId = row.published_server_id != null ? Number(row.published_server_id) : null;
+  return {
+    id: Number(row.id),
+    normalized_name: String(row.normalized_name || ''),
+    canonical_domain: row.canonical_domain ? String(row.canonical_domain) : null,
+    server_name: String(row.server_name || ''),
+    website_url: row.website_url ? String(row.website_url) : null,
+    promotion_url: row.promotion_url ? String(row.promotion_url) : null,
+    discord_url: row.discord_url ? String(row.discord_url) : null,
+    discord_invite_code: row.discord_invite_code ? String(row.discord_invite_code) : null,
+    opening_date: row.opening_date ? String(row.opening_date) : null,
+    opening_time: row.opening_time ? String(row.opening_time) : null,
+    opening_date_confirmed: Boolean(row.opening_date_confirmed),
+    server_type: row.server_type ? String(row.server_type) : null,
+    server_tags: parseJson<string[]>(row.server_tags, []),
+    max_level: row.max_level ? String(row.max_level) : null,
+    features: parseJson<string[]>(row.features, []),
+    description: row.description ? String(row.description) : null,
+    logo_url: row.logo_url ? String(row.logo_url) : null,
+    confidence_score: Number(row.confidence_score ?? 0),
+    status: row.status as DiscoveryCandidate['status'],
+    verification_status: (row.verification_status || 'unverified') as DiscoveryCandidate['verification_status'],
+    missing_fields: parseJson<string[]>(row.missing_fields, []),
+    conflicts: parseJson(row.conflicts, []),
+    duplicate_warnings: parseJson(row.duplicate_warnings, []),
+    source_count: Number(row.source_count ?? 1),
+    first_discovered_at: String(row.first_discovered_at),
+    last_seen_at: String(row.last_seen_at),
+    published_server_id: pubId,
+    published_server_slug: pubId && slugMap ? slugMap.get(pubId) ?? null : null,
+    rejection_reason: row.rejection_reason ? String(row.rejection_reason) : null,
+    rejected_count: Number(row.rejected_count ?? 0),
+    last_rejected_at: row.last_rejected_at ? String(row.last_rejected_at) : null,
+    reviewed_by: row.reviewed_by != null ? String(row.reviewed_by) : null,
+    reviewed_at: row.reviewed_at ? String(row.reviewed_at) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function mapCandidateSource(row: Record<string, unknown>): DiscoveryCandidateSource {
+  return {
+    id: Number(row.id),
+    candidate_id: Number(row.candidate_id),
+    source_id: row.source_id != null ? Number(row.source_id) : null,
+    source_name: String(row.source_name || ''),
+    source_url: String(row.source_url),
+    extracted_data: parseJson<Record<string, unknown>>(row.extracted_data, {}),
+    discovered_at: String(row.discovered_at),
+    last_checked_at: String(row.last_checked_at),
+  };
+}
+
+function mapScan(row: Record<string, unknown>): DiscoveryScan {
+  return {
+    id: Number(row.id),
+    scan_type: row.scan_type as DiscoveryScan['scan_type'],
+    status: row.status as DiscoveryScan['status'],
+    trigger_source: row.trigger_source ? String(row.trigger_source) : null,
+    target_source_id: row.target_source_id != null ? Number(row.target_source_id) : null,
+    cursor_state: parseJson<ScanCursorState>(row.cursor_state, {
+      queue: [],
+      visited_urls: [],
+      touched_source_ids: [],
+      failed_source_ids: [],
+    }),
+    started_at: String(row.started_at),
+    completed_at: row.completed_at ? String(row.completed_at) : null,
+    duration_ms: Number(row.duration_ms ?? 0),
+    sources_checked: Number(row.sources_checked ?? 0),
+    pages_checked: Number(row.pages_checked ?? 0),
+    candidates_found: Number(row.candidates_found ?? 0),
+    candidates_updated: Number(row.candidates_updated ?? 0),
+    duplicates_skipped: Number(row.duplicates_skipped ?? 0),
+    new_sources_discovered: Number(row.new_sources_discovered ?? 0),
+    errors_count: Number(row.errors_count ?? 0),
+    summary: row.summary ? String(row.summary) : null,
+    notification_read: Boolean(row.notification_read),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function mapScanLog(row: Record<string, unknown>): DiscoveryScanLog {
+  return {
+    id: Number(row.id),
+    scan_id: Number(row.scan_id),
+    source_id: row.source_id != null ? Number(row.source_id) : null,
+    level: (row.level || 'info') as DiscoveryScanLog['level'],
+    url: row.url ? String(row.url) : null,
+    message: String(row.message),
+    details: parseJson<Record<string, unknown>>(row.details, {}),
+    created_at: String(row.created_at),
+  };
+}
+
+function mapSettings(row: Record<string, unknown>): DiscoverySettings {
+  return {
+    id: Number(row.id ?? 1),
+    cron_enabled: Boolean(row.cron_enabled),
+    cron_schedule: String(row.cron_schedule || '0 3 * * *'),
+    max_sources_per_scan: Number(row.max_sources_per_scan ?? 6),
+    max_pages_per_source: Number(row.max_pages_per_source ?? 8),
+    max_pages_per_chunk: Number(row.max_pages_per_chunk ?? 6),
+    request_timeout_ms: Number(row.request_timeout_ms ?? 6000),
+    per_domain_delay_ms: Number(row.per_domain_delay_ms ?? 450),
+    discover_new_sources: Boolean(row.discover_new_sources ?? true),
+    search_patterns: parseJson<string[]>(row.search_patterns, []),
+    updated_at: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv): DiscoveryStore {
+  const client = () => getSupabaseServerClient(getEnv?.());
+
+  return {
+    async checkSchemaReady() {
+      const sb = client();
+      const res = await sb.from('discovery_sources').select('id').limit(1);
+      if (res.error) {
+        return {
+          ready: false,
+          diagnostic:
+            'Supabase veritabanında keşif tabloları henüz oluşturulmamış. Lütfen supabase/migration_discovery.sql dosyasını Supabase SQL Editor içinde çalıştırın.',
+        };
+      }
+      return { ready: true };
+    },
+
+    async getSettings() {
+      const sb = client();
+      const existing = assertOk(
+        await sb.from('discovery_settings').select('*').eq('id', 1).maybeSingle(),
+        'getSettings'
+      );
+      if (existing) return mapSettings(existing as Record<string, unknown>);
+      const inserted = assertOk(
+        await sb.from('discovery_settings').insert({ id: 1 }).select('*').single(),
+        'getSettings:init'
+      );
+      return mapSettings(inserted as Record<string, unknown>);
+    },
+
+    async updateSettings(patch) {
+      const sb = client();
+      const payload: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      if (patch.cron_enabled !== undefined) payload.cron_enabled = patch.cron_enabled;
+      if (patch.cron_schedule !== undefined) payload.cron_schedule = patch.cron_schedule;
+      if (patch.max_sources_per_scan !== undefined) payload.max_sources_per_scan = patch.max_sources_per_scan;
+      if (patch.max_pages_per_source !== undefined) payload.max_pages_per_source = patch.max_pages_per_source;
+      if (patch.max_pages_per_chunk !== undefined) payload.max_pages_per_chunk = patch.max_pages_per_chunk;
+      if (patch.request_timeout_ms !== undefined) payload.request_timeout_ms = patch.request_timeout_ms;
+      if (patch.per_domain_delay_ms !== undefined) payload.per_domain_delay_ms = patch.per_domain_delay_ms;
+      if (patch.discover_new_sources !== undefined) payload.discover_new_sources = patch.discover_new_sources;
+      if (patch.search_patterns !== undefined) payload.search_patterns = patch.search_patterns;
+
+      const updated = assertOk(
+        await sb.from('discovery_settings').update(payload).eq('id', 1).select('*').single(),
+        'updateSettings'
+      );
+      return mapSettings(updated as Record<string, unknown>);
+    },
+
+    async getOverviewStats(): Promise<DiscoveryOverviewStats> {
+      const sb = client();
+      const now = Date.now();
+      const todayIso = new Date(now - 24 * 3600000).toISOString();
+      const weekIso = new Date(now - 7 * 86400000).toISOString();
+
+      const [
+        allCandRes,
+        todayRes,
+        weekRes,
+        sourcesRes,
+        lastScanRes,
+        unreadNotifRes,
+      ] = await Promise.all([
+        sb.from('discovery_candidates').select('status'),
+        sb.from('discovery_candidates').select('id', { count: 'exact', head: true }).gte('first_discovered_at', todayIso),
+        sb.from('discovery_candidates').select('id', { count: 'exact', head: true }).gte('first_discovered_at', weekIso),
+        sb.from('discovery_sources').select('is_active, approval_status, error_count'),
+        sb.from('discovery_scans').select('*').order('started_at', { ascending: false }).limit(1).maybeSingle(),
+        sb
+          .from('discovery_scans')
+          .select('*')
+          .eq('status', 'completed')
+          .eq('notification_read', false)
+          .order('completed_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ]);
+
+      const cRows = (assertOk(allCandRes, 'overview:cands') || []) as Array<{ status: string }>;
+      let newCount = 0;
+      let pendingApprovalCount = 0;
+      let publishedCount = 0;
+      let rejectedCount = 0;
+      for (const r of cRows) {
+        if (r.status === 'new') newCount += 1;
+        else if (r.status === 'pending_approval') pendingApprovalCount += 1;
+        else if (r.status === 'published') publishedCount += 1;
+        else if (r.status === 'rejected') rejectedCount += 1;
+      }
+
+      const sRows = (assertOk(sourcesRes, 'overview:sources') || []) as Array<{
+        is_active: boolean;
+        approval_status: string;
+        error_count: number;
+      }>;
+      let activeSourcesCount = 0;
+      let pendingSourcesCount = 0;
+      let errorSourcesCount = 0;
+      for (const s of sRows) {
+        if (s.is_active && s.approval_status === 'approved') activeSourcesCount += 1;
+        if (s.approval_status === 'pending') pendingSourcesCount += 1;
+        if (s.error_count > 0) errorSourcesCount += 1;
+      }
+
+      const lastScanData = assertOk(lastScanRes, 'overview:lastScan');
+      const unreadData = assertOk(unreadNotifRes, 'overview:unread');
+
+      return {
+        totalCandidates: cRows.length,
+        todayFound: todayRes.count ?? 0,
+        weekFound: weekRes.count ?? 0,
+        newCount,
+        pendingApprovalCount,
+        publishedCount,
+        rejectedCount,
+        activeSourcesCount,
+        pendingSourcesCount,
+        errorSourcesCount,
+        lastScan: lastScanData ? mapScan(lastScanData as Record<string, unknown>) : null,
+        unreadScanNotification: unreadData ? mapScan(unreadData as Record<string, unknown>) : null,
+      };
+    },
+
+    async listSources() {
+      const sb = client();
+      const rows =
+        assertOk(
+          await sb.from('discovery_sources').select('*').order('created_at', { ascending: false }),
+          'listSources'
+        ) || [];
+      return rows.map((r) => mapSource(r as Record<string, unknown>));
+    },
+
+    async getSourceById(id) {
+      const sb = client();
+      const row = assertOk(
+        await sb.from('discovery_sources').select('*').eq('id', id).maybeSingle(),
+        'getSourceById'
+      );
+      return row ? mapSource(row as Record<string, unknown>) : null;
+    },
+
+    async createSource(input) {
+      const sb = client();
+      const existing = assertOk(
+        await sb.from('discovery_sources').select('*').eq('base_url', input.base_url).maybeSingle(),
+        'createSource:check'
+      );
+      if (existing) {
+        return { source: mapSource(existing as Record<string, unknown>), created: false };
+      }
+
+      const created = assertOk(
+        await sb
+          .from('discovery_sources')
+          .insert({
+            name: input.name,
+            base_url: input.base_url,
+            source_type: input.source_type,
+            is_active: input.is_active ?? true,
+            requires_approval: input.requires_approval ?? false,
+            approval_status: input.approval_status ?? 'approved',
+            reliability_score: input.reliability_score ?? 70,
+            crawl_interval_hours: input.crawl_interval_hours ?? 24,
+            discovered_from_url: input.discovered_from_url ?? null,
+            notes: input.notes ?? null,
+          })
+          .select('*')
+          .single(),
+        'createSource:insert'
+      );
+      return { source: mapSource(created as Record<string, unknown>), created: true };
+    },
+
+    async updateSource(id, patch) {
+      const sb = client();
+      const payload: Record<string, unknown> = {
+        ...patch,
+        updated_at: new Date().toISOString(),
+      };
+      const updated = assertOk(
+        await sb.from('discovery_sources').update(payload).eq('id', id).select('*').maybeSingle(),
+        'updateSource'
+      );
+      return updated ? mapSource(updated as Record<string, unknown>) : null;
+    },
+
+    async deleteSource(id) {
+      const sb = client();
+      const res = await sb.from('discovery_sources').delete().eq('id', id).select('id');
+      if (res.error) throw new Error(formatPgError(res.error, 'deleteSource'));
+      return Boolean(res.data && res.data.length > 0);
+    },
+
+    async listCandidates(params) {
+      const sb = client();
+      let q = sb.from('discovery_candidates').select('*');
+      if (params?.status && params.status !== 'all') {
+        q = q.eq('status', params.status);
+      }
+      if (params?.q && params.q.trim()) {
+        const term = params.q.trim().replace(/[%_]/g, '');
+        q = q.or(`server_name.ilike.%${term}%,canonical_domain.ilike.%${term}%`);
+      }
+      q = q.order('last_seen_at', { ascending: false }).limit(params?.limit ?? 150);
+      const rows = (assertOk(await q, 'listCandidates') || []) as Array<Record<string, unknown>>;
+
+      const candIds = rows.map((r) => Number(r.id));
+      const pubIds = rows
+        .map((r) => (r.published_server_id != null ? Number(r.published_server_id) : null))
+        .filter((x): x is number => x !== null);
+
+      const [srcLinks, srvSlugs] = await Promise.all([
+        candIds.length
+          ? sb.from('discovery_candidate_sources').select('*').in('candidate_id', candIds)
+          : Promise.resolve({ data: [], error: null }),
+        pubIds.length
+          ? sb.from('servers').select('id, slug').in('id', pubIds)
+          : Promise.resolve({ data: [], error: null }),
+      ]);
+
+      const slugMap = new Map<number, string>();
+      for (const s of (assertOk(srvSlugs, 'listCandidates:slugs') || []) as Array<{ id: number; slug: string }>) {
+        slugMap.set(Number(s.id), String(s.slug));
+      }
+
+      const sourceMap = new Map<number, DiscoveryCandidateSource[]>();
+      for (const l of (assertOk(srcLinks, 'listCandidates:sources') || []) as Array<Record<string, unknown>>) {
+        const cid = Number(l.candidate_id);
+        const list = sourceMap.get(cid) || [];
+        list.push(mapCandidateSource(l));
+        sourceMap.set(cid, list);
+      }
+
+      return rows.map((r) => {
+        const mapped = mapCandidate(r, slugMap);
+        mapped.sources = sourceMap.get(mapped.id) || [];
+        return mapped;
+      });
+    },
+
+    async getCandidateWithSources(id) {
+      const sb = client();
+      const row = assertOk(
+        await sb.from('discovery_candidates').select('*').eq('id', id).maybeSingle(),
+        'getCandidateWithSources'
+      );
+      if (!row) return null;
+
+      const [srcRows, srvRow] = await Promise.all([
+        sb
+          .from('discovery_candidate_sources')
+          .select('*')
+          .eq('candidate_id', id)
+          .order('last_checked_at', { ascending: false }),
+        row.published_server_id
+          ? sb.from('servers').select('id, slug').eq('id', Number(row.published_server_id)).maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+      ]);
+
+      const slugMap = new Map<number, string>();
+      if (srvRow.data) {
+        slugMap.set(Number((srvRow.data as { id: number }).id), String((srvRow.data as { slug: string }).slug));
+      }
+      const mapped = mapCandidate(row as Record<string, unknown>, slugMap);
+      mapped.sources = ((assertOk(srcRows, 'getCandidate:sources') || []) as Array<Record<string, unknown>>).map(
+        mapCandidateSource
+      );
+      return mapped;
+    },
+
+    async findCandidateMatchPool() {
+      const sb = client();
+      const [cRes, sRes] = await Promise.all([
+        sb
+          .from('discovery_candidates')
+          .select('*')
+          .order('last_seen_at', { ascending: false })
+          .limit(500),
+        sb.from('servers').select('id, name, slug, website_url, discord_url').limit(500),
+      ]);
+      const cRows = (assertOk(cRes, 'matchPool:cands') || []) as Array<Record<string, unknown>>;
+      const sRows = (assertOk(sRes, 'matchPool:srvs') || []) as Array<{
+        id: number;
+        name: string;
+        slug: string;
+        website_url: string;
+        discord_url: string;
+      }>;
+      return {
+        candidates: cRows.map((r) => mapCandidate(r)),
+        publishedServers: sRows.map((r) => ({
+          id: Number(r.id),
+          name: String(r.name),
+          slug: String(r.slug),
+          website_url: String(r.website_url || ''),
+          discord_url: String(r.discord_url || ''),
+        })),
+      };
+    },
+
+    async createCandidate(data) {
+      const sb = client();
+      const created = assertOk(
+        await sb.from('discovery_candidates').insert(data).select('*').single(),
+        'createCandidate'
+      );
+      return mapCandidate(created as Record<string, unknown>);
+    },
+
+    async updateCandidate(id, patch) {
+      const sb = client();
+      const updated = assertOk(
+        await sb
+          .from('discovery_candidates')
+          .update({ ...patch, updated_at: new Date().toISOString() })
+          .eq('id', id)
+          .select('*')
+          .maybeSingle(),
+        'updateCandidate'
+      );
+      return updated ? mapCandidate(updated as Record<string, unknown>) : null;
+    },
+
+    async upsertCandidateSource(input) {
+      const sb = client();
+      const nowIso = new Date().toISOString();
+      assertOk(
+        await sb
+          .from('discovery_candidate_sources')
+          .upsert(
+            {
+              candidate_id: input.candidate_id,
+              source_id: input.source_id,
+              source_name: input.source_name,
+              source_url: input.source_url,
+              extracted_data: input.extracted_data,
+              last_checked_at: nowIso,
+            },
+            { onConflict: 'candidate_id,source_url' }
+          ),
+        'upsertCandidateSource'
+      );
+    },
+
+    async countCandidateSources(candidateId) {
+      const sb = client();
+      const res = await sb
+        .from('discovery_candidate_sources')
+        .select('id', { count: 'exact', head: true })
+        .eq('candidate_id', candidateId);
+      if (res.error) throw new Error(formatPgError(res.error, 'countCandidateSources'));
+      return res.count ?? 1;
+    },
+
+    async publishCandidateToServers(candidateId, adminId, overrides) {
+      const sb = client();
+      const candRow = assertOk(
+        await sb.from('discovery_candidates').select('*').eq('id', candidateId).maybeSingle(),
+        'publish:getCand'
+      );
+      if (!candRow) throw new Error('Keşif adayı bulunamadı.');
+
+      const cand = mapCandidate(candRow as Record<string, unknown>);
+      if (cand.published_server_id) {
+        const srv = assertOk(
+          await sb.from('servers').select('id, slug').eq('id', cand.published_server_id).maybeSingle(),
+          'publish:existingSrv'
+        );
+        if (srv) {
+          return {
+            serverId: Number((srv as { id: number }).id),
+            slug: String((srv as { slug: string }).slug),
+            alreadyPublished: true,
+          };
+        }
+      }
+
+      const name = (overrides?.server_name ?? cand.server_name).trim();
+      const serverType = (overrides?.server_type ?? cand.server_type ?? 'Emek').trim();
+      const levelRange = (overrides?.max_level ?? cand.max_level ?? '1-105').trim();
+      const rawOpenDate = overrides?.opening_date ?? cand.opening_date;
+      const openingDateIso = rawOpenDate
+        ? new Date(rawOpenDate).toISOString()
+        : new Date().toISOString();
+      const description =
+        (overrides?.description ?? cand.description)?.trim() ||
+        `${name} Metin2 sunucusu otonom keşif sistemi üzerinden doğrulanarak eklenmiştir.`;
+      const shortDesc = description.slice(0, 180);
+      const websiteUrl = (overrides?.website_url ?? cand.website_url ?? cand.promotion_url ?? '').trim();
+      const discordUrl = (overrides?.discord_url ?? cand.discord_url ?? 'https://discord.com').trim();
+      const coverImage =
+        (overrides?.logo_url ?? cand.logo_url)?.trim() ||
+        '/src/assets/images/server_cover_dragon_1796015545008.jpg';
+
+      if (!websiteUrl) {
+        throw new Error('Yayınlamak için geçerli bir web sitesi veya tanıtım bağlantısı gereklidir.');
+      }
+
+      // Compute status from opening date if not forced
+      let status: 'online' | 'upcoming' | 'closed' = overrides?.status ?? 'upcoming';
+      if (!overrides?.status && rawOpenDate) {
+        status = new Date(openingDateIso).getTime() > Date.now() ? 'upcoming' : 'online';
+      }
+
+      // Unique slug in servers
+      const baseSlug = slugifyTr(name);
+      let uniqueSlug = baseSlug;
+      for (let i = 2; i < 50; i += 1) {
+        const check = assertOk(
+          await sb.from('servers').select('id').eq('slug', uniqueSlug).maybeSingle(),
+          'publish:slugCheck'
+        );
+        if (!check) break;
+        uniqueSlug = `${baseSlug}-${i}`;
+      }
+
+      // Match category_id
+      const catRows = (assertOk(
+        await sb.from('categories').select('id, name'),
+        'publish:cats'
+      ) || []) as Array<{ id: number; name: string }>;
+      const matchedCat =
+        catRows.find((c) => c.name.toLowerCase() === serverType.toLowerCase()) ||
+        catRows.find((c) => serverType.toLowerCase().includes(c.name.toLowerCase())) ||
+        null;
+
+      const inserted = assertOk(
+        await sb
+          .from('servers')
+          .insert({
+            owner_id: String(adminId),
+            category_id: matchedCat ? Number(matchedCat.id) : null,
+            name,
+            slug: uniqueSlug,
+            short_description: shortDesc,
+            description,
+            server_type: serverType,
+            level_range: levelRange,
+            rates: { exp: '%100', drop: '%100', yang: '%100' },
+            opening_date: openingDateIso,
+            status,
+            is_featured: Boolean(overrides?.is_featured),
+            is_sponsored: false,
+            cover_image: coverImage,
+            logo_variant: 'dragon',
+            screenshots: [coverImage],
+            website_url: websiteUrl,
+            discord_url: discordUrl,
+            social_links: {},
+            is_demo: false,
+          })
+          .select('id, slug')
+          .single(),
+        'publish:insertServer'
+      ) as { id: number; slug: string };
+
+      const nowIso = new Date().toISOString();
+      assertOk(
+        await sb
+          .from('discovery_candidates')
+          .update({
+            server_name: name,
+            server_type: serverType,
+            max_level: levelRange,
+            opening_date: rawOpenDate || null,
+            description,
+            website_url: websiteUrl,
+            discord_url: overrides?.discord_url ?? cand.discord_url,
+            logo_url: overrides?.logo_url ?? cand.logo_url,
+            status: 'published',
+            published_server_id: Number(inserted.id),
+            reviewed_by: String(adminId),
+            reviewed_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', candidateId),
+        'publish:updateCand'
+      );
+
+      return { serverId: Number(inserted.id), slug: String(inserted.slug) };
+    },
+
+    async getActiveRunningScan(staleAfterMs = 5 * 60 * 1000) {
+      const sb = client();
+      const row = assertOk(
+        await sb
+          .from('discovery_scans')
+          .select('*')
+          .eq('status', 'running')
+          .order('started_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        'getActiveRunningScan'
+      );
+      if (!row) return null;
+      const scan = mapScan(row as Record<string, unknown>);
+      const ageMs = Date.now() - new Date(scan.updated_at).getTime();
+      if (ageMs > staleAfterMs) {
+        // Recover stale lock safely as paused so it can be resumed
+        await sb
+          .from('discovery_scans')
+          .update({
+            status: 'paused',
+            summary: 'Önceki tarama oturumu zaman aşımına uğradığı için duraklatıldı; devam ettirilebilir.',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', scan.id);
+        return null;
+      }
+      return scan;
+    },
+
+    async createScan(input) {
+      const sb = client();
+      const created = assertOk(
+        await sb
+          .from('discovery_scans')
+          .insert({
+            scan_type: input.scan_type,
+            status: input.status,
+            trigger_source: input.trigger_source,
+            target_source_id: input.target_source_id ?? null,
+            cursor_state: input.cursor_state,
+          })
+          .select('*')
+          .single(),
+        'createScan'
+      );
+      return mapScan(created as Record<string, unknown>);
+    },
+
+    async getScanById(id) {
+      const sb = client();
+      const row = assertOk(
+        await sb.from('discovery_scans').select('*').eq('id', id).maybeSingle(),
+        'getScanById'
+      );
+      return row ? mapScan(row as Record<string, unknown>) : null;
+    },
+
+    async updateScan(id, patch) {
+      const sb = client();
+      const updated = assertOk(
+        await sb
+          .from('discovery_scans')
+          .update({ ...patch, updated_at: new Date().toISOString() })
+          .eq('id', id)
+          .select('*')
+          .maybeSingle(),
+        'updateScan'
+      );
+      return updated ? mapScan(updated as Record<string, unknown>) : null;
+    },
+
+    async listScans(limit = 30) {
+      const sb = client();
+      const rows =
+        assertOk(
+          await sb
+            .from('discovery_scans')
+            .select('*')
+            .order('started_at', { ascending: false })
+            .limit(limit),
+          'listScans'
+        ) || [];
+      return rows.map((r) => mapScan(r as Record<string, unknown>));
+    },
+
+    async markScanNotificationsRead() {
+      const sb = client();
+      assertOk(
+        await sb
+          .from('discovery_scans')
+          .update({ notification_read: true })
+          .eq('notification_read', false),
+        'markScanNotificationsRead'
+      );
+    },
+
+    async appendScanLog(input) {
+      const sb = client();
+      await sb.from('discovery_scan_logs').insert({
+        scan_id: input.scan_id,
+        source_id: input.source_id ?? null,
+        level: input.level,
+        url: input.url ?? null,
+        message: input.message.slice(0, 500),
+        details: input.details ?? {},
+      });
+    },
+
+    async listScanLogs(scanId, limit = 100) {
+      const sb = client();
+      const rows =
+        assertOk(
+          await sb
+            .from('discovery_scan_logs')
+            .select('*')
+            .eq('scan_id', scanId)
+            .order('id', { ascending: false })
+            .limit(limit),
+          'listScanLogs'
+        ) || [];
+      return rows.map((r) => mapScanLog(r as Record<string, unknown>));
+    },
+  };
+}

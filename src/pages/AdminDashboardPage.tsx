@@ -2,6 +2,7 @@ import {
   BarChart3,
   CheckCircle2,
   ClipboardCheck,
+  Compass,
   CreditCard,
   Database,
   FolderTree,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { AnalyticsCharts } from '../components/AnalyticsCharts.tsx';
+import { DiscoveryCenterTab } from '../components/DiscoveryCenterTab.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import {
@@ -42,6 +44,7 @@ import type {
 
 type AdminTab =
   | 'analytics'
+  | 'discovery'
   | 'submissions'
   | 'servers'
   | 'categories'
@@ -55,6 +58,7 @@ export function AdminDashboardPage() {
   const [tab, setTab] = useState<AdminTab>('analytics');
   const [loading, setLoading] = useState(true);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [discoveryBadgeCount, setDiscoveryBadgeCount] = useState(0);
 
   const [analytics, setAnalytics] = useState<AnalyticsOverview | null>(null);
   const [stats, setStats] = useState<PlatformStats | null>(null);
@@ -150,6 +154,22 @@ export function AdminDashboardPage() {
       if (pkgRes.packages.length > 0) {
         setBannerPkgId(pkgRes.packages[pkgRes.packages.length - 1].id);
       }
+
+      // Load discovery badge count non-blockingly
+      apiRequest<{
+        schemaReady: boolean;
+        stats: { newCount: number; pendingApprovalCount: number; pendingSourcesCount: number } | null;
+      }>('/api/admin/discovery/overview')
+        .then((d) => {
+          if (d.schemaReady && d.stats) {
+            setDiscoveryBadgeCount(
+              d.stats.newCount + d.stats.pendingApprovalCount + d.stats.pendingSourcesCount
+            );
+          }
+        })
+        .catch(() => {
+          // ignore if discovery schema is not yet initialized
+        });
     } catch (err) {
       setActionMsg({
         type: 'err',
@@ -427,6 +447,7 @@ export function AdminDashboardPage() {
 
   const sidebarItems: Array<{ id: AdminTab; label: string; icon: typeof BarChart3; count?: number }> = [
     { id: 'analytics', label: 'Analitik & Genel Bakış', icon: BarChart3 },
+    { id: 'discovery', label: 'Sunucu Keşif Merkezi', icon: Compass, count: discoveryBadgeCount },
     { id: 'submissions', label: 'Sunucu Başvuruları', icon: ClipboardCheck, count: pendingSubmissionsCount },
     { id: 'servers', label: 'Sunucular', icon: Server },
     { id: 'categories', label: 'Kategoriler', icon: FolderTree },
@@ -1558,6 +1579,14 @@ export function AdminDashboardPage() {
                   </div>
                 )}
               </div>
+            )}
+
+            {/* TAB 8: SUNUCU KEŞİF MERKEZİ */}
+            {tab === 'discovery' && (
+              <DiscoveryCenterTab
+                onPublishedServer={loadAllAdminData}
+                onBadgeCountChange={setDiscoveryBadgeCount}
+              />
             )}
           </>
         )}

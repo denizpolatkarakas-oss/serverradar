@@ -186,6 +186,126 @@ export function initializeDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_servers_type ON servers(server_type);
     CREATE INDEX IF NOT EXISTS idx_page_views_created ON page_views(created_at);
     CREATE INDEX IF NOT EXISTS idx_ad_events_campaign ON advertisement_events(campaign_id, event_type);
+
+    CREATE TABLE IF NOT EXISTS discovery_sources (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      base_url TEXT NOT NULL UNIQUE,
+      source_type TEXT NOT NULL DEFAULT 'listing_site',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      requires_approval INTEGER NOT NULL DEFAULT 0,
+      approval_status TEXT NOT NULL DEFAULT 'approved',
+      reliability_score INTEGER NOT NULL DEFAULT 75,
+      crawl_interval_hours INTEGER NOT NULL DEFAULT 24,
+      discovered_from_url TEXT,
+      last_scanned_at TEXT,
+      last_success_at TEXT,
+      last_error TEXT,
+      error_count INTEGER NOT NULL DEFAULT 0,
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS discovery_candidates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      normalized_name TEXT NOT NULL,
+      canonical_domain TEXT,
+      server_name TEXT NOT NULL,
+      website_url TEXT,
+      promotion_url TEXT,
+      discord_url TEXT,
+      discord_invite_code TEXT,
+      opening_date TEXT,
+      opening_time TEXT,
+      opening_date_confirmed INTEGER NOT NULL DEFAULT 0,
+      server_type TEXT,
+      server_tags TEXT NOT NULL DEFAULT '[]',
+      max_level TEXT,
+      features TEXT NOT NULL DEFAULT '[]',
+      description TEXT,
+      logo_url TEXT,
+      confidence_score INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'new',
+      verification_status TEXT NOT NULL DEFAULT 'unverified',
+      missing_fields TEXT NOT NULL DEFAULT '[]',
+      conflicts TEXT NOT NULL DEFAULT '[]',
+      duplicate_warnings TEXT NOT NULL DEFAULT '[]',
+      source_count INTEGER NOT NULL DEFAULT 1,
+      first_discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+      published_server_id INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+      rejection_reason TEXT,
+      rejected_count INTEGER NOT NULL DEFAULT 0,
+      last_rejected_at TEXT,
+      reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      reviewed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS discovery_candidate_sources (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      candidate_id INTEGER NOT NULL REFERENCES discovery_candidates(id) ON DELETE CASCADE,
+      source_id INTEGER REFERENCES discovery_sources(id) ON DELETE SET NULL,
+      source_name TEXT NOT NULL DEFAULT '',
+      source_url TEXT NOT NULL,
+      extracted_data TEXT NOT NULL DEFAULT '{}',
+      discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (candidate_id, source_url)
+    );
+
+    CREATE TABLE IF NOT EXISTS discovery_scans (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scan_type TEXT NOT NULL DEFAULT 'manual',
+      status TEXT NOT NULL DEFAULT 'queued',
+      trigger_source TEXT,
+      target_source_id INTEGER REFERENCES discovery_sources(id) ON DELETE SET NULL,
+      cursor_state TEXT NOT NULL DEFAULT '{}',
+      started_at TEXT NOT NULL DEFAULT (datetime('now')),
+      completed_at TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      sources_checked INTEGER NOT NULL DEFAULT 0,
+      pages_checked INTEGER NOT NULL DEFAULT 0,
+      candidates_found INTEGER NOT NULL DEFAULT 0,
+      candidates_updated INTEGER NOT NULL DEFAULT 0,
+      duplicates_skipped INTEGER NOT NULL DEFAULT 0,
+      new_sources_discovered INTEGER NOT NULL DEFAULT 0,
+      errors_count INTEGER NOT NULL DEFAULT 0,
+      summary TEXT,
+      notification_read INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS discovery_scan_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scan_id INTEGER NOT NULL REFERENCES discovery_scans(id) ON DELETE CASCADE,
+      source_id INTEGER REFERENCES discovery_sources(id) ON DELETE SET NULL,
+      level TEXT NOT NULL DEFAULT 'info',
+      url TEXT,
+      message TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS discovery_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      cron_enabled INTEGER NOT NULL DEFAULT 1,
+      cron_schedule TEXT NOT NULL DEFAULT '0 3 * * *',
+      max_sources_per_scan INTEGER NOT NULL DEFAULT 6,
+      max_pages_per_source INTEGER NOT NULL DEFAULT 8,
+      max_pages_per_chunk INTEGER NOT NULL DEFAULT 6,
+      request_timeout_ms INTEGER NOT NULL DEFAULT 6000,
+      per_domain_delay_ms INTEGER NOT NULL DEFAULT 450,
+      discover_new_sources INTEGER NOT NULL DEFAULT 1,
+      search_patterns TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_disc_cand_status ON discovery_candidates(status, confidence_score DESC);
+    CREATE INDEX IF NOT EXISTS idx_disc_cand_norm ON discovery_candidates(normalized_name);
+    CREATE INDEX IF NOT EXISTS idx_disc_cand_domain ON discovery_candidates(canonical_domain);
   `);
 
   seedInitialData();
@@ -483,5 +603,49 @@ function seedInitialData(): void {
       'Liste kalitesini korumak amacıyla tüm yeni sunucu başvuruları yönetici onay sürecinden geçtikten sonra yayına alınmaktadır.',
       'Kurallar'
     );
+  }
+
+  const dSetCount = (db.prepare('SELECT COUNT(*) as c FROM discovery_settings').get() as { c: number }).c;
+  if (dSetCount === 0) {
+    db.prepare(`
+      INSERT INTO discovery_settings (
+        id, cron_enabled, cron_schedule, max_sources_per_scan, max_pages_per_source,
+        max_pages_per_chunk, request_timeout_ms, per_domain_delay_ms, discover_new_sources, search_patterns
+      ) VALUES (1, 1, '0 3 * * *', 6, 8, 6, 6000, 450, 1, ?)
+    `).run(
+      JSON.stringify([
+        'Metin2 yeni server açılış',
+        'Metin2 server tanıtım',
+        'Metin2 açılıyor',
+        'Metin2 server açılış tarihi',
+        'Metin2 PvP server',
+        'Metin2 emek server',
+        'Metin2 farm server',
+        'Metin2 global server',
+        'Yakında açılacak Metin2 sunucuları',
+        'Bugün açılan Metin2 serverlar',
+        'Bu hafta açılacak Metin2 serverlar',
+      ])
+    );
+  }
+
+  const dSrcCount = (db.prepare('SELECT COUNT(*) as c FROM discovery_sources').get() as { c: number }).c;
+  if (dSrcCount === 0) {
+    const insSrc = db.prepare(`
+      INSERT INTO discovery_sources (name, base_url, source_type, is_active, requires_approval, approval_status, reliability_score, notes)
+      VALUES (?, ?, ?, 1, 0, 'approved', ?, ?)
+    `);
+    const realSources: Array<[string, string, string, number, string]> = [
+      ['PVPLER.NET Sunucu Listesi', 'https://pvpler.net/metin2-pvp-serverler', 'listing_site', 85, 'Güncel ve yakında açılacak Metin2 PvP sunucu tanıtım rehberi.'],
+      ['Metin2Box Açılış Merkezi', 'https://www.metin2box.com/metin2-serverler', 'listing_site', 85, 'Haftalık Metin2 server açılış takvimi ve tanıtım listesi.'],
+      ['Metin2PvPServers.org', 'https://metin2pvpservers.org/sunucular', 'listing_site', 85, 'Metin2 sunucu profilleri, seviye aralıkları ve açılış tarihleri.'],
+      ['Metin2PvP.com Vitrin', 'https://www.metin2pvp.com/', 'listing_site', 80, 'Köklü Metin2 özel sunucu tanıtım listesi.'],
+      ['Metin2 PvP Serverler RSS', 'https://www.metin2-pvpserverler.com/forums/-/index.rss', 'rss', 75, 'XenForo forum tabanlı herkese açık RSS konu akışı.'],
+      ['M2PvPServerler Forum RSS', 'https://m2pvpserverler.com/forums/-/index.rss', 'rss', 75, 'Herkese açık Metin2 PvP tanıtım forumu RSS akışı.'],
+      ['Metin2UP Topluluk', 'https://www.metin2up.com/', 'forum', 70, 'Metin2 forum ve sunucu topluluk duyuru sayfaları.'],
+    ];
+    for (const s of realSources) {
+      insSrc.run(s[0], s[1], s[2], s[3], s[4]);
+    }
   }
 }

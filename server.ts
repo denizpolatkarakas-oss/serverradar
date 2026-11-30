@@ -4,6 +4,8 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './server/api.ts';
 import { resolveSessionSecret } from './server/auth.ts';
+import { createSqliteDiscoveryStore } from './server/discovery/repo-sqlite.ts';
+import { createSupabaseDiscoveryStore } from './server/discovery/repo-supabase.ts';
 import { getStore } from './server/store.ts';
 import { isSupabaseConfigured } from './server/supabase.ts';
 
@@ -11,6 +13,8 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 const store = getStore();
+const discoveryStore =
+  store.mode === 'supabase' ? createSupabaseDiscoveryStore() : createSqliteDiscoveryStore();
 
 const apiApp = createApiApp((c) => {
   const clientIp =
@@ -20,6 +24,7 @@ const apiApp = createApiApp((c) => {
 
   return {
     store,
+    discoveryStore,
     supabaseConfigured: isSupabaseConfigured(),
     sessionSecret: resolveSessionSecret(
       process.env.SESSION_SECRET,

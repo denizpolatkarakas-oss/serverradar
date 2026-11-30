@@ -1,6 +1,8 @@
 import type { ExecutionContext } from 'hono';
 import { createApiApp } from './server/api.ts';
 import { resolveSessionSecret } from './server/auth.ts';
+import { runCronDiscoveryScan } from './server/discovery/engine.ts';
+import { createSupabaseDiscoveryStore } from './server/discovery/repo-supabase.ts';
 import { createSupabaseStore } from './server/store-supabase.ts';
 import { isSupabaseConfigured, type SupabaseRuntimeEnv } from './server/supabase.ts';
 
@@ -11,6 +13,11 @@ export interface WorkerEnv extends SupabaseRuntimeEnv {
   SESSION_SECRET?: string;
   ADMIN_PASSCODE?: string;
   NODE_ENV?: string;
+}
+
+interface ScheduledControllerLike {
+  cron: string;
+  scheduledTime: number;
 }
 
 function readEnvValue(env: WorkerEnv | undefined, key: keyof WorkerEnv): string | undefined {
@@ -26,12 +33,16 @@ function readEnvValue(env: WorkerEnv | undefined, key: keyof WorkerEnv): string 
   return undefined;
 }
 
-const apiApp = createApiApp((c) => {
-  const env = (c.env || {}) as WorkerEnv;
-  const supabaseEnv: SupabaseRuntimeEnv = {
+function resolveSupabaseEnv(env: WorkerEnv | undefined): SupabaseRuntimeEnv {
+  return {
     SUPABASE_URL: readEnvValue(env, 'SUPABASE_URL'),
     SUPABASE_SECRET_KEY: readEnvValue(env, 'SUPABASE_SECRET_KEY'),
   };
+}
+
+const apiApp = createApiApp((c) => {
+  const env = (c.env || {}) as WorkerEnv;
+  const supabaseEnv = resolveSupabaseEnv(env);
   const configured = isSupabaseConfigured(supabaseEnv);
   const clientIp =
     c.req.header('cf-connecting-ip') ||
@@ -40,6 +51,7 @@ const apiApp = createApiApp((c) => {
 
   return {
     store: configured ? createSupabaseStore(() => supabaseEnv) : null,
+    discoveryStore: configured ? createSupabaseDiscoveryStore(() => supabaseEnv) : null,
     supabaseConfigured: configured,
     sessionSecret: resolveSessionSecret(
       readEnvValue(env, 'SESSION_SECRET'),
@@ -70,5 +82,25 @@ export default {
     }
 
     return new Response('Statik varlık bağlamı (ASSETS) yapılandırılmamış.', { status: 500 });
+  },
+
+  async scheduled(
+    _controller: ScheduledControllerLike,
+    env: WorkerEnv,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    const supabaseEnv = resolveSupabaseEnv(env);
+    if (!isSupabaseConfigured(supabaseEnv)) {
+      return;
+    }
+    const discoveryStore = createSupabaseDiscoveryStore(() => supabaseEnv);
+    ctx.waitUntil(
+      runCronDiscoveryScan(discoveryStore).catch((err) => {
+        console.error(
+          'Zamanlanmış keşif hatası:',
+          err instanceof Error ? err.message : String(err)
+        );
+      })
+    );
   },
 };

@@ -8,10 +8,13 @@ import {
   verifyPassword,
   verifyToken,
 } from './auth.ts';
+import { registerDiscoveryRoutes } from './discovery/routes.ts';
+import type { DiscoveryStore } from './discovery/types.ts';
 import type { AuthUserRecord, DataStore } from './store-types.ts';
 
 export interface ApiRuntimeContext {
   store: DataStore | null;
+  discoveryStore?: DiscoveryStore | null;
   supabaseConfigured: boolean;
   sessionSecret?: string;
   adminPasscode?: string;
@@ -24,7 +27,7 @@ type HonoVariables = {
   user?: AuthUserRecord;
 };
 
-type ApiAppEnv = {
+export type ApiAppEnv = {
   Variables: HonoVariables;
 };
 
@@ -1272,6 +1275,15 @@ export function createApiApp(
   app.get('/api/admin/contact-messages', requireStore, requireAuth, requireAdmin, async (c) => {
     const messages = await getStoreOrThrow(c).listContactMessages();
     return c.json({ messages });
+  });
+
+  // -------------------- AUTONOMOUS DISCOVERY ROUTES --------------------
+  registerDiscoveryRoutes(app, {
+    requireStore,
+    requireAuth,
+    requireAdmin,
+    getDiscoveryStore: (c) => c.get('runtime').discoveryStore ?? null,
+    readBody,
   });
 
   // Return JSON 404 for unmatched /api/* routes so they never fall back to SPA HTML

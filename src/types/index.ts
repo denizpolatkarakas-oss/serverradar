@@ -217,3 +217,173 @@ export interface AnalyticsOverview {
     ctr: number;
   }>;
 }
+
+export type DiscoverySourceType =
+  | 'listing_site'
+  | 'forum'
+  | 'rss'
+  | 'sitemap'
+  | 'announcement'
+  | 'blog'
+  | 'discord_directory'
+  | 'search_discovery';
+
+export type DiscoveryApprovalStatus = 'pending' | 'approved' | 'rejected';
+export type DiscoveryCandidateStatus = 'new' | 'pending_approval' | 'published' | 'rejected';
+export type DiscoveryVerificationStatus = 'unverified' | 'partial' | 'verified' | 'conflicted';
+export type DiscoveryScanType = 'manual' | 'source' | 'cron' | 'resume' | 'retry_failed' | 'search';
+export type DiscoveryScanStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed';
+
+export interface DiscoverySource {
+  id: number;
+  name: string;
+  base_url: string;
+  source_type: DiscoverySourceType;
+  is_active: boolean;
+  requires_approval: boolean;
+  approval_status: DiscoveryApprovalStatus;
+  reliability_score: number;
+  crawl_interval_hours: number;
+  discovered_from_url: string | null;
+  last_scanned_at: string | null;
+  last_success_at: string | null;
+  last_error: string | null;
+  error_count: number;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DiscoveryFieldConflictValue {
+  value: string;
+  source_url: string;
+  source_name: string;
+}
+
+export interface DiscoveryFieldConflict {
+  field: 'opening_date' | 'opening_time' | 'website_url' | 'discord_url' | 'server_type' | 'max_level';
+  values: DiscoveryFieldConflictValue[];
+}
+
+export interface DiscoveryDuplicateWarning {
+  candidate_id?: number;
+  published_server_id?: number;
+  matched_name: string;
+  reason: string;
+  similarity: number;
+}
+
+export interface DiscoveryCandidateSource {
+  id: number;
+  candidate_id: number;
+  source_id: number | null;
+  source_name: string;
+  source_url: string;
+  extracted_data: Record<string, unknown>;
+  discovered_at: string;
+  last_checked_at: string;
+}
+
+export interface DiscoveryCandidate {
+  id: number;
+  normalized_name: string;
+  canonical_domain: string | null;
+  server_name: string;
+  website_url: string | null;
+  promotion_url: string | null;
+  discord_url: string | null;
+  discord_invite_code: string | null;
+  opening_date: string | null;
+  opening_time: string | null;
+  opening_date_confirmed: boolean;
+  server_type: string | null;
+  server_tags: string[];
+  max_level: string | null;
+  features: string[];
+  description: string | null;
+  logo_url: string | null;
+  confidence_score: number;
+  status: DiscoveryCandidateStatus;
+  verification_status: DiscoveryVerificationStatus;
+  missing_fields: string[];
+  conflicts: DiscoveryFieldConflict[];
+  duplicate_warnings: DiscoveryDuplicateWarning[];
+  source_count: number;
+  first_discovered_at: string;
+  last_seen_at: string;
+  published_server_id: number | null;
+  published_server_slug?: string | null;
+  rejection_reason: string | null;
+  rejected_count: number;
+  last_rejected_at: string | null;
+  reviewed_by: EntityId | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  sources?: DiscoveryCandidateSource[];
+}
+
+export interface DiscoveryScan {
+  id: number;
+  scan_type: DiscoveryScanType;
+  status: DiscoveryScanStatus;
+  trigger_source: string | null;
+  target_source_id: number | null;
+  cursor_state: {
+    queue: Array<{ url: string; source_name: string; kind: string }>;
+  };
+  started_at: string;
+  completed_at: string | null;
+  duration_ms: number;
+  sources_checked: number;
+  pages_checked: number;
+  candidates_found: number;
+  candidates_updated: number;
+  duplicates_skipped: number;
+  new_sources_discovered: number;
+  errors_count: number;
+  summary: string | null;
+  notification_read: boolean;
+  updated_at: string;
+}
+
+export interface DiscoveryScanLog {
+  id: number;
+  scan_id: number;
+  source_id: number | null;
+  level: 'info' | 'warn' | 'error';
+  url: string | null;
+  message: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface DiscoverySettings {
+  id: number;
+  cron_enabled: boolean;
+  cron_schedule: string;
+  max_sources_per_scan: number;
+  max_pages_per_source: number;
+  max_pages_per_chunk: number;
+  request_timeout_ms: number;
+  per_domain_delay_ms: number;
+  discover_new_sources: boolean;
+  search_patterns: string[];
+  updated_at: string;
+}
+
+export interface DiscoveryOverviewStats {
+  totalCandidates: number;
+  todayFound: number;
+  weekFound: number;
+  newCount: number;
+  pendingApprovalCount: number;
+  publishedCount: number;
+  rejectedCount: number;
+  activeSourcesCount: number;
+  pendingSourcesCount: number;
+  errorSourcesCount: number;
+  lastScan: DiscoveryScan | null;
+  unreadScanNotification: DiscoveryScan | null;
+}
+
