@@ -94,7 +94,8 @@ function writeStoredOpenState(open: boolean): void {
 }
 
 const REQUEST_TIMEOUT_MS = 12000;
-const AI_MESSAGE_TIMEOUT_MS = 22000;
+const AI_MESSAGE_TIMEOUT_MS = 32000;
+const SLOW_RESPONSE_NOTICE_DELAY_MS = 5500;
 
 async function supportFetch<T>(
   url: string,
@@ -193,6 +194,7 @@ export function LiveSupportWidget() {
   const [failedDraft, setFailedDraft] = useState<string | null>(null);
   const [isBootstrapping, setIsBootstrapping] = useState(false);
   const [isSending, setIsSending] = useState(false);
+  const [isSlowResponse, setIsSlowResponse] = useState(false);
   const [isActionBusy, setIsActionBusy] = useState(false);
   const [dismissedHandoffMsgId, setDismissedHandoffMsgId] = useState<number | null>(null);
   const [errorState, setErrorState] = useState<{
@@ -206,10 +208,22 @@ export function LiveSupportWidget() {
   const prevUserIdRef = useRef<string | number | null | undefined>(undefined);
   const lastMessageIdRef = useRef<number>(0);
   const inFlightPollRef = useRef<boolean>(false);
+  const isSendingRef = useRef<boolean>(false);
 
   useEffect(() => {
     lastMessageIdRef.current = messages.length > 0 ? messages[messages.length - 1].id : 0;
   }, [messages]);
+
+  useEffect(() => {
+    if (!isSending || conversation?.mode !== 'ai') {
+      setIsSlowResponse(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setIsSlowResponse(true);
+    }, SLOW_RESPONSE_NOTICE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [isSending, conversation?.mode]);
 
   useEffect(() => {
     writeStoredOpenState(isOpen);
@@ -370,7 +384,9 @@ export function LiveSupportWidget() {
 
   const sendMessageContent = async (rawText: string) => {
     const clean = rawText.replace(/\r\n/g, '\n').trim();
-    if (!clean || isSending || !conversation || conversation.status === 'closed') return;
+    if (!clean || isSending || isSendingRef.current || !conversation || conversation.status === 'closed') {
+      return;
+    }
     if (clean.length > MAX_MESSAGE_LENGTH) {
       setErrorState({
         message: `Mesaj en fazla ${MAX_MESSAGE_LENGTH} karakter olabilir.`,
@@ -380,7 +396,10 @@ export function LiveSupportWidget() {
       return;
     }
 
+    const lastKnownIdBeforeSend = lastMessageIdRef.current;
+    isSendingRef.current = true;
     setIsSending(true);
+    setIsSlowResponse(false);
     setErrorState(null);
     setFailedDraft(null);
     setPendingUserText(clean);
@@ -404,6 +423,7 @@ export function LiveSupportWidget() {
       );
     } catch (err) {
       setPendingUserText(null);
+
       if (err instanceof SupportClientError) {
         if (err.conversation) {
           setConversation(err.conversation);
@@ -415,24 +435,92 @@ export function LiveSupportWidget() {
             canRetrySend: false,
             suggestHandoff: true,
           });
+          return;
+        }
+      }
+
+      // If no userMessage payload came back (e.g. client timeout or connection drop after sending),
+      // verify with the server before ever allowing a resend to avoid duplicate user messages.
+      try {
+        const params = new URLSearchParams();
+        params.set('uuid', conversation.public_uuid);
+        if (lastKnownIdBeforeSend > 0) {
+          params.set('afterId', String(lastKnownIdBeforeSend));
+        }
+        const synced = await supportFetch<{
+          conversation: SupportConversationView | null;
+          messages: SupportMessageView[];
+        }>(`/api/support/sessions/current?${params.toString()}`, {
+          timeoutMs: 8000,
+        });
+
+        if (synced.conversation) {
+          setConversation(synced.conversation);
+        }
+        const syncedMessages = synced.messages || [];
+        if (syncedMessages.length > 0) {
+          setMessages((prev) => mergeMessages(prev, syncedMessages));
+        }
+
+        const matchedSavedUser = syncedMessages.find(
+          (m) => m.sender_type === 'user' && m.content.trim() === clean
+        );
+
+        if (matchedSavedUser) {
+          const replyAfterSaved = syncedMessages.some(
+            (m) =>
+              m.id > matchedSavedUser.id &&
+              (m.sender_type === 'ai' || m.sender_type === 'admin')
+          );
+          if (replyAfterSaved) {
+            setErrorState(null);
+          } else {
+            setErrorState({
+              message:
+                err instanceof SupportClientError
+                  ? `${err.message} Mesajınız kaydedildi; dilerseniz canlı desteğe bağlanabilirsiniz.`
+                  : 'Yanıt alınamadı ancak mesajınız kaydedildi. Dilerseniz canlı desteğe bağlanabilirsiniz.',
+              canRetrySend: false,
+              suggestHandoff: true,
+            });
+          }
+          return;
+        }
+
+        setFailedDraft(clean);
+        setErrorState({
+          message:
+            err instanceof SupportClientError
+              ? err.message
+              : 'Mesaj gönderilirken bağlantı hatası oluştu.',
+          canRetrySend: true,
+          suggestHandoff: false,
+        });
+      } catch {
+        const isClientTimeout = err instanceof SupportClientError && err.status === 504;
+        if (isClientTimeout) {
+          setErrorState({
+            message:
+              'Bağlantı zaman aşımına uğradı. Mükerrer gönderimi önlemek için tekrar göndermeden önce bekleyebilir veya canlı desteğe bağlanabilirsiniz.',
+            canRetrySend: false,
+            suggestHandoff: true,
+          });
         } else {
           setFailedDraft(clean);
           setErrorState({
-            message: err.message,
+            message:
+              err instanceof SupportClientError
+                ? err.message
+                : 'Mesaj gönderilirken bağlantı hatası oluştu.',
             canRetrySend: true,
             suggestHandoff: false,
           });
         }
-      } else {
-        setFailedDraft(clean);
-        setErrorState({
-          message: 'Mesaj gönderilirken bağlantı hatası oluştu.',
-          canRetrySend: true,
-          suggestHandoff: false,
-        });
       }
     } finally {
+      isSendingRef.current = false;
       setIsSending(false);
+      setIsSlowResponse(false);
       textareaRef.current?.focus();
     }
   };
@@ -740,7 +828,11 @@ export function LiveSupportWidget() {
                 </div>
                 <div className="rounded-xl px-3.5 py-2.5 bg-[#141824] border border-white/10 text-xs text-[#C2BCB0] flex items-center gap-2">
                   <Loader2 className="w-3.5 h-3.5 text-[#D4AF37] animate-spin shrink-0" />
-                  <span>Yanıt hazırlanıyor...</span>
+                  <span>
+                    {isSlowResponse
+                      ? 'Yoğunluk nedeniyle yanıt biraz daha uzun sürebilir, lütfen bekleyin...'
+                      : 'Yanıt hazırlanıyor...'}
+                  </span>
                 </div>
               </div>
             )}

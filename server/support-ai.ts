@@ -28,14 +28,15 @@ export interface GenerateSupportReplyResult {
   model: string;
 }
 
-const AI_REQUEST_TIMEOUT_MS = 15000;
+const AI_REQUEST_TIMEOUT_MS = 25000;
 const SUMMARY_REQUEST_TIMEOUT_MS = 8000;
 
 const GEMINI_MAX_RETRIES = 2;
 const GEMINI_MAX_ATTEMPTS = GEMINI_MAX_RETRIES + 1;
 const GEMINI_RETRY_BASE_DELAYS_MS = [1000, 2000] as const;
 const GEMINI_RETRY_JITTER_MAX_MS = 250;
-const GEMINI_MIN_ATTEMPT_BUDGET_MS = 1500;
+const GEMINI_MIN_ATTEMPT_BUDGET_MS = 3000;
+const GEMINI_NON_FINAL_ATTEMPT_SHARE = 0.54;
 
 export type SupportAiErrorCode =
   | 'MISSING_API_KEY'
@@ -149,7 +150,7 @@ function sanitizeHistoryTurns(history: SupportAiHistoryTurn[] | undefined): stri
   if (!history || history.length === 0) {
     return '(Önceki mesaj yok)';
   }
-  const recent = history.slice(-10);
+  const recent = history.slice(-6);
   return recent
     .map((turn, idx) => {
       const roleTag =
@@ -164,7 +165,7 @@ function sanitizeHistoryTurns(history: SupportAiHistoryTurn[] | undefined): stri
       const cleanContent = String(turn.content || '')
         .replace(/\r\n/g, '\n')
         .trim()
-        .slice(0, 500);
+        .slice(0, 350);
       return `${idx + 1}. [${roleTag}${label}]: ${cleanContent}`;
     })
     .join('\n');
@@ -340,10 +341,14 @@ const NON_RETRYABLE_API_STATUSES = new Set([
 
 function classifyGeminiRetryability(
   info: ParsedGeminiErrorInfo,
-  didTimeout: boolean
+  didTimeout: boolean,
+  didHitOverallDeadline = didTimeout
 ): { retryable: boolean; reason: string } {
-  if (didTimeout) {
+  if (didHitOverallDeadline) {
     return { retryable: false, reason: 'timeout_exceeded' };
+  }
+  if (didTimeout) {
+    return { retryable: true, reason: 'attempt_timeout_retryable' };
   }
 
   const normalizedApiStatus = info.apiStatus.trim().toUpperCase();
@@ -625,6 +630,43 @@ function parseStructuredReply(
   };
 }
 
+function computeAttemptTimeoutMs(
+  attempt: number,
+  remainingBudgetMs: number,
+  totalTimeoutMs: number
+): { attemptTimeoutMs: number; isCappedBeforeDeadline: boolean } {
+  if (attempt >= GEMINI_MAX_ATTEMPTS) {
+    return {
+      attemptTimeoutMs: remainingBudgetMs,
+      isCappedBeforeDeadline: false,
+    };
+  }
+
+  const nextRetryBaseMs =
+    GEMINI_RETRY_BASE_DELAYS_MS[Math.min(attempt - 1, GEMINI_RETRY_BASE_DELAYS_MS.length - 1)];
+  const nextRetryMaxDelayMs = nextRetryBaseMs + GEMINI_RETRY_JITTER_MAX_MS;
+  const reserveForNextAttemptMs = nextRetryMaxDelayMs + GEMINI_MIN_ATTEMPT_BUDGET_MS;
+
+  if (remainingBudgetMs <= reserveForNextAttemptMs + GEMINI_MIN_ATTEMPT_BUDGET_MS) {
+    return {
+      attemptTimeoutMs: remainingBudgetMs,
+      isCappedBeforeDeadline: false,
+    };
+  }
+
+  const proportionalCapMs = Math.max(
+    GEMINI_MIN_ATTEMPT_BUDGET_MS,
+    Math.floor(totalTimeoutMs * GEMINI_NON_FINAL_ATTEMPT_SHARE)
+  );
+  const maxWithoutStarvingNextMs = remainingBudgetMs - reserveForNextAttemptMs;
+  const cappedMs = Math.min(remainingBudgetMs, proportionalCapMs, maxWithoutStarvingNextMs);
+
+  return {
+    attemptTimeoutMs: Math.max(GEMINI_MIN_ATTEMPT_BUDGET_MS, cappedMs),
+    isCappedBeforeDeadline: cappedMs < remainingBudgetMs,
+  };
+}
+
 async function executeGeminiWithRetry<T>(options: {
   operation: 'reply' | 'summary';
   totalTimeoutMs: number;
@@ -644,13 +686,21 @@ async function executeGeminiWithRetry<T>(options: {
       });
     }
 
+    const { attemptTimeoutMs, isCappedBeforeDeadline } = computeAttemptTimeoutMs(
+      attempt,
+      remainingBudgetMs,
+      options.totalTimeoutMs
+    );
+
     const controller = new AbortController();
     let didTimeout = false;
+    let didHitOverallDeadline = false;
     const attemptStartedAt = Date.now();
     const timeoutId = setTimeout(() => {
       didTimeout = true;
+      didHitOverallDeadline = !isCappedBeforeDeadline || Date.now() >= overallDeadline - 10;
       controller.abort();
-    }, remainingBudgetMs);
+    }, attemptTimeoutMs);
 
     try {
       const response = await options.invoke(controller.signal);
@@ -679,7 +729,7 @@ async function executeGeminiWithRetry<T>(options: {
       const attemptElapsedMs = Date.now() - attemptStartedAt;
       const totalElapsedMs = Date.now() - totalStartedAt;
       const info = extractGeminiErrorInfo(err);
-      const retryability = classifyGeminiRetryability(info, didTimeout);
+      const retryability = classifyGeminiRetryability(info, didTimeout, didHitOverallDeadline);
       const hasRetryLeft = attempt < GEMINI_MAX_ATTEMPTS;
       const desiredDelayMs = hasRetryLeft ? computeRetryDelayMs(attempt - 1) : 0;
       const remainingAfterAttemptMs = overallDeadline - Date.now();
@@ -693,7 +743,9 @@ async function executeGeminiWithRetry<T>(options: {
           ? retryability.reason
           : !hasRetryLeft
             ? 'max_retries_exhausted'
-            : 'timeout_budget_exhausted';
+            : didTimeout
+              ? 'timeout_exceeded'
+              : 'timeout_budget_exhausted';
 
       logSupportAi(willRetry ? 'warn' : 'error', {
         event: 'gemini_attempt',
@@ -706,6 +758,7 @@ async function executeGeminiWithRetry<T>(options: {
         errName: info.errName,
         errCode: info.errCode,
         didTimeout,
+        attemptTimeoutMs,
         willRetry,
         ...(willRetry ? { retryDelayMs: desiredDelayMs } : { retryStopReason }),
         elapsedMs: attemptElapsedMs,
