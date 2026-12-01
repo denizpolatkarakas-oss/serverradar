@@ -324,10 +324,13 @@ export function TopPlacementBanner({
                   src={resolvedDesktop.imageUrl}
                   alt={resolvedDesktop.title}
                   fallbackTitle={resolvedDesktop.title}
-                  className={`w-full h-full ${slotConfig.objectFitClass} group-hover:scale-[1.01] transition-transform duration-300`}
+                  className={
+                    slotConfig.desktopImageClass ||
+                    `w-full h-full ${slotConfig.objectFitClass} group-hover:scale-[1.01] transition-transform duration-300`
+                  }
                 />
               ) : (
-                <div className="w-full h-full flex items-center justify-center px-6">
+                <div className="w-full h-[120px] flex items-center justify-center px-6">
                   <span className="font-display text-lg font-bold text-[#E8C966]">
                     {resolvedDesktop.title}
                   </span>
@@ -339,7 +342,7 @@ export function TopPlacementBanner({
             </div>
 
             {(resolvedDesktop.title || resolvedDesktop.subtitle || resolvedDesktop.targetUrl) && (
-              <div className="px-4 py-2 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-4">
+              <div className="px-4 py-2.5 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-4">
                 <div className="min-w-0 flex items-center gap-3">
                   <span className="font-display text-sm font-bold text-[#F5F2EB] truncate group-hover:text-[#E8C966] transition-colors">
                     {resolvedDesktop.title}
@@ -375,10 +378,12 @@ export function TopPlacementBanner({
                   src={resolvedMobile.imageUrl}
                   alt={resolvedMobile.title}
                   fallbackTitle={resolvedMobile.title}
-                  className={`w-full h-full ${slotConfig.objectFitClass}`}
+                  className={
+                    slotConfig.mobileImageClass || `w-full h-full ${slotConfig.objectFitClass}`
+                  }
                 />
               ) : (
-                <div className="w-full h-full flex items-center justify-center px-4 text-center">
+                <div className="w-full h-[96px] flex items-center justify-center px-4 text-center">
                   <span className="font-display text-sm font-bold text-[#E8C966]">
                     {resolvedMobile.title}
                   </span>

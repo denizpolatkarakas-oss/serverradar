@@ -15,10 +15,14 @@ export interface AdSlotLayoutConfig {
   recommendedSizeText: string;
   /** Desktop CSS size classes for visual media frame */
   desktopFrameClass: string;
+  /** Optional Desktop image sizing class override */
+  desktopImageClass?: string;
   /** Desktop rail container width classes */
   desktopRailClass?: string;
   /** Mobile CSS size classes for visual media frame */
   mobileFrameClass: string;
+  /** Optional Mobile image sizing class override */
+  mobileImageClass?: string;
   /** Image object-fit mode */
   objectFitClass: 'object-contain' | 'object-cover';
   /** Empty placeholder height classes */
@@ -35,10 +39,12 @@ export const AD_SLOT_CONFIGS: Record<UnifiedPlacementSlotKey, AdSlotLayoutConfig
     shortLabel: 'Üst Orta Alan',
     description:
       'Masaüstü ve mobil tüm ziyaretçilerde üst kısımda geniş yatay vitrin olarak görünür.',
-    recommendedSizeText: 'Önerilen oran: Geniş Yatay (1200×180 px veya 970×150 px)',
-    desktopFrameClass: 'h-[112px] sm:h-[132px] lg:h-[152px] w-full',
-    mobileFrameClass: 'h-[96px] sm:h-[116px] w-full',
-    objectFitClass: 'object-contain',
+    recommendedSizeText: 'Önerilen oran: Geniş Yatay (2048×768 px veya 1200×300 px)',
+    desktopFrameClass: 'w-full',
+    desktopImageClass: 'w-full h-auto max-h-[520px] block object-cover object-center',
+    mobileFrameClass: 'w-full',
+    mobileImageClass: 'w-full h-auto max-h-[240px] sm:max-h-[320px] block object-cover object-center',
+    objectFitClass: 'object-cover',
     emptyDesktopClass: 'h-[104px] lg:h-[120px]',
     emptyMobileClass: 'h-[84px]',
     emptyResponsiveClass: 'h-[84px] md:h-[108px] lg:h-[120px]',
