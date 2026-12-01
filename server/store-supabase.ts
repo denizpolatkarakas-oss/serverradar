@@ -1577,23 +1577,52 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     async listAdminPlacements() {
       await expireEndedSupabaseAds();
       const supabase = client();
+      const selectCols =
+        '*, advertising_campaigns(server_name, banner_title, banner_subtitle, banner_image, target_url)';
       const res = await supabase
         .from('ad_placements')
-        .select(
-          '*, advertising_campaigns(server_name, banner_title, banner_subtitle, banner_image, target_url)'
-        )
+        .select(selectCols)
         .order('id', { ascending: true });
       if (isSchemaNotMigratedError(res.error)) {
         return [];
       }
-      const rows = assertOk(res, 'listAdminPlacements') || [];
+      let rows = assertOk(res, 'listAdminPlacements') || [];
+      const existingKeys = new Set(rows.map((r) => String((r as Record<string, unknown>).slot_key)));
+      const sliderDefaults = [
+        { slot_key: 'home_slider_1', name: 'Ana Sayfa Slider – 1. Görsel' },
+        { slot_key: 'home_slider_2', name: 'Ana Sayfa Slider – 2. Görsel' },
+        { slot_key: 'home_slider_3', name: 'Ana Sayfa Slider – 3. Görsel' },
+        { slot_key: 'home_slider_4', name: 'Ana Sayfa Slider – 4. Görsel' },
+        { slot_key: 'home_slider_5', name: 'Ana Sayfa Slider – 5. Görsel' },
+      ];
+      const missingSliders = sliderDefaults.filter((s) => !existingKeys.has(s.slot_key));
+      if (missingSliders.length > 0) {
+        const upRes = await supabase.from('ad_placements').upsert(
+          missingSliders.map((s) => ({
+            slot_key: s.slot_key,
+            name: s.name,
+            device_type: 'desktop',
+            is_active: false,
+            status: 'inactive',
+            popup_cooldown_hours: 12,
+          })),
+          { onConflict: 'slot_key', ignoreDuplicates: true }
+        );
+        if (!upRes.error) {
+          const refreshed = await supabase
+            .from('ad_placements')
+            .select(selectCols)
+            .order('id', { ascending: true });
+          rows = assertOk(refreshed, 'listAdminPlacements:refresh') || rows;
+        }
+      }
       return rows.map((r) => formatPlacementRowSupabase(r as Record<string, unknown>));
     },
 
     async updateAdPlacement(slotOrId, input) {
       const supabase = client();
       const idNum = toPositiveInt(slotOrId);
-      const existing = assertOk(
+      let existing = assertOk(
         idNum
           ? await supabase.from('ad_placements').select('*').eq('id', idNum).maybeSingle()
           : await supabase
@@ -1603,6 +1632,36 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
               .maybeSingle(),
         'updateAdPlacement:get'
       );
+      if (!existing && !idNum && /^home_slider_[1-5]$/.test(String(slotOrId))) {
+        const idx = String(slotOrId).slice(-1);
+        const ins = await supabase
+          .from('ad_placements')
+          .upsert(
+            {
+              slot_key: String(slotOrId),
+              name: `Ana Sayfa Slider – ${idx}. Görsel`,
+              device_type: 'desktop',
+              is_active: false,
+              status: 'inactive',
+              popup_cooldown_hours: 12,
+            },
+            { onConflict: 'slot_key', ignoreDuplicates: true }
+          )
+          .select('*')
+          .maybeSingle();
+        if (!ins.error && ins.data) {
+          existing = ins.data;
+        } else {
+          existing = assertOk(
+            await supabase
+              .from('ad_placements')
+              .select('*')
+              .eq('slot_key', String(slotOrId))
+              .maybeSingle(),
+            'updateAdPlacement:getAfterEnsure'
+          );
+        }
+      }
       if (!existing) return null;
 
       const isActive =

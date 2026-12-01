@@ -1,8 +1,7 @@
 import { ArrowRight, Calendar, ChevronRight, Flame, Search, Sparkles, TrendingUp } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { AdBanner } from '../components/AdBanner.tsx';
-import { MobileInlineAd } from '../components/AdPlacements.tsx';
-import { ResilientImage } from '../components/ResilientImage.tsx';
+import { HomeAdSlider, MobileInlineAd } from '../components/AdPlacements.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, formatDateTr } from '../lib/api.ts';
@@ -11,7 +10,6 @@ import type {
   AdvertisingCampaign,
   Announcement,
   Category,
-  PlatformStats,
   ServerItem,
 } from '../types/index.ts';
 
@@ -23,17 +21,18 @@ interface HomeData {
   categories: Category[];
   banners: AdvertisingCampaign[];
   announcements: Announcement[];
-  stats: PlatformStats;
 }
 
 export function HomePage({
   mobileInlinePlacement,
   leftPlacement,
   rightPlacement,
+  sliderPlacements,
 }: {
   mobileInlinePlacement?: AdPlacement;
   leftPlacement?: AdPlacement;
   rightPlacement?: AdPlacement;
+  sliderPlacements?: Array<AdPlacement | undefined>;
 } = {}) {
   const { navigate, setSeoMeta } = useRouter();
   const [data, setData] = useState<HomeData | null>(null);
@@ -81,108 +80,55 @@ export function HomePage({
 
   return (
     <div className="min-h-screen bg-[#08090D]">
-      {/* Hero Section */}
-      <section className="relative overflow-hidden border-b border-white/[0.08]">
-        <div className="absolute inset-0">
-          <ResilientImage
-            src="/src/assets/images/hero_citadel_banner_1796015545194.jpg"
-            alt="ServerRadar Karanlık Kale Manzarası"
-            className="w-full h-full object-cover object-center opacity-55"
-          />
-          <div className="absolute inset-0 bg-gradient-to-b from-[#08090D]/70 via-[#08090D]/75 to-[#08090D]" />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#08090D]/90 via-[#08090D]/45 to-transparent" />
-        </div>
+      {/* Center 5-Page Ad Slider & Search Bar */}
+      <section aria-label="Öne Çıkan Reklam Vitrini" className="border-b border-white/[0.08] bg-[#08090D]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-6 space-y-5">
+          <HomeAdSlider placements={sliderPlacements} />
 
-        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-16 pb-20 sm:pt-24 sm:pb-24">
-          <div className="max-w-3xl">
-            <p className="text-xs sm:text-sm font-medium tracking-widest uppercase text-[#E8C966] mb-4">
-              Türkiye Metin2 Private Server Rehberi
-            </p>
-            <h1 className="font-display text-4xl sm:text-5xl lg:text-6xl font-bold text-[#F7F4EC] leading-[1.1] tracking-tight">
-              Yeni Dünyalar. Yeni Maceralar.
-            </h1>
-            <p className="mt-5 text-base sm:text-lg text-[#C6C0B5] leading-relaxed max-w-2xl">
-              Açılacak en güncel Emek, Farm, PvP ve Orta Emek Metin2 sunucularını tek noktadan
-              keşfedin, açılış geri sayımlarını takip edin ve doğrulanmış sunucu listelerine ulaşın.
-            </p>
+          {/* Search Bar */}
+          <form
+            onSubmit={handleHeroSearch}
+            className="p-2 rounded-xl bg-[#10131C]/95 border border-white/[0.12] shadow-xl flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+          >
+            <div className="flex items-center gap-3 flex-1 px-3 py-2">
+              <Search className="w-5 h-5 text-[#D4AF37] shrink-0" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Sunucu adı, seviye aralığı veya özellik ara..."
+                aria-label="Sunucu ara"
+                className="w-full bg-transparent text-sm sm:text-base text-[#F5F2EB] placeholder-[#7D786F] focus:outline-none"
+              />
+            </div>
 
-            {/* Large Search Bar */}
-            <form
-              onSubmit={handleHeroSearch}
-              className="mt-8 p-2 rounded-xl bg-[#10131C]/95 border border-white/[0.12] shadow-2xl flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
-            >
-              <div className="flex items-center gap-3 flex-1 px-3 py-2">
-                <Search className="w-5 h-5 text-[#D4AF37] shrink-0" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Sunucu adı, seviye aralığı veya özellik ara..."
-                  aria-label="Sunucu ara"
-                  className="w-full bg-transparent text-sm sm:text-base text-[#F5F2EB] placeholder-[#7D786F] focus:outline-none"
-                />
-              </div>
-
-              <div className="sm:border-l border-white/[0.08] sm:pl-2">
-                <select
-                  value={searchType}
-                  onChange={(e) => setSearchType(e.target.value)}
-                  aria-label="Sunucu türü seçin"
-                  className="w-full sm:w-40 bg-[#161A25] text-sm text-[#E8E6E1] px-3 py-2.5 rounded-lg border border-white/[0.06] focus:outline-none focus:border-[#D4AF37]"
-                >
-                  <option value="Tümü">Tüm Türler</option>
-                  {(data?.categories ?? []).map((cat) => (
-                    <option key={cat.id} value={cat.name}>
-                      {cat.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <button
-                type="submit"
-                className="px-6 py-3 rounded-lg bg-[#D4AF37] text-[#08090D] font-semibold text-sm hover:bg-[#E8C966] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            <div className="sm:border-l border-white/[0.08] sm:pl-2">
+              <select
+                value={searchType}
+                onChange={(e) => setSearchType(e.target.value)}
+                aria-label="Sunucu türü seçin"
+                className="w-full sm:w-40 bg-[#161A25] text-sm text-[#E8E6E1] px-3 py-2.5 rounded-lg border border-white/[0.06] focus:outline-none focus:border-[#D4AF37]"
               >
-                Sunucu Ara
-              </button>
-            </form>
-          </div>
+                <option value="Tümü">Tüm Türler</option>
+                {(data?.categories ?? []).map((cat) => (
+                  <option key={cat.id} value={cat.name}>
+                    {cat.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              type="submit"
+              className="px-6 py-3 rounded-lg bg-[#D4AF37] text-[#08090D] font-semibold text-sm hover:bg-[#E8C966] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Sunucu Ara
+            </button>
+          </form>
         </div>
       </section>
 
-      {/* Real Platform Statistics Strip */}
-      <section className="border-b border-white/[0.07] bg-[#0B0D13]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 sm:gap-8">
-            <div className="space-y-1">
-              <div className="text-xs text-[#9A958C]">Toplam Sunucu</div>
-              <div className="font-mono-tabular text-2xl sm:text-3xl font-semibold text-[#F5F2EB]">
-                {loading ? '—' : data?.stats.totalServers ?? 0}
-              </div>
-            </div>
-            <div className="space-y-1">
-              <div className="text-xs text-[#9A958C]">Aktif Yayındaki Sunucular</div>
-              <div className="font-mono-tabular text-2xl sm:text-3xl font-semibold text-emerald-400">
-                {loading ? '—' : data?.stats.activeServers ?? 0}
-              </div>
-            </div>
-            <div className="space-y-1">
-              <div className="text-xs text-[#9A958C]">Yaklaşan Açılışlar</div>
-              <div className="font-mono-tabular text-2xl sm:text-3xl font-semibold text-[#E8C966]">
-                {loading ? '—' : data?.stats.upcomingServers ?? 0}
-              </div>
-            </div>
-            <div className="space-y-1">
-              <div className="text-xs text-[#9A958C]">Aktif Kategoriler</div>
-              <div className="font-mono-tabular text-2xl sm:text-3xl font-semibold text-[#F5F2EB]">
-                {loading ? '—' : data?.stats.totalCategories ?? 5}
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 space-y-16">
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-12 space-y-14">
         {error && (
           <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-5 text-sm text-rose-300">
             {error}

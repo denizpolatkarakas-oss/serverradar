@@ -60,7 +60,12 @@ export type AdPlacementSlotKey =
   | 'desktop_popup'
   | 'mobile_top'
   | 'mobile_inline'
-  | 'mobile_popup';
+  | 'mobile_popup'
+  | 'home_slider_1'
+  | 'home_slider_2'
+  | 'home_slider_3'
+  | 'home_slider_4'
+  | 'home_slider_5';
 
 export interface AdPlacementRecord {
   id: number;

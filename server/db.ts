@@ -613,6 +613,11 @@ function seedInitialData(): void {
     ['mobile_top', 'Mobil Üst Banner', 'mobile'],
     ['mobile_inline', 'Mobil İçerik İçi Reklam', 'mobile'],
     ['mobile_popup', 'Mobil Açılış Popup Reklamı', 'mobile'],
+    ['home_slider_1', 'Ana Sayfa Slider – 1. Görsel', 'desktop'],
+    ['home_slider_2', 'Ana Sayfa Slider – 2. Görsel', 'desktop'],
+    ['home_slider_3', 'Ana Sayfa Slider – 3. Görsel', 'desktop'],
+    ['home_slider_4', 'Ana Sayfa Slider – 4. Görsel', 'desktop'],
+    ['home_slider_5', 'Ana Sayfa Slider – 5. Görsel', 'desktop'],
   ];
   const insPlace = db.prepare(`
     INSERT OR IGNORE INTO ad_placements (slot_key, name, device_type, is_active, status, popup_cooldown_hours)

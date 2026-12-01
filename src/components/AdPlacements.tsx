@@ -1,8 +1,8 @@
-import { ArrowRight, ExternalLink, Megaphone, X } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, ExternalLink, Megaphone, X } from 'lucide-react';
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { AD_SLOT_CONFIGS } from '../config/adSlots.ts';
+import { AD_SLOT_CONFIGS, HOME_SLIDER_SLOT_KEYS } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
-import { apiRequest, parseTimestampUtcMs, safeExternalUrl } from '../lib/api.ts';
+import { apiRequest, getClientDeviceType, parseTimestampUtcMs, safeExternalUrl } from '../lib/api.ts';
 import type { AdPlacement } from '../types/index.ts';
 import { ResilientImage } from './ResilientImage.tsx';
 
@@ -205,7 +205,7 @@ export function DesktopSideRailAd({
         aria-label={side === 'left' ? 'Sol Reklam Alanı' : 'Sağ Reklam Alanı'}
         className={slotConfig.desktopRailClass}
       >
-        <div className="sticky top-24">
+        <div className="sticky top-[76px]">
           <button
             type="button"
             onClick={() => navigate('/reklam')}
@@ -238,7 +238,7 @@ export function DesktopSideRailAd({
       aria-label={side === 'left' ? 'Sol Reklam Alanı' : 'Sağ Reklam Alanı'}
       className={slotConfig.desktopRailClass}
     >
-      <div className="sticky top-24">
+      <div className="sticky top-[76px]">
         <PlacementLinkWrapper
           resolved={resolved}
           deviceType="desktop"
@@ -309,8 +309,8 @@ export function TopPlacementBanner({
 
   if (!resolvedDesktop && !resolvedMobile) {
     return (
-      <div className="bg-[#0B0D13] border-b border-white/[0.06]">
-        <div className="max-w-[1100px] mx-auto px-4 sm:px-6 py-3">
+      <div className="border-b border-white/[0.06]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3">
           <button
             type="button"
             onClick={() => navigate('/reklam')}
@@ -340,9 +340,9 @@ export function TopPlacementBanner({
   }
 
   return (
-    <div className="bg-[#0B0D13] border-b border-white/[0.06]">
+    <div className="border-b border-white/[0.06]">
       {resolvedDesktop && (
-        <div ref={desktopRef} className="hidden md:block max-w-[1100px] mx-auto px-4 sm:px-6 py-3">
+        <div ref={desktopRef} className="hidden md:block max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3">
           <PlacementLinkWrapper
             resolved={resolvedDesktop}
             deviceType="desktop"
@@ -735,6 +735,241 @@ export function AdPopupModal({
             </div>
           </div>
         </PlacementLinkWrapper>
+      </div>
+    </div>
+  );
+}
+
+const SLIDER_TRANSLATE_CLASSES = [
+  'translate-x-0',
+  '-translate-x-full',
+  '-translate-x-[200%]',
+  '-translate-x-[300%]',
+  '-translate-x-[400%]',
+] as const;
+
+export function HomeAdSlider({
+  placements = [],
+}: {
+  placements?: Array<AdPlacement | undefined>;
+}) {
+  const { navigate } = useRouter();
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [timerTick, setTimerTick] = useState(0);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const trackedKeysRef = useRef<Set<string>>(new Set());
+
+  const slides = HOME_SLIDER_SLOT_KEYS.map((slotKey, idx) => {
+    const raw = placements.find((p) => p?.slot_key === slotKey);
+    return {
+      index: idx,
+      slotKey,
+      resolved: resolvePlacementDisplay(raw),
+    };
+  });
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setActiveIndex((prev) => (prev + 1) % HOME_SLIDER_SLOT_KEYS.length);
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [activeIndex, timerTick]);
+
+  const activeSlide = slides[activeIndex];
+
+  useEffect(() => {
+    const resolved = activeSlide?.resolved;
+    if (!resolved || !resolved.campaignId) return;
+    const deviceType = getClientDeviceType();
+    const impKey = `${resolved.slotKey}:${resolved.campaignId}:${deviceType}`;
+    if (trackedKeysRef.current.has(impKey)) return;
+
+    const node = containerRef.current;
+    if (!node) return;
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((e) => e.isIntersecting);
+        if (visible && !trackedKeysRef.current.has(impKey)) {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (trackedKeysRef.current.has(impKey)) return;
+            trackedKeysRef.current.add(impKey);
+            apiRequest('/api/analytics/ad-event', {
+              method: 'POST',
+              body: JSON.stringify({
+                campaign_id: resolved.campaignId,
+                event_type: 'impression',
+                device_type: deviceType,
+                placement_slot: resolved.slotKey,
+              }),
+            }).catch(() => {});
+          }, 350);
+        } else if (!visible && timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      },
+      { threshold: 0.35 }
+    );
+
+    observer.observe(node);
+    return () => {
+      if (timer) clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [activeSlide?.resolved]);
+
+  const goToSlide = (nextIdx: number) => {
+    const count = HOME_SLIDER_SLOT_KEYS.length;
+    setActiveIndex(((nextIdx % count) + count) % count);
+    setTimerTick((t) => t + 1);
+  };
+
+  const handlePrev = () => goToSlide(activeIndex - 1);
+  const handleNext = () => goToSlide(activeIndex + 1);
+
+  return (
+    <div
+      ref={containerRef}
+      aria-roledescription="carousel"
+      aria-label="Ana Sayfa Reklam Slider"
+      className="relative rounded-2xl overflow-hidden border border-[#D4AF37]/30 bg-[#101218] shadow-2xl"
+    >
+      <div className="relative overflow-hidden">
+        <div
+          className={`flex transition-transform duration-500 ease-out ${SLIDER_TRANSLATE_CLASSES[activeIndex]}`}
+        >
+          {slides.map(({ index, slotKey, resolved }) => {
+            const deviceType = getClientDeviceType();
+            return (
+              <div key={slotKey} className="w-full shrink-0">
+                {resolved ? (
+                  <PlacementLinkWrapper
+                    resolved={resolved}
+                    deviceType={deviceType}
+                    className="group block w-full"
+                  >
+                    <div className="relative w-full h-[220px] sm:h-[320px] md:h-[380px] lg:h-[440px] bg-[#0B0D13] flex items-center justify-center overflow-hidden">
+                      {resolved.imageUrl ? (
+                        <ResilientImage
+                          src={resolved.imageUrl}
+                          alt={resolved.title}
+                          fallbackTitle={resolved.title}
+                          className="w-full h-full object-contain object-center transition-transform duration-300 group-hover:scale-[1.01]"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center p-6 text-center">
+                          <span className="font-display text-xl sm:text-3xl font-bold text-[#E8C966]">
+                            {resolved.title}
+                          </span>
+                        </div>
+                      )}
+                      <span className="pointer-events-none absolute top-3 left-3 px-2.5 py-1 rounded-md bg-[#08090D]/85 border border-[#D4AF37]/40 text-[11px] font-semibold text-[#E8C966]">
+                        Sponsorlu · {index + 1}/5
+                      </span>
+                    </div>
+
+                    <div className="px-4 sm:px-6 py-3 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-4 min-h-[60px]">
+                      <div className="min-w-0">
+                        <div className="font-display text-sm sm:text-base font-bold text-[#F5F2EB] truncate group-hover:text-[#E8C966] transition-colors">
+                          {resolved.title}
+                        </div>
+                        {resolved.subtitle && (
+                          <div className="text-xs text-[#9A958C] truncate mt-0.5">
+                            {resolved.subtitle}
+                          </div>
+                        )}
+                      </div>
+                      {resolved.targetUrl && (
+                        <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold shrink-0 group-hover:bg-[#E8C966] transition-colors">
+                          <span>İncele</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </span>
+                      )}
+                    </div>
+                  </PlacementLinkWrapper>
+                ) : (
+                  <div className="w-full">
+                    <div className="relative w-full h-[220px] sm:h-[320px] md:h-[380px] lg:h-[440px] bg-[#0B0D13] flex flex-col items-center justify-center text-center px-12 sm:px-16 gap-3">
+                      <div className="w-12 h-12 rounded-full bg-[#D4AF37]/10 border border-[#D4AF37]/30 flex items-center justify-center text-[#E8C966]">
+                        <Megaphone className="w-5 h-5" />
+                      </div>
+                      <div className="space-y-1.5 max-w-lg">
+                        <div className="text-xs font-semibold uppercase tracking-widest text-[#E8C966]">
+                          Ana Sayfa Reklam Alanı · {index + 1} / 5
+                        </div>
+                        <p className="font-display text-base sm:text-xl font-bold text-[#F5F2EB]">
+                          Bu Reklam Alanı Müsaittir
+                        </p>
+                        <p className="text-xs sm:text-sm text-[#9A958C]">
+                          Sunucunuzu ana sayfanın merkez vitrininde binlerce oyuncuya tanıtmak için
+                          reklam paketlerimizi inceleyin.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigate('/reklam')}
+                        className="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#161A24] border border-[#D4AF37]/35 text-xs font-semibold text-[#E8C966] hover:bg-[#D4AF37] hover:text-[#08090D] transition-colors cursor-pointer"
+                      >
+                        <span>Reklam Ver</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="px-4 sm:px-6 py-3 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-4 min-h-[60px]">
+                      <span className="text-xs text-[#9A958C] truncate">
+                        {index + 1}. Reklam Sayfası · Yönetim panelinden görsel atanabilir
+                      </span>
+                      <span className="text-[11px] font-mono-tabular text-[#7D786F] shrink-0">
+                        {index + 1} / 5
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Left / Right Navigation Arrows */}
+        <button
+          type="button"
+          onClick={handlePrev}
+          aria-label="Önceki reklam"
+          className="absolute left-2.5 sm:left-4 top-[110px] sm:top-[160px] md:top-[190px] lg:top-[220px] -translate-y-1/2 z-20 w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#08090D]/85 border border-[#D4AF37]/40 text-[#F5F2EB] hover:text-[#E8C966] hover:border-[#D4AF37] backdrop-blur-sm flex items-center justify-center shadow-lg transition-colors cursor-pointer"
+        >
+          <ChevronLeft className="w-5 h-5" />
+        </button>
+        <button
+          type="button"
+          onClick={handleNext}
+          aria-label="Sonraki reklam"
+          className="absolute right-2.5 sm:right-4 top-[110px] sm:top-[160px] md:top-[190px] lg:top-[220px] -translate-y-1/2 z-20 w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#08090D]/85 border border-[#D4AF37]/40 text-[#F5F2EB] hover:text-[#E8C966] hover:border-[#D4AF37] backdrop-blur-sm flex items-center justify-center shadow-lg transition-colors cursor-pointer"
+        >
+          <ChevronRight className="w-5 h-5" />
+        </button>
+      </div>
+
+      {/* Pagination Dots */}
+      <div className="px-4 py-2.5 bg-[#0C0E14] border-t border-white/[0.06] flex items-center justify-center gap-2">
+        {slides.map(({ index, slotKey }) => {
+          const isCurrent = index === activeIndex;
+          return (
+            <button
+              key={slotKey}
+              type="button"
+              onClick={() => goToSlide(index)}
+              aria-label={`${index + 1}. reklam sayfasına git`}
+              aria-current={isCurrent ? 'true' : undefined}
+              className={`h-2.5 rounded-full transition-all duration-300 cursor-pointer ${
+                isCurrent
+                  ? 'w-7 bg-[#D4AF37]'
+                  : 'w-2.5 bg-white/20 hover:bg-white/45'
+              }`}
+            />
+          );
+        })}
       </div>
     </div>
   );

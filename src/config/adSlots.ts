@@ -55,16 +55,16 @@ export const AD_SLOT_CONFIGS: Record<UnifiedPlacementSlotKey, AdSlotLayoutConfig
     shortLabel: 'Sol Alan',
     description:
       'Masaüstünde sol dikey kanatta sabitlenir; mobilde otomatik olarak sayfa içi vitrine uyarlanır.',
-    recommendedSizeText: 'Önerilen oran: Dikey Skyscraper (220×600 px veya 300×600 px)',
-    desktopRailClass: 'hidden xl:block w-[196px] 2xl:w-[228px] shrink-0 py-6',
-    desktopFrameClass: 'h-[520px] 2xl:h-[560px] w-full',
+    recommendedSizeText: 'Önerilen oran: Dikey Skyscraper (220×680 px veya 300×720 px)',
+    desktopRailClass: 'hidden xl:block w-[196px] 2xl:w-[228px] shrink-0 pt-3 pb-6',
+    desktopFrameClass: 'h-[620px] 2xl:h-[680px] w-full',
     desktopImageClass: 'w-full h-full block object-cover object-center',
     mobileFrameClass: 'h-[320px] sm:h-[360px] w-full',
     mobileImageClass: 'w-full h-full block object-cover object-center',
     objectFitClass: 'object-cover',
-    emptyDesktopClass: 'h-[520px] 2xl:h-[560px]',
+    emptyDesktopClass: 'h-[620px] 2xl:h-[680px]',
     emptyMobileClass: 'h-[168px]',
-    emptyResponsiveClass: 'h-[168px] xl:h-[520px] 2xl:h-[560px]',
+    emptyResponsiveClass: 'h-[168px] xl:h-[620px] 2xl:h-[680px]',
   },
   desktop_right: {
     slotKey: 'desktop_right',
@@ -73,16 +73,16 @@ export const AD_SLOT_CONFIGS: Record<UnifiedPlacementSlotKey, AdSlotLayoutConfig
     shortLabel: 'Sağ Alan',
     description:
       'Masaüstünde sağ dikey kanatta sabitlenir; mobilde otomatik olarak sayfa içi vitrine uyarlanır.',
-    recommendedSizeText: 'Önerilen oran: Dikey Skyscraper (220×600 px veya 300×600 px)',
-    desktopRailClass: 'hidden xl:block w-[196px] 2xl:w-[228px] shrink-0 py-6',
-    desktopFrameClass: 'h-[520px] 2xl:h-[560px] w-full',
+    recommendedSizeText: 'Önerilen oran: Dikey Skyscraper (220×680 px veya 300×720 px)',
+    desktopRailClass: 'hidden xl:block w-[196px] 2xl:w-[228px] shrink-0 pt-3 pb-6',
+    desktopFrameClass: 'h-[620px] 2xl:h-[680px] w-full',
     desktopImageClass: 'w-full h-full block object-cover object-center',
     mobileFrameClass: 'h-[320px] sm:h-[360px] w-full',
     mobileImageClass: 'w-full h-full block object-cover object-center',
     objectFitClass: 'object-cover',
-    emptyDesktopClass: 'h-[520px] 2xl:h-[560px]',
+    emptyDesktopClass: 'h-[620px] 2xl:h-[680px]',
     emptyMobileClass: 'h-[168px]',
-    emptyResponsiveClass: 'h-[168px] xl:h-[520px] 2xl:h-[560px]',
+    emptyResponsiveClass: 'h-[168px] xl:h-[620px] 2xl:h-[680px]',
   },
   desktop_popup: {
     slotKey: 'desktop_popup',
@@ -110,6 +110,67 @@ export const UNIFIED_PLACEMENT_ORDER: UnifiedPlacementSlotKey[] = [
   'desktop_popup',
 ];
 
+export type HomeSliderSlotKey =
+  | 'home_slider_1'
+  | 'home_slider_2'
+  | 'home_slider_3'
+  | 'home_slider_4'
+  | 'home_slider_5';
+
+export const HOME_SLIDER_SLOT_KEYS: HomeSliderSlotKey[] = [
+  'home_slider_1',
+  'home_slider_2',
+  'home_slider_3',
+  'home_slider_4',
+  'home_slider_5',
+];
+
+export interface HomeSliderSlotConfig {
+  slotKey: HomeSliderSlotKey;
+  label: string;
+  shortLabel: string;
+  description: string;
+  recommendedSizeText: string;
+}
+
+export const HOME_SLIDER_SLOT_CONFIGS: Record<HomeSliderSlotKey, HomeSliderSlotConfig> = {
+  home_slider_1: {
+    slotKey: 'home_slider_1',
+    label: 'Ana Sayfa Slider – 1. Sayfa',
+    shortLabel: 'Slider 1',
+    description: 'Ana sayfa orta büyük reklam slider alanı 1. sayfa görseli (kırpılmadan gösterilir).',
+    recommendedSizeText: 'Önerilen oran: 16:9 veya Geniş Afiş (1280×540 px / 1280×720 px)',
+  },
+  home_slider_2: {
+    slotKey: 'home_slider_2',
+    label: 'Ana Sayfa Slider – 2. Sayfa',
+    shortLabel: 'Slider 2',
+    description: 'Ana sayfa orta büyük reklam slider alanı 2. sayfa görseli (kırpılmadan gösterilir).',
+    recommendedSizeText: 'Önerilen oran: 16:9 veya Geniş Afiş (1280×540 px / 1280×720 px)',
+  },
+  home_slider_3: {
+    slotKey: 'home_slider_3',
+    label: 'Ana Sayfa Slider – 3. Sayfa',
+    shortLabel: 'Slider 3',
+    description: 'Ana sayfa orta büyük reklam slider alanı 3. sayfa görseli (kırpılmadan gösterilir).',
+    recommendedSizeText: 'Önerilen oran: 16:9 veya Geniş Afiş (1280×540 px / 1280×720 px)',
+  },
+  home_slider_4: {
+    slotKey: 'home_slider_4',
+    label: 'Ana Sayfa Slider – 4. Sayfa',
+    shortLabel: 'Slider 4',
+    description: 'Ana sayfa orta büyük reklam slider alanı 4. sayfa görseli (kırpılmadan gösterilir).',
+    recommendedSizeText: 'Önerilen oran: 16:9 veya Geniş Afiş (1280×540 px / 1280×720 px)',
+  },
+  home_slider_5: {
+    slotKey: 'home_slider_5',
+    label: 'Ana Sayfa Slider – 5. Sayfa',
+    shortLabel: 'Slider 5',
+    description: 'Ana sayfa orta büyük reklam slider alanı 5. sayfa görseli (kırpılmadan gösterilir).',
+    recommendedSizeText: 'Önerilen oran: 16:9 veya Geniş Afiş (1280×540 px / 1280×720 px)',
+  },
+};
+
 export const HOMEPAGE_BANNER_LAYOUT = {
   desktopFrameClass: 'h-[220px] sm:h-[260px] lg:h-[280px] w-full',
   objectFitClass: 'object-cover' as const,
@@ -136,6 +197,7 @@ export function resolveUnifiedPlacements(placements: AdPlacement[]) {
   const legacyMobileInline = bySlot.get('mobile_inline');
   const popupDesktop = bySlot.get('desktop_popup');
   const popupMobile = bySlot.get('mobile_popup');
+  const homeSlider = HOME_SLIDER_SLOT_KEYS.map((key) => bySlot.get(key));
 
   return {
     topDesktop,
@@ -152,5 +214,6 @@ export function resolveUnifiedPlacements(placements: AdPlacement[]) {
     },
     popupDesktop,
     popupMobile: hasUsablePlacement(popupDesktop) ? popupDesktop : popupMobile,
+    homeSlider,
   };
 }

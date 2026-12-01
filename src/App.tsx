@@ -68,6 +68,7 @@ function AppRoutes() {
           mobileInlinePlacement={legacyMobileInline}
           leftPlacement={unified.mobileSides.left}
           rightPlacement={unified.mobileSides.right}
+          sliderPlacements={unified.homeSlider}
         />
       );
     }
@@ -128,6 +129,7 @@ function AppRoutes() {
         mobileInlinePlacement={legacyMobileInline}
         leftPlacement={unified.mobileSides.left}
         rightPlacement={unified.mobileSides.right}
+        sliderPlacements={unified.homeSlider}
       />
     );
   };
@@ -135,17 +137,17 @@ function AppRoutes() {
   return (
     <div className="min-h-screen flex flex-col bg-[#08090D] text-[#E8E6E1] overflow-x-clip">
       <Navbar />
-      {showPublicAds && (
-        <TopPlacementBanner
-          desktopPlacement={unified.topDesktop}
-          mobilePlacement={unified.topMobile}
-        />
-      )}
 
       {showPublicAds ? (
         <div className="flex-1 w-full max-w-[1720px] mx-auto flex justify-center gap-4 2xl:gap-6 xl:px-4 2xl:px-6">
           <DesktopSideRailAd placement={unified.left} side="left" />
-          <div className="flex-1 min-w-0">{renderPage()}</div>
+          <div className="flex-1 min-w-0">
+            <TopPlacementBanner
+              desktopPlacement={unified.topDesktop}
+              mobilePlacement={unified.topMobile}
+            />
+            {renderPage()}
+          </div>
           <DesktopSideRailAd placement={unified.right} side="right" />
         </div>
       ) : (

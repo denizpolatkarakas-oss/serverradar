@@ -30,7 +30,12 @@ import { AdminSupportTab } from '../components/AdminSupportTab.tsx';
 import { AnalyticsCharts } from '../components/AnalyticsCharts.tsx';
 import { DiscoveryCenterTab } from '../components/DiscoveryCenterTab.tsx';
 import { ResilientImage } from '../components/ResilientImage.tsx';
-import { AD_SLOT_CONFIGS, UNIFIED_PLACEMENT_ORDER } from '../config/adSlots.ts';
+import {
+  AD_SLOT_CONFIGS,
+  HOME_SLIDER_SLOT_CONFIGS,
+  HOME_SLIDER_SLOT_KEYS,
+  UNIFIED_PLACEMENT_ORDER,
+} from '../config/adSlots.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import {
@@ -2071,6 +2076,249 @@ export function AdminDashboardPage() {
                       </div>
                     );
                   })}
+                </div>
+
+                {/* Ana Sayfa Orta Reklam Slider'ı (5 Bağımsız Sayfa) */}
+                <div className="pt-4 border-t border-white/[0.08] space-y-4">
+                  <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 text-xs text-[#9A958C] space-y-1.5">
+                    <div className="font-semibold text-[#F5F2EB]">
+                      Ana Sayfa Orta Reklam Slider&apos;ı (5 Bağımsız Sayfa)
+                    </div>
+                    <p>
+                      Ana sayfa merkez bölümündeki 5 sayfalı büyük reklam slider&apos;ını buradan
+                      yönetebilirsiniz. Her sayfa birbirinden bağımsızdır; aktif olan sayfalara
+                      eklenen görseller kırpılmadan, oranları korunarak 5 saniyede bir otomatik
+                      geçişle gösterilir.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    {HOME_SLIDER_SLOT_KEYS.map((sliderKey) => {
+                      const slot = placements.find((p) => p.slot_key === sliderKey);
+                      if (!slot) return null;
+                      const cfg = HOME_SLIDER_SLOT_CONFIGS[sliderKey];
+                      return (
+                        <div
+                          key={slot.slot_key}
+                          className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-4"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/[0.06]">
+                            <div className="flex items-center gap-2.5">
+                              <div className="flex items-center gap-1 text-[#E8C966]">
+                                <Monitor className="w-4 h-4" />
+                                <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                              </div>
+                              <div>
+                                <div className="font-display text-sm font-bold text-[#F5F2EB]">
+                                  {cfg.label}
+                                </div>
+                                <div className="font-mono-tabular text-[11px] text-[#7D786F]">
+                                  Masaüstü + Mobil · {cfg.recommendedSizeText}
+                                </div>
+                              </div>
+                            </div>
+
+                            <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={slot.is_active}
+                                onChange={(e) =>
+                                  updateLocalPlacement(slot.slot_key, { is_active: e.target.checked })
+                                }
+                              />
+                              <span
+                                className={
+                                  slot.is_active
+                                    ? 'text-emerald-400 font-semibold'
+                                    : 'text-[#9A958C]'
+                                }
+                              >
+                                {slot.is_active ? 'Aktif' : 'Pasif'}
+                              </span>
+                            </label>
+                          </div>
+
+                          <p className="text-[11px] text-[#9A958C]">{cfg.description}</p>
+
+                          <div>
+                            <label className="block text-[11px] text-[#9A958C] mb-1">
+                              Bağlı Onaylı Kampanya (Opsiyonel)
+                            </label>
+                            <select
+                              value={slot.campaign_id ?? ''}
+                              onChange={(e) => {
+                                const cid = e.target.value ? Number(e.target.value) : null;
+                                const cmp = campaigns.find((c) => Number(c.id) === cid);
+                                updateLocalPlacement(
+                                  slot.slot_key,
+                                  cmp
+                                    ? {
+                                        campaign_id: cid,
+                                        title: slot.title || cmp.banner_title,
+                                        subtitle: slot.subtitle || cmp.banner_subtitle,
+                                        image_url: slot.image_url || cmp.banner_image,
+                                        target_url: slot.target_url || cmp.target_url,
+                                        starts_at: slot.starts_at || cmp.starts_at,
+                                        ends_at: slot.ends_at || cmp.ends_at,
+                                      }
+                                    : { campaign_id: null }
+                                );
+                              }}
+                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                            >
+                              <option value="">Bağımsız Manuel Yerleşim</option>
+                              {campaigns
+                                .filter(
+                                  (c) =>
+                                    c.status === 'active' ||
+                                    Number(c.id) === Number(slot.campaign_id)
+                                )
+                                .map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.server_name} — {c.banner_title} ({c.status})
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between text-[11px] text-[#9A958C]">
+                              <span>Slider Görseli (Masaüstü & Mobil)</span>
+                              <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] cursor-pointer hover:border-[#D4AF37]">
+                                <ImagePlus className="w-3.5 h-3.5" />
+                                <span>
+                                  {placementUploadingKey === slot.slot_key
+                                    ? 'Yükleniyor...'
+                                    : 'Görsel Yükle'}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] ?? null;
+                                    e.target.value = '';
+                                    void handlePlacementUpload(slot.slot_key, f);
+                                  }}
+                                />
+                              </label>
+                            </div>
+                            {slot.image_url && (
+                              <div className="w-full h-32 rounded-lg border border-white/[0.08] bg-[#0B0D13] overflow-hidden p-1.5">
+                                <ResilientImage
+                                  src={slot.image_url}
+                                  alt={cfg.label}
+                                  useBearerAuth
+                                  className="w-full h-full object-contain"
+                                />
+                              </div>
+                            )}
+                            <input
+                              type="text"
+                              value={slot.image_url}
+                              onChange={(e) =>
+                                updateLocalPlacement(slot.slot_key, { image_url: e.target.value })
+                              }
+                              placeholder="Görsel URL veya yüklenen yol"
+                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <input
+                              type="text"
+                              value={slot.title}
+                              onChange={(e) =>
+                                updateLocalPlacement(slot.slot_key, { title: e.target.value })
+                              }
+                              placeholder="Başlık"
+                              className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                            />
+                            <input
+                              type="text"
+                              value={slot.target_url}
+                              onChange={(e) =>
+                                updateLocalPlacement(slot.slot_key, { target_url: e.target.value })
+                              }
+                              placeholder="Hedef URL (https://...)"
+                              className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                            />
+                          </div>
+
+                          <input
+                            type="text"
+                            value={slot.subtitle}
+                            onChange={(e) =>
+                              updateLocalPlacement(slot.slot_key, { subtitle: e.target.value })
+                            }
+                            placeholder="Alt Başlık / Kısa Açıklama"
+                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                          />
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-[11px] text-[#9A958C] mb-1">
+                                Başlangıç Tarihi (TR)
+                              </label>
+                              <input
+                                type="datetime-local"
+                                value={toIstanbulDateTimeLocal(slot.starts_at)}
+                                onChange={(e) =>
+                                  updateLocalPlacement(slot.slot_key, {
+                                    starts_at: fromIstanbulDateTimeLocal(e.target.value),
+                                  })
+                                }
+                                className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-[#9A958C] mb-1">
+                                Bitiş Tarihi (TR)
+                              </label>
+                              <input
+                                type="datetime-local"
+                                value={toIstanbulDateTimeLocal(slot.ends_at)}
+                                onChange={(e) =>
+                                  updateLocalPlacement(slot.slot_key, {
+                                    ends_at: fromIstanbulDateTimeLocal(e.target.value),
+                                  })
+                                }
+                                className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nowMs = Date.now();
+                                const endsMs = nowMs + 7 * 86400000;
+                                updateLocalPlacement(slot.slot_key, {
+                                  starts_at: new Date(nowMs).toISOString(),
+                                  ends_at: new Date(endsMs).toISOString(),
+                                });
+                              }}
+                              className="px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.08] text-[11px] text-[#D1CCC2] hover:border-[#D4AF37] cursor-pointer"
+                            >
+                              7 Günlük Tarih Ata
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={placementSavingKey === slot.slot_key}
+                              onClick={() => handleSavePlacement(slot)}
+                              className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {placementSavingKey === slot.slot_key
+                                ? 'Kaydediliyor...'
+                                : 'Yerleşimi Kaydet'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             )}
