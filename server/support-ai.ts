@@ -216,13 +216,47 @@ interface ParsedGeminiErrorInfo {
   errName: string;
   errCode: string | null;
   cause: ParsedCauseInfo | null;
+  retryDelayMs: number | null;
+  isQuotaExhausted: boolean;
+  quotaReason: string | null;
 }
 
-function tryExtractGoogleErrorJson(rawMsg: string): {
+interface ExtractedGoogleErrorJson {
   code?: number;
   status?: string;
   message?: string;
-} | null {
+  retryDelayMs?: number | null;
+  quotaMetrics: string[];
+  quotaIds: string[];
+}
+
+function parseGoogleRetryDelayMs(value: unknown): number | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const secMatch = trimmed.match(/^(\d+(?:\.\d+)?)s$/i);
+    if (secMatch) {
+      const ms = Math.round(Number(secMatch[1]) * 1000);
+      return Number.isFinite(ms) && ms >= 0 ? ms : null;
+    }
+    const msMatch = trimmed.match(/^(\d+(?:\.\d+)?)ms$/i);
+    if (msMatch) {
+      const ms = Math.round(Number(msMatch[1]));
+      return Number.isFinite(ms) && ms >= 0 ? ms : null;
+    }
+    return null;
+  }
+  if (value && typeof value === 'object') {
+    const rec = value as { seconds?: unknown; nanos?: unknown };
+    const seconds = typeof rec.seconds === 'number' ? rec.seconds : Number(rec.seconds ?? 0);
+    const nanos = typeof rec.nanos === 'number' ? rec.nanos : Number(rec.nanos ?? 0);
+    if (Number.isFinite(seconds) && Number.isFinite(nanos) && (seconds > 0 || nanos > 0)) {
+      return Math.max(0, Math.round(seconds * 1000 + nanos / 1_000_000));
+    }
+  }
+  return null;
+}
+
+function tryExtractGoogleErrorJson(rawMsg: string): ExtractedGoogleErrorJson | null {
   const trimmed = rawMsg.trim();
   const candidates = [trimmed];
   const braceIdx = trimmed.indexOf('{');
@@ -233,9 +267,40 @@ function tryExtractGoogleErrorJson(rawMsg: string): {
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate) as {
-        error?: { code?: unknown; status?: unknown; message?: unknown };
+        error?: {
+          code?: unknown;
+          status?: unknown;
+          message?: unknown;
+          details?: unknown;
+        };
       };
       if (parsed && typeof parsed === 'object' && parsed.error && typeof parsed.error === 'object') {
+        let retryDelayMs: number | null = null;
+        const quotaMetrics: string[] = [];
+        const quotaIds: string[] = [];
+
+        if (Array.isArray(parsed.error.details)) {
+          for (const detail of parsed.error.details) {
+            if (!detail || typeof detail !== 'object') continue;
+            const d = detail as Record<string, unknown>;
+            if (d.retryDelay !== undefined && retryDelayMs === null) {
+              retryDelayMs = parseGoogleRetryDelayMs(d.retryDelay);
+            }
+            if (Array.isArray(d.violations)) {
+              for (const v of d.violations) {
+                if (!v || typeof v !== 'object') continue;
+                const violation = v as Record<string, unknown>;
+                if (typeof violation.quotaMetric === 'string' && violation.quotaMetric.trim()) {
+                  quotaMetrics.push(violation.quotaMetric.trim());
+                }
+                if (typeof violation.quotaId === 'string' && violation.quotaId.trim()) {
+                  quotaIds.push(violation.quotaId.trim());
+                }
+              }
+            }
+          }
+        }
+
         return {
           code: typeof parsed.error.code === 'number' ? parsed.error.code : undefined,
           status: typeof parsed.error.status === 'string' ? parsed.error.status : undefined,
@@ -243,6 +308,9 @@ function tryExtractGoogleErrorJson(rawMsg: string): {
             typeof parsed.error.message === 'string' && parsed.error.message.trim()
               ? parsed.error.message.trim()
               : undefined,
+          retryDelayMs,
+          quotaMetrics,
+          quotaIds,
         };
       }
     } catch {
@@ -250,6 +318,56 @@ function tryExtractGoogleErrorJson(rawMsg: string): {
     }
   }
   return null;
+}
+
+function detectPermanentQuotaExhaustion(params: {
+  rawMsg: string;
+  extractedMsg: string;
+  causeMsg?: string;
+  quotaMetrics: string[];
+  quotaIds: string[];
+}): { isQuotaExhausted: boolean; quotaReason: string | null } {
+  const combined = [
+    params.rawMsg,
+    params.extractedMsg,
+    params.causeMsg ?? '',
+    ...params.quotaMetrics,
+    ...params.quotaIds,
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  if (
+    combined.includes('generate_content_free_tier_requests') ||
+    combined.includes('free_tier') ||
+    combined.includes('freetier')
+  ) {
+    return { isQuotaExhausted: true, quotaReason: 'free_tier_quota_exhausted' };
+  }
+
+  if (
+    combined.includes('you exceeded your current quota') ||
+    combined.includes('exceeded your current quota') ||
+    combined.includes('quota exceeded for metric')
+  ) {
+    return { isQuotaExhausted: true, quotaReason: 'quota_exceeded' };
+  }
+
+  if (
+    combined.includes('check your plan and billing details') ||
+    combined.includes('billing_not_active') ||
+    combined.includes('enable billing') ||
+    combined.includes('billing limit') ||
+    combined.includes('insufficient quota') ||
+    /limit:\s*0\b/.test(combined) ||
+    combined.includes('requestsperday') ||
+    combined.includes('per_day') ||
+    combined.includes('daily limit')
+  ) {
+    return { isQuotaExhausted: true, quotaReason: 'billing_or_quota_limit_exhausted' };
+  }
+
+  return { isQuotaExhausted: false, quotaReason: null };
 }
 
 function extractCauseInfo(err: unknown): ParsedCauseInfo | null {
@@ -296,6 +414,9 @@ function extractGeminiErrorInfo(err: unknown): ParsedGeminiErrorInfo {
       : cause?.httpStatus ?? 0;
   let apiStatus = '';
   let extractedMsg = rawMsg;
+  let retryDelayMs: number | null = null;
+  let quotaMetrics: string[] = [];
+  let quotaIds: string[] = [];
 
   const jsonErr = tryExtractGoogleErrorJson(rawMsg);
   if (jsonErr) {
@@ -308,7 +429,27 @@ function extractGeminiErrorInfo(err: unknown): ParsedGeminiErrorInfo {
     if (jsonErr.message) {
       extractedMsg = jsonErr.message;
     }
+    if (typeof jsonErr.retryDelayMs === 'number') {
+      retryDelayMs = jsonErr.retryDelayMs;
+    }
+    quotaMetrics = jsonErr.quotaMetrics;
+    quotaIds = jsonErr.quotaIds;
   }
+
+  if (retryDelayMs === null) {
+    const inlineRetryMatch = rawMsg.match(/Please retry in\s+(\d+(?:\.\d+)?)(ms|s)\b/i);
+    if (inlineRetryMatch) {
+      retryDelayMs = parseGoogleRetryDelayMs(`${inlineRetryMatch[1]}${inlineRetryMatch[2]}`);
+    }
+  }
+
+  const quotaCheck = detectPermanentQuotaExhaustion({
+    rawMsg,
+    extractedMsg,
+    causeMsg: cause?.message,
+    quotaMetrics,
+    quotaIds,
+  });
 
   return {
     httpStatus,
@@ -317,6 +458,9 @@ function extractGeminiErrorInfo(err: unknown): ParsedGeminiErrorInfo {
     errName,
     errCode,
     cause,
+    retryDelayMs,
+    isQuotaExhausted: quotaCheck.isQuotaExhausted,
+    quotaReason: quotaCheck.quotaReason,
   };
 }
 
@@ -349,6 +493,13 @@ function classifyGeminiRetryability(
   }
   if (didTimeout) {
     return { retryable: true, reason: 'attempt_timeout_retryable' };
+  }
+
+  if (info.isQuotaExhausted) {
+    return {
+      retryable: false,
+      reason: info.quotaReason || 'permanent_quota_exhausted',
+    };
   }
 
   const normalizedApiStatus = info.apiStatus.trim().toUpperCase();
@@ -437,7 +588,8 @@ function mapGeminiSdkError(
   const isRateLimited =
     !isTimeout &&
     !isInvalidKey &&
-    (info.httpStatus === 429 ||
+    (info.isQuotaExhausted ||
+      info.httpStatus === 429 ||
       info.apiStatus === 'RESOURCE_EXHAUSTED' ||
       lower.includes('resource_exhausted') ||
       lower.includes('quota'));
@@ -458,6 +610,9 @@ function mapGeminiSdkError(
     errorCode: mappedCode,
     httpStatus: info.httpStatus || null,
     apiStatus: info.apiStatus || null,
+    quotaExhausted: info.isQuotaExhausted,
+    ...(info.quotaReason ? { quotaReason: info.quotaReason } : {}),
+    ...(info.retryDelayMs !== null ? { googleRetryDelayMs: info.retryDelayMs } : {}),
     errName: info.errName,
     errCode: info.errCode,
     didTimeout: context.didTimeout,
@@ -493,7 +648,9 @@ function mapGeminiSdkError(
   if (isRateLimited) {
     return new SupportAiError(
       'RATE_LIMITED',
-      'Yapay zekâ destek servisi şu anda yoğun. Lütfen kısa süre sonra tekrar deneyin veya canlı desteğe bağlanın.',
+      info.isQuotaExhausted
+        ? 'Yapay zekâ destek kotası geçici olarak dolu. Dilerseniz canlı desteğe bağlanabilirsiniz.'
+        : 'Yapay zekâ destek servisi şu anda yoğun. Lütfen kısa süre sonra tekrar deneyin veya canlı desteğe bağlanın.',
       429,
       details
     );
@@ -731,7 +888,9 @@ async function executeGeminiWithRetry<T>(options: {
       const info = extractGeminiErrorInfo(err);
       const retryability = classifyGeminiRetryability(info, didTimeout, didHitOverallDeadline);
       const hasRetryLeft = attempt < GEMINI_MAX_ATTEMPTS;
-      const desiredDelayMs = hasRetryLeft ? computeRetryDelayMs(attempt - 1) : 0;
+      const baseRetryDelayMs = hasRetryLeft ? computeRetryDelayMs(attempt - 1) : 0;
+      const googleHintMs = info.retryDelayMs !== null && info.retryDelayMs > 0 ? info.retryDelayMs : 0;
+      const desiredDelayMs = hasRetryLeft ? Math.max(baseRetryDelayMs, googleHintMs) : 0;
       const remainingAfterAttemptMs = overallDeadline - Date.now();
       const canFitRetryInBudget =
         hasRetryLeft && remainingAfterAttemptMs > desiredDelayMs + GEMINI_MIN_ATTEMPT_BUDGET_MS;
@@ -745,7 +904,9 @@ async function executeGeminiWithRetry<T>(options: {
             ? 'max_retries_exhausted'
             : didTimeout
               ? 'timeout_exceeded'
-              : 'timeout_budget_exhausted';
+              : googleHintMs > baseRetryDelayMs
+                ? 'retry_delay_exceeds_budget'
+                : 'timeout_budget_exhausted';
 
       logSupportAi(willRetry ? 'warn' : 'error', {
         event: 'gemini_attempt',
@@ -755,6 +916,8 @@ async function executeGeminiWithRetry<T>(options: {
         maxAttempts: GEMINI_MAX_ATTEMPTS,
         httpStatus: info.httpStatus || null,
         apiStatus: info.apiStatus || null,
+        quotaExhausted: info.isQuotaExhausted,
+        ...(info.retryDelayMs !== null ? { googleRetryDelayMs: info.retryDelayMs } : {}),
         errName: info.errName,
         errCode: info.errCode,
         didTimeout,
