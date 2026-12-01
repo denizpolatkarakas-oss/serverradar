@@ -32,7 +32,9 @@ function readEnvValue(env: WorkerEnv | undefined, key: keyof WorkerEnv): string 
   if (typeof fromBinding === 'string' && fromBinding.trim()) {
     return fromBinding.trim();
   }
-  const procEnv = typeof process !== 'undefined' ? process.env : undefined;
+  const procEnv = (
+    globalThis as { process?: { env?: Record<string, string | undefined> } }
+  ).process?.env;
   const fromProcess = procEnv?.[key as string];
   if (typeof fromProcess === 'string' && fromProcess.trim()) {
     return fromProcess.trim();

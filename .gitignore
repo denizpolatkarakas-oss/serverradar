@@ -9,3 +9,6 @@ coverage/
 .dev.vars
 .wrangler/
 data/ad-uploads/
+data/*.db
+data/*.db-wal
+data/*.db-shm
