@@ -1510,6 +1510,18 @@ export function createApiApp(
     return c.json({ placements });
   });
 
+  const parsePlacementBoolean = (val: unknown): boolean | undefined => {
+    if (val === undefined) return undefined;
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'number') return val !== 0;
+    if (typeof val === 'string') {
+      const clean = val.trim().toLowerCase();
+      if (clean === 'true' || clean === '1' || clean === 'active') return true;
+      if (clean === 'false' || clean === '0' || clean === 'inactive' || clean === '') return false;
+    }
+    return Boolean(val);
+  };
+
   const handleUpdatePlacement = async (c: Context<ApiAppEnv>) => {
     const slotOrId = String(c.req.param('slotOrId') || '').trim();
     if (!slotOrId) {
@@ -1529,21 +1541,29 @@ export function createApiApp(
           : sanitizeSafeTargetUrl(String(body.target_url)) ?? ''
         : undefined;
 
-    const startsAt =
-      body.starts_at !== undefined
-        ? body.starts_at
-          ? parseIstanbulInputToUtcIso(String(body.starts_at))
-          : null
-        : undefined;
-    const endsAt =
-      body.ends_at !== undefined
-        ? body.ends_at
-          ? parseIstanbulInputToUtcIso(String(body.ends_at))
-          : null
-        : undefined;
+    const rawStatus = ['active', 'inactive', 'expired'].includes(String(body.status))
+      ? (String(body.status) as 'active' | 'inactive' | 'expired')
+      : undefined;
+    const parsedIsActive = parsePlacementBoolean(body.is_active);
+    const resolvedIsActive =
+      parsedIsActive !== undefined
+        ? parsedIsActive
+        : rawStatus === 'active'
+          ? true
+          : rawStatus === 'inactive' || rawStatus === 'expired'
+            ? false
+            : undefined;
+    const resolvedStatus: 'active' | 'inactive' | 'expired' | undefined =
+      resolvedIsActive === true
+        ? 'active'
+        : resolvedIsActive === false
+          ? rawStatus === 'expired'
+            ? 'expired'
+            : 'inactive'
+          : rawStatus;
 
     const updated = await getStoreOrThrow(c).updateAdPlacement(slotOrId, {
-      is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+      is_active: resolvedIsActive,
       campaign_id:
         body.campaign_id !== undefined
           ? body.campaign_id === null || body.campaign_id === ''
@@ -1554,17 +1574,14 @@ export function createApiApp(
       subtitle: body.subtitle !== undefined ? String(body.subtitle).trim() : undefined,
       image_url: imageUrl,
       target_url: targetUrl,
-      starts_at: startsAt,
-      ends_at: endsAt,
       popup_cooldown_hours:
         body.popup_cooldown_hours !== undefined ? Number(body.popup_cooldown_hours) : undefined,
-      status: ['active', 'inactive', 'expired'].includes(String(body.status))
-        ? (String(body.status) as 'active' | 'inactive' | 'expired')
-        : undefined,
+      status: resolvedStatus,
     });
     if (!updated) {
       return c.json({ error: 'Reklam yerleşim alanı bulunamadı.' }, 404);
     }
+    c.header('Cache-Control', 'no-store');
     return c.json({ placement: updated, message: 'Reklam yerleşim alanı güncellendi.' });
   };
 

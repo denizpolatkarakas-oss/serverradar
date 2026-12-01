@@ -122,7 +122,7 @@ export default {
   },
 
   async scheduled(
-    _controller: ScheduledControllerLike,
+    controller: ScheduledControllerLike,
     env: WorkerEnv,
     ctx: ExecutionContext
   ): Promise<void> {
@@ -132,21 +132,26 @@ export default {
     }
     const discoveryStore = createSupabaseDiscoveryStore(() => supabaseEnv);
     const dataStore = createSupabaseStore(() => supabaseEnv);
-    ctx.waitUntil(
-      Promise.allSettled([
+    const tasks: Array<Promise<unknown>> = [
+      dataStore.expireEndedAds().catch((err) => {
+        console.error(
+          'Zamanlanmış reklam süresi sonlandırma hatası:',
+          err instanceof Error ? err.message : String(err)
+        );
+      }),
+    ];
+
+    if (!controller?.cron || controller.cron === '0 3 * * *') {
+      tasks.push(
         runCronDiscoveryScan(discoveryStore).catch((err) => {
           console.error(
             'Zamanlanmış keşif hatası:',
             err instanceof Error ? err.message : String(err)
           );
-        }),
-        dataStore.expireEndedAds().catch((err) => {
-          console.error(
-            'Zamanlanmış reklam süresi sonlandırma hatası:',
-            err instanceof Error ? err.message : String(err)
-          );
-        }),
-      ])
-    );
+        })
+      );
+    }
+
+    ctx.waitUntil(Promise.allSettled(tasks));
   },
 };

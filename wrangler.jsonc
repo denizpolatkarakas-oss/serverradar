@@ -11,7 +11,7 @@
     "run_worker_first": ["/api", "/api/*"]
   },
   "triggers": {
-    "crons": ["0 3 * * *"]
+    "crons": ["*/15 * * * *", "0 3 * * *"]
   },
   "observability": {
     "enabled": true,

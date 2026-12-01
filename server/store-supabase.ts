@@ -378,7 +378,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     const placeRes = await supabase
       .from('ad_placements')
       .update({ status: 'expired', is_active: false, updated_at: nowIso })
-      .eq('is_active', true)
+      .or('is_active.eq.true,status.eq.active')
       .not('ends_at', 'is', null)
       .lte('ends_at', nowIso)
       .select('id');
@@ -1664,16 +1664,24 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       }
       if (!existing) return null;
 
+      const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
       const isActive =
-        input.is_active !== undefined ? Boolean(input.is_active) : Boolean(existing.is_active);
-      const status =
-        input.status !== undefined
-          ? input.status
-          : isActive
-            ? 'active'
-            : String(existing.status) === 'expired'
-              ? 'expired'
-              : 'inactive';
+        input.is_active !== undefined
+          ? Boolean(input.is_active)
+          : input.status === 'active'
+            ? true
+            : input.status === 'inactive' || input.status === 'expired'
+              ? false
+              : Boolean(existing.is_active);
+      const status: 'active' | 'inactive' | 'expired' = isActive
+        ? 'active'
+        : input.status === 'expired' ||
+            (input.is_active === undefined && String(existing.status) === 'expired')
+          ? 'expired'
+          : 'inactive';
       const nextCampaignId =
         input.campaign_id !== undefined ? input.campaign_id : (existing.campaign_id as number | null);
       const nextTitle = input.title !== undefined ? input.title : String(existing.title || '');
@@ -1683,15 +1691,32 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         input.image_url !== undefined ? input.image_url : String(existing.image_url || '');
       const nextTargetUrl =
         input.target_url !== undefined ? input.target_url : String(existing.target_url || '');
-      const nextStartsAt =
+
+      const existingIsActive = Boolean(existing.is_active) && String(existing.status) === 'active';
+      const existingEndsAtMs = parseTimestampUtcMs(
+        existing.ends_at != null ? String(existing.ends_at) : null
+      );
+      const existingStillValid =
+        existingIsActive && (existingEndsAtMs === null || existingEndsAtMs > nowMs);
+
+      let nextStartsAt =
         input.starts_at !== undefined ? input.starts_at : (existing.starts_at as string | null);
-      const nextEndsAt =
+      let nextEndsAt =
         input.ends_at !== undefined ? input.ends_at : (existing.ends_at as string | null);
+
+      if (isActive && input.starts_at === undefined && input.ends_at === undefined) {
+        if (!existingStillValid) {
+          nextStartsAt = nowIso;
+          nextEndsAt = new Date(nowMs + SEVEN_DAYS_MS).toISOString();
+        } else {
+          nextStartsAt = nextStartsAt || nowIso;
+          nextEndsAt = nextEndsAt || new Date(nowMs + SEVEN_DAYS_MS).toISOString();
+        }
+      }
       const nextCooldownHours =
         input.popup_cooldown_hours !== undefined
           ? Math.max(1, Number(input.popup_cooldown_hours))
           : Number(existing.popup_cooldown_hours || 12);
-      const nowIso = new Date().toISOString();
 
       const updated = assertSingle(
         await supabase

@@ -49,7 +49,7 @@ function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: 
     .prepare(
       `UPDATE ad_placements
        SET status = 'expired', is_active = 0, updated_at = ?
-       WHERE status = 'active'
+       WHERE (is_active = 1 OR status = 'active')
          AND ends_at IS NOT NULL
          AND datetime(ends_at) <= datetime(?)`
     )
@@ -1091,16 +1091,26 @@ export function createSqliteStore(): DataStore {
       ) as Record<string, unknown> | undefined;
       if (!existing) return null;
 
+      const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
       const isActive =
-        input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active);
-      const status =
-        input.status !== undefined
-          ? input.status
-          : isActive
-            ? 'active'
-            : String(existing.status) === 'expired'
-              ? 'expired'
-              : 'inactive';
+        input.is_active !== undefined
+          ? input.is_active
+            ? 1
+            : 0
+          : input.status === 'active'
+            ? 1
+            : input.status === 'inactive' || input.status === 'expired'
+              ? 0
+              : Number(existing.is_active);
+      const status: 'active' | 'inactive' | 'expired' = isActive
+        ? 'active'
+        : input.status === 'expired' ||
+            (input.is_active === undefined && String(existing.status) === 'expired')
+          ? 'expired'
+          : 'inactive';
       const campaignId =
         input.campaign_id !== undefined ? input.campaign_id : (existing.campaign_id as number | null);
       const title = input.title !== undefined ? input.title : String(existing.title || '');
@@ -1108,9 +1118,27 @@ export function createSqliteStore(): DataStore {
       const imageUrl = input.image_url !== undefined ? input.image_url : String(existing.image_url || '');
       const targetUrl =
         input.target_url !== undefined ? input.target_url : String(existing.target_url || '');
-      const startsAt =
+
+      const existingIsActive = Boolean(existing.is_active) && String(existing.status) === 'active';
+      const existingEndsAtMs = parseTimestampUtcMs(
+        existing.ends_at != null ? String(existing.ends_at) : null
+      );
+      const existingStillValid =
+        existingIsActive && (existingEndsAtMs === null || existingEndsAtMs > nowMs);
+
+      let startsAt =
         input.starts_at !== undefined ? input.starts_at : (existing.starts_at as string | null);
-      const endsAt = input.ends_at !== undefined ? input.ends_at : (existing.ends_at as string | null);
+      let endsAt = input.ends_at !== undefined ? input.ends_at : (existing.ends_at as string | null);
+
+      if (isActive && input.starts_at === undefined && input.ends_at === undefined) {
+        if (!existingStillValid) {
+          startsAt = nowIso;
+          endsAt = new Date(nowMs + SEVEN_DAYS_MS).toISOString();
+        } else {
+          startsAt = startsAt || nowIso;
+          endsAt = endsAt || new Date(nowMs + SEVEN_DAYS_MS).toISOString();
+        }
+      }
       const cooldownHours =
         input.popup_cooldown_hours !== undefined
           ? Math.max(1, Number(input.popup_cooldown_hours))
@@ -1123,7 +1151,7 @@ export function createSqliteStore(): DataStore {
       db.prepare(`
         UPDATE ad_placements
         SET is_active = ?, campaign_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
-            starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, device_type = ?, updated_at = datetime('now')
+            starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, device_type = ?, updated_at = ?
         WHERE id = ?
       `).run(
         isActive,
@@ -1137,6 +1165,7 @@ export function createSqliteStore(): DataStore {
         cooldownHours,
         status,
         deviceType,
+        nowIso,
         Number(existing.id)
       );
 

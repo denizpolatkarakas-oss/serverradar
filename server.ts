@@ -133,6 +133,13 @@ async function startServer() {
       store.mode === 'supabase' ? 'Supabase (PostgreSQL) Modu' : 'Yerel SQLite Geliştirme Modu';
     console.log(`ServerRadar sunucusu http://0.0.0.0:${PORT} adresinde çalışıyor (${modeLabel}).`);
   });
+
+  const expiryInterval = setInterval(() => {
+    store.expireEndedAds().catch((err) => {
+      console.error('Arka plan reklam süre kontrol hatası:', err);
+    });
+  }, 60 * 1000);
+  expiryInterval.unref();
 }
 
 startServer().catch((err) => {
