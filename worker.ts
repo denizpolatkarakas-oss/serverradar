@@ -18,7 +18,7 @@ export interface WorkerEnv extends SupabaseRuntimeEnv {
   AD_BANNERS_BUCKET?: R2BucketLike;
   SESSION_SECRET?: string;
   ADMIN_PASSCODE?: string;
-  GEMINI_API_KEY?: string;
+  GROQ_API_KEY?: string;
   NODE_ENV?: string;
 }
 
@@ -72,7 +72,7 @@ const apiApp = createApiApp((c) => {
       supabaseEnv.SUPABASE_SECRET_KEY
     ),
     adminPasscode: readEnvValue(env, 'ADMIN_PASSCODE'),
-    geminiApiKey: readEnvValue(env, 'GEMINI_API_KEY'),
+    groqApiKey: readEnvValue(env, 'GROQ_API_KEY'),
     isProduction: readEnvValue(env, 'NODE_ENV') !== 'development',
     clientIp,
   };

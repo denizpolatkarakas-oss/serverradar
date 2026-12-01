@@ -483,14 +483,14 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
       );
     }
 
-    // AI Mode -> Call Gemini server-side
+    // AI Mode -> Call Groq server-side
     try {
       const aiResult = await generateSupportAiReply({
         userMessage: content,
         history: toAiHistoryTurns(historyBefore),
         visitorName: conv.visitor_name,
         isAuthenticatedUser: Boolean(user),
-        apiKey: runtime.geminiApiKey,
+        apiKey: runtime.groqApiKey,
       });
 
       // Re-check conversation mode in case an admin joined or handoff/close occurred mid-flight
@@ -571,6 +571,7 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
         );
       }
       const unexpectedMsg = (err instanceof Error ? err.message : String(err || 'UnknownError'))
+        .replace(/gsk_[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
         .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
         .replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/g, '[REDACTED_KEY]')
         .replace(/([?&](?:key|api_key)=)[^&\s"']+/gi, '$1[REDACTED_KEY]')

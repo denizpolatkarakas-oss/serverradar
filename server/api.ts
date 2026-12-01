@@ -27,7 +27,7 @@ export interface ApiRuntimeContext {
   supabaseConfigured: boolean;
   sessionSecret?: string;
   adminPasscode?: string;
-  geminiApiKey?: string;
+  groqApiKey?: string;
   isProduction: boolean;
   clientIp: string;
 }
@@ -49,6 +49,7 @@ function sanitizeErrorMessage(err: unknown): string {
   return rawMsg
     .replace(/https?:\/\/[^\s'"]+/gi, '[URL]')
     .replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/g, '[KEY]')
+    .replace(/gsk_[0-9A-Za-z_-]{10,}/g, '[KEY]')
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[KEY]');
 }
 
