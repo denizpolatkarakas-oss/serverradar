@@ -18,8 +18,12 @@ interface DirectoryResponse {
 
 export function DirectoryPage({
   mobileInlinePlacement,
+  leftPlacement,
+  rightPlacement,
 }: {
   mobileInlinePlacement?: AdPlacement;
+  leftPlacement?: AdPlacement;
+  rightPlacement?: AdPlacement;
 } = {}) {
   const { search, navigate, setSeoMeta } = useRouter();
   const params = new URLSearchParams(search);
@@ -297,7 +301,11 @@ export function DirectoryPage({
               ))}
             </div>
 
-            <MobileInlineAd placement={mobileInlinePlacement} />
+            <MobileInlineAd
+              placement={mobileInlinePlacement}
+              leftPlacement={leftPlacement}
+              rightPlacement={rightPlacement}
+            />
 
             {/* Pagination */}
             {pagination.totalPages > 1 && (

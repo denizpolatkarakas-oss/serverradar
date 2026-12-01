@@ -1,3 +1,4 @@
+import { parseIstanbulInputToUtcIso } from '../../shared/timezone.ts';
 import { slugifyTr } from '../auth.ts';
 import type { EntityId } from '../store-types.ts';
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from '../supabase.ts';
@@ -888,9 +889,8 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
       const serverType = (overrides?.server_type ?? cand.server_type ?? 'Emek').trim();
       const levelRange = (overrides?.max_level ?? cand.max_level ?? '1-105').trim();
       const rawOpenDate = overrides?.opening_date ?? cand.opening_date;
-      const openingDateIso = rawOpenDate
-        ? new Date(rawOpenDate).toISOString()
-        : new Date().toISOString();
+      const openingDateIso =
+        parseIstanbulInputToUtcIso(rawOpenDate, cand.opening_time) || new Date().toISOString();
       const description =
         (overrides?.description ?? cand.description)?.trim() ||
         `${name} Metin2 sunucusu otonom keşif sistemi üzerinden doğrulanarak eklenmiştir.`;

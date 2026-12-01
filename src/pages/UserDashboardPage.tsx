@@ -20,7 +20,9 @@ import {
   formatDateTimeTr,
   formatDateTr,
   formatTL,
+  fromIstanbulDateTimeLocal,
   getStatusLabel,
+  toIstanbulDateTimeLocal,
 } from '../lib/api.ts';
 import type {
   AdvertisingCampaign,
@@ -63,7 +65,7 @@ export function UserDashboardPage() {
   const [srvType, setSrvType] = useState('Orta Emek');
   const [srvLevel, setSrvLevel] = useState('1-105');
   const [srvOpening, setSrvOpening] = useState(() =>
-    new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16)
+    toIstanbulDateTimeLocal(Date.now() + 7 * 86400000)
   );
   const [srvStatus, setSrvStatus] = useState<'upcoming' | 'online' | 'closed'>('upcoming');
   const [srvExp, setSrvExp] = useState('%200');
@@ -151,7 +153,7 @@ export function UserDashboardPage() {
     setSrvName('');
     setSrvType(categories[0]?.name || 'Orta Emek');
     setSrvLevel('1-105');
-    setSrvOpening(new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16));
+    setSrvOpening(toIstanbulDateTimeLocal(Date.now() + 7 * 86400000));
     setSrvStatus('upcoming');
     setSrvExp('%200');
     setSrvDrop('%150');
@@ -169,7 +171,7 @@ export function UserDashboardPage() {
     setSrvName(sub.name);
     setSrvType(sub.server_type);
     setSrvLevel(sub.level_range);
-    setSrvOpening(sub.opening_date.slice(0, 16));
+    setSrvOpening(toIstanbulDateTimeLocal(sub.opening_date));
     setSrvStatus(sub.status);
     setSrvExp(sub.rates?.exp || '%100');
     setSrvDrop(sub.rates?.drop || '%100');
@@ -193,7 +195,7 @@ export function UserDashboardPage() {
         name: srvName,
         server_type: srvType,
         level_range: srvLevel,
-        opening_date: new Date(srvOpening).toISOString(),
+        opening_date: fromIstanbulDateTimeLocal(srvOpening) || srvOpening,
         status: srvStatus,
         rates: { exp: srvExp, drop: srvDrop, yang: srvYang },
         short_description: srvShort,

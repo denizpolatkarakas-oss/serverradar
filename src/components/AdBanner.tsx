@@ -1,5 +1,6 @@
 import { ArrowRight, Megaphone } from 'lucide-react';
 import { useEffect, useRef } from 'react';
+import { HOMEPAGE_BANNER_LAYOUT } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, getClientDeviceType, safeExternalUrl } from '../lib/api.ts';
 import type { AdvertisingCampaign, EntityId } from '../types/index.ts';
@@ -116,12 +117,12 @@ export function AdBanner({ campaign }: AdBannerProps) {
       }}
       className="group relative rounded-xl overflow-hidden border border-[#D4AF37]/40 bg-[#101218] cursor-pointer transition-all duration-200 hover:border-[#D4AF37]/80"
     >
-      <div className="relative h-56 sm:h-64 w-full">
+      <div className={`relative ${HOMEPAGE_BANNER_LAYOUT.desktopFrameClass}`}>
         <ResilientImage
           src={campaign.banner_image}
           alt={campaign.banner_title}
           fallbackTitle={campaign.server_name}
-          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.02]"
+          className={`w-full h-full ${HOMEPAGE_BANNER_LAYOUT.objectFitClass} transition-transform duration-500 group-hover:scale-[1.02]`}
         />
         <div className="absolute inset-0 bg-gradient-to-r from-[#08090D]/95 via-[#08090D]/75 to-[#08090D]/30" />
 

@@ -1,5 +1,12 @@
+import {
+  formatShortDateIstanbul,
+  getIstanbulDateKey,
+  getIstanbulIsoWeekKey,
+  parseTimestampUtcMs,
+} from '../shared/timezone.ts';
 import { slugifyTr } from './auth.ts';
 import { db } from './db.ts';
+import { isSafeStorageKey } from './storage-shared.ts';
 import type {
   AdMediaAssetRecord,
   AdPlacementRecord,
@@ -16,10 +23,7 @@ import { isSupabaseConfigured } from './supabase.ts';
 const FIXED_AD_DURATION_DAYS = 7;
 
 function getIsoWeekKey(date: Date): string {
-  const startOfYear = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
-  const dayOfYear = Math.floor((date.getTime() - startOfYear.getTime()) / 86400000);
-  const weekNum = Math.floor((dayOfYear + startOfYear.getUTCDay()) / 7);
-  return `${date.getUTCFullYear()}-W${String(weekNum).padStart(2, '0')}`;
+  return getIstanbulIsoWeekKey(date);
 }
 
 function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: number } {
@@ -678,9 +682,10 @@ export function createSqliteStore(): DataStore {
             if (isMobile) mobileClicks += 1;
             else desktopClicks += 1;
           }
-          const dt = new Date(ev.created_at);
-          if (!Number.isNaN(dt.getTime())) {
-            const isoDay = dt.toISOString().slice(0, 10);
+          const ts = parseTimestampUtcMs(ev.created_at);
+          if (ts !== null) {
+            const dt = new Date(ts);
+            const isoDay = getIstanbulDateKey(ts);
             const cur = dailyMap.get(isoDay) || {
               impressions: 0,
               clicks: 0,
@@ -706,9 +711,9 @@ export function createSqliteStore(): DataStore {
 
         const daily_series = [];
         for (let i = 6; i >= 0; i -= 1) {
-          const d = new Date(now - i * 86400000);
-          const isoDate = d.toISOString().slice(0, 10);
-          const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
+          const ts = now - i * 86400000;
+          const isoDate = getIstanbulDateKey(ts);
+          const label = formatShortDateIstanbul(ts);
           const val = dailyMap.get(isoDate) || {
             impressions: 0,
             clicks: 0,
@@ -1056,6 +1061,43 @@ export function createSqliteStore(): DataStore {
         Number(existing.id)
       );
 
+      if (isActive && imageUrl.startsWith('/api/ads/media/')) {
+        const mediaKey = imageUrl.slice('/api/ads/media/'.length).split('?')[0];
+        if (isSafeStorageKey(mediaKey)) {
+          db.prepare(
+            "UPDATE ad_media_assets SET approval_status = 'approved' WHERE storage_key = ?"
+          ).run(mediaKey);
+        }
+      }
+
+      const slotKey = String(existing.slot_key || '');
+      const pairedMobileSlot =
+        slotKey === 'desktop_top'
+          ? 'mobile_top'
+          : slotKey === 'desktop_popup'
+            ? 'mobile_popup'
+            : null;
+      if (pairedMobileSlot) {
+        db.prepare(`
+          UPDATE ad_placements
+          SET is_active = ?, campaign_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+              starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, updated_at = datetime('now')
+          WHERE slot_key = ?
+        `).run(
+          isActive,
+          campaignId,
+          title,
+          subtitle,
+          imageUrl,
+          targetUrl,
+          startsAt,
+          endsAt,
+          cooldownHours,
+          status,
+          pairedMobileSlot
+        );
+      }
+
       const updated = db
         .prepare(`
           SELECT p.*,
@@ -1125,25 +1167,31 @@ export function createSqliteStore(): DataStore {
       const mobileAdClicks = Number(adCounts.mobileClicks || 0);
       const ctrPercent = adImpressions > 0 ? Number(((adClicks / adImpressions) * 100).toFixed(2)) : 0;
 
-      const dailyViewsMap = new Map<string, { visitors: number; pageViews: number; detailViews: number }>();
+      const dailyViewsMap = new Map<
+        string,
+        { visitors: Set<string>; pageViews: number; detailViews: number }
+      >();
       const pvDailyRows = db
         .prepare(`
-          SELECT date(created_at) as d,
-                 COUNT(DISTINCT visitor_hash) as visitors,
-                 COUNT(*) as pageViews,
-                 SUM(CASE WHEN page_type = 'server_detail' THEN 1 ELSE 0 END) as detailViews
+          SELECT visitor_hash, page_type, created_at
           FROM page_views
-          WHERE datetime(created_at) >= datetime('now', '-13 days')
-          GROUP BY date(created_at)
+          WHERE datetime(created_at) >= datetime('now', '-14 days')
         `)
-        .all() as Array<{ d: string; visitors: number; pageViews: number; detailViews: number }>;
+        .all() as Array<{ visitor_hash: string; page_type: string; created_at: string }>;
 
       for (const row of pvDailyRows) {
-        dailyViewsMap.set(row.d, {
-          visitors: Number(row.visitors),
-          pageViews: Number(row.pageViews),
-          detailViews: Number(row.detailViews),
-        });
+        const ts = parseTimestampUtcMs(row.created_at);
+        if (ts === null) continue;
+        const key = getIstanbulDateKey(ts);
+        const cur = dailyViewsMap.get(key) || {
+          visitors: new Set<string>(),
+          pageViews: 0,
+          detailViews: 0,
+        };
+        cur.visitors.add(String(row.visitor_hash));
+        cur.pageViews += 1;
+        if (row.page_type === 'server_detail') cur.detailViews += 1;
+        dailyViewsMap.set(key, cur);
       }
 
       const adDailyMap = new Map<
@@ -1152,38 +1200,46 @@ export function createSqliteStore(): DataStore {
       >();
       const adDailyRows = db
         .prepare(`
-          SELECT date(created_at) as d,
-                 SUM(CASE WHEN event_type = 'impression' THEN 1 ELSE 0 END) as impressions,
-                 SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) as clicks,
-                 SUM(CASE WHEN event_type = 'impression' AND COALESCE(device_type, 'desktop') = 'desktop' THEN 1 ELSE 0 END) as desktopImpressions,
-                 SUM(CASE WHEN event_type = 'impression' AND device_type = 'mobile' THEN 1 ELSE 0 END) as mobileImpressions
+          SELECT event_type, device_type, created_at
           FROM advertisement_events
-          WHERE datetime(created_at) >= datetime('now', '-13 days')
-          GROUP BY date(created_at)
+          WHERE datetime(created_at) >= datetime('now', '-14 days')
         `)
         .all() as Array<{
-        d: string;
-        impressions: number;
-        clicks: number;
-        desktopImpressions: number;
-        mobileImpressions: number;
+        event_type: string;
+        device_type: string | null;
+        created_at: string;
       }>;
 
       for (const row of adDailyRows) {
-        adDailyMap.set(row.d, {
-          impressions: Number(row.impressions),
-          clicks: Number(row.clicks),
-          desktopImpressions: Number(row.desktopImpressions || 0),
-          mobileImpressions: Number(row.mobileImpressions || 0),
-        });
+        const ts = parseTimestampUtcMs(row.created_at);
+        if (ts === null) continue;
+        const key = getIstanbulDateKey(ts);
+        const cur = adDailyMap.get(key) || {
+          impressions: 0,
+          clicks: 0,
+          desktopImpressions: 0,
+          mobileImpressions: 0,
+        };
+        const isMobile = row.device_type === 'mobile';
+        if (row.event_type === 'impression') {
+          cur.impressions += 1;
+          if (isMobile) cur.mobileImpressions += 1;
+          else cur.desktopImpressions += 1;
+        } else if (row.event_type === 'click') {
+          cur.clicks += 1;
+        }
+        adDailyMap.set(key, cur);
       }
 
       const dailySeries = [];
       for (let i = 13; i >= 0; i -= 1) {
-        const d = new Date(Date.now() - i * 86400000);
-        const isoDate = d.toISOString().slice(0, 10);
-        const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
-        const pv = dailyViewsMap.get(isoDate) || { visitors: 0, pageViews: 0, detailViews: 0 };
+        const ts = Date.now() - i * 86400000;
+        const isoDate = getIstanbulDateKey(ts);
+        const label = formatShortDateIstanbul(ts);
+        const pv = dailyViewsMap.get(isoDate);
+        const pvStats = pv
+          ? { visitors: pv.visitors.size, pageViews: pv.pageViews, detailViews: pv.detailViews }
+          : { visitors: 0, pageViews: 0, detailViews: 0 };
         const ad = adDailyMap.get(isoDate) || {
           impressions: 0,
           clicks: 0,
@@ -1193,9 +1249,9 @@ export function createSqliteStore(): DataStore {
         dailySeries.push({
           date: isoDate,
           label,
-          visitors: pv.visitors,
-          pageViews: pv.pageViews,
-          detailViews: pv.detailViews,
+          visitors: pvStats.visitors,
+          pageViews: pvStats.pageViews,
+          detailViews: pvStats.detailViews,
           impressions: ad.impressions,
           clicks: ad.clicks,
           desktopImpressions: ad.desktopImpressions,

@@ -1,3 +1,4 @@
+import { getIstanbulParts } from '../../shared/timezone.ts';
 import { canonicalDomainFromUrl } from './security.ts';
 import type {
   DiscoveryCandidateKind,
@@ -7,8 +8,6 @@ import type {
   DiscoveryOpeningStatus,
   DiscoveryVerificationStatus,
 } from './types.ts';
-
-const TRT_OFFSET_MS = 3 * 60 * 60 * 1000;
 
 const NON_SERVER_PATTERNS: Array<{ reason: string; pattern: RegExp }> = [
   {
@@ -206,15 +205,10 @@ export function evaluateRealServerEvidence(input: {
 }
 
 export function getTrtNowParts(nowMs = Date.now()): { date: string; time: string } {
-  const trtDate = new Date(nowMs + TRT_OFFSET_MS);
-  const y = trtDate.getUTCFullYear();
-  const m = String(trtDate.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(trtDate.getUTCDate()).padStart(2, '0');
-  const hh = String(trtDate.getUTCHours()).padStart(2, '0');
-  const mm = String(trtDate.getUTCMinutes()).padStart(2, '0');
+  const parts = getIstanbulParts(nowMs);
   return {
-    date: `${y}-${m}-${d}`,
-    time: `${hh}:${mm}`,
+    date: parts.dateKey,
+    time: parts.timeKey,
   };
 }
 

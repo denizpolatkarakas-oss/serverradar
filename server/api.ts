@@ -3,6 +3,7 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import {
   hashPassword,
   hashVisitorIdentifier,
+  sanitizeSafeTargetUrl,
   sanitizeSafeUrl,
   signToken,
   verifyPassword,
@@ -16,6 +17,7 @@ import {
   type AdMediaStorageAdapter,
 } from './storage-shared.ts';
 import type { AuthUserRecord, DataStore } from './store-types.ts';
+import { parseIstanbulInputToUtcIso } from '../shared/timezone.ts';
 
 export interface ApiRuntimeContext {
   store: DataStore | null;
@@ -446,6 +448,7 @@ export function createApiApp(
 
   app.get('/api/home', requireStore, async (c) => {
     const data = await getStoreOrThrow(c).getHomeData();
+    c.header('Cache-Control', 'no-store');
     return c.json(data);
   });
 
@@ -528,6 +531,7 @@ export function createApiApp(
     const rawDev = String(c.req.query('device') || 'all');
     const device = rawDev === 'desktop' || rawDev === 'mobile' ? rawDev : 'all';
     const placements = await getStoreOrThrow(c).listPublicPlacements(device);
+    c.header('Cache-Control', 'no-store');
     return c.json({ placements });
   });
 
@@ -700,7 +704,8 @@ export function createApiApp(
     const name = String(body.name || '').trim();
     const serverType = String(body.server_type || '').trim();
     const levelRange = String(body.level_range || '1-105').trim();
-    const openingDate = String(body.opening_date || '').trim();
+    const rawOpeningDate = String(body.opening_date || '').trim();
+    const openingDate = parseIstanbulInputToUtcIso(rawOpeningDate) || '';
     const status = (['online', 'upcoming', 'closed'].includes(String(body.status))
       ? String(body.status)
       : 'upcoming') as 'online' | 'upcoming' | 'closed';
@@ -790,7 +795,10 @@ export function createApiApp(
     const name = body.name !== undefined ? String(body.name).trim() : undefined;
     const serverType = body.server_type !== undefined ? String(body.server_type).trim() : undefined;
     const levelRange = body.level_range !== undefined ? String(body.level_range).trim() : undefined;
-    const openingDate = body.opening_date !== undefined ? String(body.opening_date).trim() : undefined;
+    const openingDate =
+      body.opening_date !== undefined
+        ? parseIstanbulInputToUtcIso(String(body.opening_date).trim()) || undefined
+        : undefined;
     const status = ['online', 'upcoming', 'closed'].includes(String(body.status))
       ? (String(body.status) as 'online' | 'upcoming' | 'closed')
       : undefined;
@@ -1067,7 +1075,9 @@ export function createApiApp(
     const name = String(body.name || '').trim();
     const serverType = String(body.server_type || '').trim();
     const levelRange = String(body.level_range || '1-105').trim();
-    const openingDate = String(body.opening_date || new Date().toISOString()).trim();
+    const openingDate =
+      parseIstanbulInputToUtcIso(String(body.opening_date || '').trim()) ||
+      new Date().toISOString();
     const status = (['online', 'upcoming', 'closed'].includes(String(body.status))
       ? String(body.status)
       : 'online') as 'online' | 'upcoming' | 'closed';
@@ -1155,7 +1165,10 @@ export function createApiApp(
       name: body.name !== undefined ? String(body.name).trim() : undefined,
       server_type: body.server_type !== undefined ? String(body.server_type).trim() : undefined,
       level_range: body.level_range !== undefined ? String(body.level_range).trim() : undefined,
-      opening_date: body.opening_date !== undefined ? String(body.opening_date).trim() : undefined,
+      opening_date:
+        body.opening_date !== undefined
+          ? parseIstanbulInputToUtcIso(String(body.opening_date).trim()) || undefined
+          : undefined,
       status,
       short_description:
         body.short_description !== undefined ? String(body.short_description).trim() : undefined,
@@ -1293,7 +1306,7 @@ export function createApiApp(
     const bannerImage =
       sanitizeSafeUrl(String(body.banner_image || ''), true) ||
       '/src/assets/images/ad_banner_chronicle_1796015546126.jpg';
-    const targetUrl = sanitizeSafeUrl(String(body.target_url || ''), true) || '/sunucular';
+    const targetUrl = sanitizeSafeTargetUrl(String(body.target_url || '')) || '/sunucular';
     const status = ['active', 'paused', 'pending_payment'].includes(String(body.status))
       ? String(body.status)
       : 'active';
@@ -1354,7 +1367,7 @@ export function createApiApp(
         : undefined;
     const targetUrl =
       body.target_url !== undefined
-        ? sanitizeSafeUrl(String(body.target_url), true) || undefined
+        ? sanitizeSafeTargetUrl(String(body.target_url)) || undefined
         : undefined;
     const imageApprovalStatus = ['pending', 'approved', 'rejected'].includes(
       String(body.image_approval_status)
@@ -1489,6 +1502,7 @@ export function createApiApp(
   // Ad Placements Management
   app.get('/api/admin/placements', requireStore, requireAuth, requireAdmin, async (c) => {
     const placements = await getStoreOrThrow(c).listAdminPlacements();
+    c.header('Cache-Control', 'no-store');
     return c.json({ placements });
   });
 
@@ -1508,7 +1522,20 @@ export function createApiApp(
       body.target_url !== undefined
         ? body.target_url === ''
           ? ''
-          : sanitizeSafeUrl(String(body.target_url), true) ?? ''
+          : sanitizeSafeTargetUrl(String(body.target_url)) ?? ''
+        : undefined;
+
+    const startsAt =
+      body.starts_at !== undefined
+        ? body.starts_at
+          ? parseIstanbulInputToUtcIso(String(body.starts_at))
+          : null
+        : undefined;
+    const endsAt =
+      body.ends_at !== undefined
+        ? body.ends_at
+          ? parseIstanbulInputToUtcIso(String(body.ends_at))
+          : null
         : undefined;
 
     const updated = await getStoreOrThrow(c).updateAdPlacement(slotOrId, {
@@ -1523,10 +1550,8 @@ export function createApiApp(
       subtitle: body.subtitle !== undefined ? String(body.subtitle).trim() : undefined,
       image_url: imageUrl,
       target_url: targetUrl,
-      starts_at:
-        body.starts_at !== undefined ? (body.starts_at ? String(body.starts_at) : null) : undefined,
-      ends_at:
-        body.ends_at !== undefined ? (body.ends_at ? String(body.ends_at) : null) : undefined,
+      starts_at: startsAt,
+      ends_at: endsAt,
       popup_cooldown_hours:
         body.popup_cooldown_hours !== undefined ? Number(body.popup_cooldown_hours) : undefined,
       status: ['active', 'inactive', 'expired'].includes(String(body.status))

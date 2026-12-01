@@ -1,4 +1,12 @@
+import {
+  formatShortDateIstanbul,
+  getIstanbulDateKey,
+  getIstanbulIsoWeekKey,
+  getIstanbulMonthKey,
+  parseTimestampUtcMs,
+} from '../shared/timezone.ts';
 import { slugifyTr } from './auth.ts';
+import { isSafeStorageKey } from './storage-shared.ts';
 import type {
   AdMediaAssetRecord,
   AdPlacementRecord,
@@ -221,10 +229,7 @@ function formatAdMediaAssetRow(row: Record<string, unknown>): AdMediaAssetRecord
 }
 
 function getIsoWeekKey(date: Date): string {
-  const startOfYear = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
-  const dayOfYear = Math.floor((date.getTime() - startOfYear.getTime()) / 86400000);
-  const weekNum = Math.floor((dayOfYear + startOfYear.getUTCDay()) / 7);
-  return `${date.getUTCFullYear()}-W${String(weekNum).padStart(2, '0')}`;
+  return getIstanbulIsoWeekKey(date);
 }
 
 export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStore {
@@ -1135,9 +1140,10 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             if (isMobile) mobileClicks += 1;
             else desktopClicks += 1;
           }
-          const dt = new Date(ev.created_at);
-          if (!Number.isNaN(dt.getTime())) {
-            const isoDay = dt.toISOString().slice(0, 10);
+          const ts = parseTimestampUtcMs(ev.created_at);
+          if (ts !== null) {
+            const dt = new Date(ts);
+            const isoDay = getIstanbulDateKey(ts);
             const cur = dailyMap.get(isoDay) || {
               impressions: 0,
               clicks: 0,
@@ -1163,9 +1169,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
 
         const daily_series = [];
         for (let i = 6; i >= 0; i -= 1) {
-          const d = new Date(now - i * 86400000);
-          const isoDate = d.toISOString().slice(0, 10);
-          const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
+          const ts = now - i * 86400000;
+          const isoDate = getIstanbulDateKey(ts);
+          const label = formatShortDateIstanbul(ts);
           const val = dailyMap.get(isoDate) || {
             impressions: 0,
             clicks: 0,
@@ -1450,7 +1456,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     async listPublicPlacements(deviceType = 'all') {
       await expireEndedSupabaseAds();
       const supabase = client();
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
       let query = supabase
         .from('ad_placements')
         .select(
@@ -1458,8 +1464,6 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         )
         .eq('is_active', true)
         .eq('status', 'active')
-        .or(`starts_at.is.null,starts_at.lte.${nowIso}`)
-        .or(`ends_at.is.null,ends_at.gt.${nowIso}`)
         .order('id', { ascending: true });
 
       if (deviceType === 'desktop' || deviceType === 'mobile') {
@@ -1474,6 +1478,13 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       return rows
         .filter((raw) => {
           const r = raw as Record<string, unknown>;
+          const startsAtMs = parseTimestampUtcMs(
+            r.starts_at != null ? String(r.starts_at) : null
+          );
+          if (startsAtMs !== null && startsAtMs > nowMs) return false;
+          const endsAtMs = parseTimestampUtcMs(r.ends_at != null ? String(r.ends_at) : null);
+          if (endsAtMs !== null && endsAtMs <= nowMs) return false;
+
           if (r.campaign_id != null) {
             const cmp = r.advertising_campaigns as
               | { status?: string; image_approval_status?: string }
@@ -1528,37 +1539,44 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             : String(existing.status) === 'expired'
               ? 'expired'
               : 'inactive';
+      const nextCampaignId =
+        input.campaign_id !== undefined ? input.campaign_id : (existing.campaign_id as number | null);
+      const nextTitle = input.title !== undefined ? input.title : String(existing.title || '');
+      const nextSubtitle =
+        input.subtitle !== undefined ? input.subtitle : String(existing.subtitle || '');
+      const nextImageUrl =
+        input.image_url !== undefined ? input.image_url : String(existing.image_url || '');
+      const nextTargetUrl =
+        input.target_url !== undefined ? input.target_url : String(existing.target_url || '');
+      const nextStartsAt =
+        input.starts_at !== undefined ? input.starts_at : (existing.starts_at as string | null);
+      const nextEndsAt =
+        input.ends_at !== undefined ? input.ends_at : (existing.ends_at as string | null);
+      const nextCooldownHours =
+        input.popup_cooldown_hours !== undefined
+          ? Math.max(1, Number(input.popup_cooldown_hours))
+          : Number(existing.popup_cooldown_hours || 12);
+      const nowIso = new Date().toISOString();
 
       const updated = assertSingle(
         await supabase
           .from('ad_placements')
           .update({
             is_active: isActive,
-            campaign_id:
-              input.campaign_id !== undefined
-                ? input.campaign_id
-                : (existing.campaign_id as number | null),
-            title: input.title !== undefined ? input.title : String(existing.title || ''),
-            subtitle: input.subtitle !== undefined ? input.subtitle : String(existing.subtitle || ''),
-            image_url: input.image_url !== undefined ? input.image_url : String(existing.image_url || ''),
-            target_url:
-              input.target_url !== undefined ? input.target_url : String(existing.target_url || ''),
-            starts_at:
-              input.starts_at !== undefined
-                ? input.starts_at
-                : (existing.starts_at as string | null),
-            ends_at:
-              input.ends_at !== undefined ? input.ends_at : (existing.ends_at as string | null),
-            popup_cooldown_hours:
-              input.popup_cooldown_hours !== undefined
-                ? Math.max(1, Number(input.popup_cooldown_hours))
-                : Number(existing.popup_cooldown_hours || 12),
+            campaign_id: nextCampaignId,
+            title: nextTitle,
+            subtitle: nextSubtitle,
+            image_url: nextImageUrl,
+            target_url: nextTargetUrl,
+            starts_at: nextStartsAt,
+            ends_at: nextEndsAt,
+            popup_cooldown_hours: nextCooldownHours,
             status,
             device_type:
               input.device_type === 'desktop' || input.device_type === 'mobile'
                 ? input.device_type
                 : (String(existing.device_type) as 'desktop' | 'mobile'),
-            updated_at: new Date().toISOString(),
+            updated_at: nowIso,
           })
           .eq('id', Number(existing.id))
           .select(
@@ -1567,6 +1585,45 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .single(),
         'updateAdPlacement:update'
       );
+
+      // Ensure referenced uploaded media asset is approved when admin activates a placement
+      if (isActive && nextImageUrl.startsWith('/api/ads/media/')) {
+        const mediaKey = nextImageUrl.slice('/api/ads/media/'.length).split('?')[0];
+        if (isSafeStorageKey(mediaKey)) {
+          await supabase
+            .from('ad_media_assets')
+            .update({ approval_status: 'approved' })
+            .eq('storage_key', mediaKey);
+        }
+      }
+
+      // Unify desktop settings to paired mobile slot automatically
+      const slotKey = String(existing.slot_key || '');
+      const pairedMobileSlot =
+        slotKey === 'desktop_top'
+          ? 'mobile_top'
+          : slotKey === 'desktop_popup'
+            ? 'mobile_popup'
+            : null;
+      if (pairedMobileSlot) {
+        await supabase
+          .from('ad_placements')
+          .update({
+            is_active: isActive,
+            campaign_id: nextCampaignId,
+            title: nextTitle,
+            subtitle: nextSubtitle,
+            image_url: nextImageUrl,
+            target_url: nextTargetUrl,
+            starts_at: nextStartsAt,
+            ends_at: nextEndsAt,
+            popup_cooldown_hours: nextCooldownHours,
+            status,
+            updated_at: nowIso,
+          })
+          .eq('slot_key', pairedMobileSlot);
+      }
+
       return formatPlacementRowSupabase(updated);
     },
 
@@ -1660,8 +1717,8 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       const ago13dTs = now - 13 * 86400000;
 
       for (const row of pvRows) {
-        const ts = new Date(String(row.created_at)).getTime();
-        if (Number.isNaN(ts)) continue;
+        const ts = parseTimestampUtcMs(String(row.created_at));
+        if (ts === null) continue;
         const hash = String(row.visitor_hash);
         const dt = new Date(ts);
 
@@ -1670,7 +1727,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         if (ts >= ago30d) monthlyVisitorsSet.add(hash);
 
         if (ts >= ago13dTs) {
-          const isoDay = dt.toISOString().slice(0, 10);
+          const isoDay = getIstanbulDateKey(ts);
           const cur = dailyViewsMap.get(isoDay) || {
             visitors: new Set<string>(),
             pageViews: 0,
@@ -1690,7 +1747,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           weeklyMap.set(wk, curW);
         }
 
-        const mo = dt.toISOString().slice(0, 7);
+        const mo = getIstanbulMonthKey(ts);
         const curM = monthlyMap.get(mo) || { visitors: new Set<string>(), pageViews: 0 };
         curM.visitors.add(hash);
         curM.pageViews += 1;
@@ -1702,7 +1759,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         { impressions: number; clicks: number; desktopImpressions: number; mobileImpressions: number }
       >();
       for (const row of adRecentRows) {
-        const isoDay = new Date(String(row.created_at)).toISOString().slice(0, 10);
+        const ts = parseTimestampUtcMs(String(row.created_at));
+        if (ts === null) continue;
+        const isoDay = getIstanbulDateKey(ts);
         const cur = adDailyMap.get(isoDay) || {
           impressions: 0,
           clicks: 0,
@@ -1722,9 +1781,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
 
       const dailySeries = [];
       for (let i = 13; i >= 0; i -= 1) {
-        const d = new Date(now - i * 86400000);
-        const isoDate = d.toISOString().slice(0, 10);
-        const label = d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' });
+        const ts = now - i * 86400000;
+        const isoDate = getIstanbulDateKey(ts);
+        const label = formatShortDateIstanbul(ts);
         const pv = dailyViewsMap.get(isoDate);
         const ad = adDailyMap.get(isoDate) || {
           impressions: 0,

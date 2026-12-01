@@ -28,8 +28,12 @@ interface HomeData {
 
 export function HomePage({
   mobileInlinePlacement,
+  leftPlacement,
+  rightPlacement,
 }: {
   mobileInlinePlacement?: AdPlacement;
+  leftPlacement?: AdPlacement;
+  rightPlacement?: AdPlacement;
 } = {}) {
   const { navigate, setSeoMeta } = useRouter();
   const [data, setData] = useState<HomeData | null>(null);
@@ -46,7 +50,7 @@ export function HomePage({
       'Yeni Dünyalar. Yeni Maceralar. Güncel Metin2 private server listesi, yaklaşan açılışlar, Emek, Farm, PvP sunucu rehberi.'
     );
     let mounted = true;
-    apiRequest<HomeData>('/api/home')
+    apiRequest<HomeData>('/api/home', { cache: 'no-store' })
       .then((res) => {
         if (mounted) {
           setData(res);
@@ -232,7 +236,11 @@ export function HomePage({
         {/* Ad Banner Slot */}
         <section aria-label="Sponsorlu Reklam Alanı">
           <AdBanner campaign={activeBanner} />
-          <MobileInlineAd placement={mobileInlinePlacement} />
+          <MobileInlineAd
+            placement={mobileInlinePlacement}
+            leftPlacement={leftPlacement}
+            rightPlacement={rightPlacement}
+          />
         </section>
 
         {/* Server Categories */}

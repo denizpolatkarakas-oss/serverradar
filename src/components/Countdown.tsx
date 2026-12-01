@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { parseTimestampUtcMs } from '../../shared/timezone.ts';
 
 interface CountdownProps {
   targetDate: string;
@@ -12,10 +13,10 @@ export function Countdown({ targetDate }: CountdownProps) {
     return () => clearInterval(timer);
   }, []);
 
-  const targetMs = new Date(targetDate).getTime();
-  const diff = Math.max(0, targetMs - now);
+  const targetMs = parseTimestampUtcMs(targetDate);
+  const diff = targetMs !== null ? Math.max(0, targetMs - now) : 0;
 
-  if (Number.isNaN(targetMs) || diff === 0) {
+  if (targetMs === null || diff === 0) {
     return (
       <div className="text-sm font-medium text-emerald-400">
         Açılış Zamanı Geldi / Yayında

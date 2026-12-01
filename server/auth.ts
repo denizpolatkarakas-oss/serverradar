@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isSafeStorageKey } from './storage-shared.ts';
 
 let ephemeralSessionSecret: string | null = null;
 
@@ -143,8 +144,17 @@ export function slugifyTr(input: string): string {
 export function sanitizeSafeUrl(value: string, allowRelativeAsset = false): string | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
-  if (allowRelativeAsset && trimmed.startsWith('/src/assets/images/') && !trimmed.includes('..')) {
-    return trimmed;
+  if (allowRelativeAsset && !trimmed.includes('..') && !trimmed.includes('\\')) {
+    if (trimmed.startsWith('/src/assets/images/')) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('/api/ads/media/')) {
+      const storageKey = trimmed.slice('/api/ads/media/'.length).split('?')[0];
+      if (isSafeStorageKey(storageKey)) {
+        return `/api/ads/media/${storageKey}`;
+      }
+      return null;
+    }
   }
   try {
     const parsed = new URL(trimmed);
@@ -155,6 +165,20 @@ export function sanitizeSafeUrl(value: string, allowRelativeAsset = false): stri
   } catch {
     return null;
   }
+}
+
+export function sanitizeSafeTargetUrl(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed.startsWith('/') &&
+    !trimmed.startsWith('//') &&
+    !trimmed.includes('\\') &&
+    !/[\u0000-\u001F\u007F]/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return sanitizeSafeUrl(trimmed, false);
 }
 
 export function hashVisitorIdentifier(ip: string, userAgent: string): string {

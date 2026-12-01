@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AdPopupModal,
   DesktopSideRailAd,
@@ -6,6 +6,7 @@ import {
 } from './components/AdPlacements.tsx';
 import { Footer } from './components/Footer.tsx';
 import { Navbar } from './components/Navbar.tsx';
+import { resolveUnifiedPlacements } from './config/adSlots.ts';
 import { AuthProvider } from './context/AuthContext.tsx';
 import { RouterProvider, useRouter } from './context/RouterContext.tsx';
 import { apiRequest } from './lib/api.ts';
@@ -17,7 +18,7 @@ import { HomePage } from './pages/HomePage.tsx';
 import { ServerDetailPage } from './pages/ServerDetailPage.tsx';
 import { AboutPage, ContactPage, PrivacyPage, TermsPage } from './pages/StaticPages.tsx';
 import { UserDashboardPage } from './pages/UserDashboardPage.tsx';
-import type { AdPlacement, AdPlacementSlotKey } from './types/index.ts';
+import type { AdPlacement } from './types/index.ts';
 
 function AppRoutes() {
   const { pathname } = useRouter();
@@ -30,7 +31,9 @@ function AppRoutes() {
 
   const refreshPlacements = useCallback(() => {
     if (!showPublicAds) return;
-    apiRequest<{ placements: AdPlacement[] }>('/api/ads/placements?device=all')
+    apiRequest<{ placements: AdPlacement[] }>('/api/ads/placements?device=all', {
+      cache: 'no-store',
+    })
       .then((res) => setPlacements(res.placements || []))
       .catch(() => {});
   }, [showPublicAds]);
@@ -39,22 +42,55 @@ function AppRoutes() {
     refreshPlacements();
   }, [refreshPlacements, pathname]);
 
-  const bySlot = (slot: AdPlacementSlotKey): AdPlacement | undefined =>
-    placements.find((p) => p.slot_key === slot);
+  useEffect(() => {
+    if (!showPublicAds) return;
+    const onUpdated = () => refreshPlacements();
+    const onFocus = () => refreshPlacements();
+    window.addEventListener('serverradar:placements-updated', onUpdated);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('serverradar:placements-updated', onUpdated);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [showPublicAds, refreshPlacements]);
+
+  const unified = useMemo(() => resolveUnifiedPlacements(placements), [placements]);
+  const legacyMobileInline = useMemo(
+    () => placements.find((p) => p.slot_key === 'mobile_inline'),
+    [placements]
+  );
 
   const renderPage = () => {
     if (pathname === '/' || pathname === '') {
-      return <HomePage mobileInlinePlacement={bySlot('mobile_inline')} />;
+      return (
+        <HomePage
+          mobileInlinePlacement={legacyMobileInline}
+          leftPlacement={unified.mobileSides.left}
+          rightPlacement={unified.mobileSides.right}
+        />
+      );
     }
     if (pathname === '/sunucular') {
-      return <DirectoryPage mobileInlinePlacement={bySlot('mobile_inline')} />;
+      return (
+        <DirectoryPage
+          mobileInlinePlacement={legacyMobileInline}
+          leftPlacement={unified.mobileSides.left}
+          rightPlacement={unified.mobileSides.right}
+        />
+      );
     }
     if (pathname.startsWith('/sunucular/')) {
       const slug = decodeURIComponent(pathname.slice('/sunucular/'.length)).replace(/\/+$/, '');
       if (slug) {
         return <ServerDetailPage slug={slug} />;
       }
-      return <DirectoryPage mobileInlinePlacement={bySlot('mobile_inline')} />;
+      return (
+        <DirectoryPage
+          mobileInlinePlacement={legacyMobileInline}
+          leftPlacement={unified.mobileSides.left}
+          rightPlacement={unified.mobileSides.right}
+        />
+      );
     }
     if (pathname === '/reklam') {
       return <AdvertisingPage />;
@@ -86,24 +122,30 @@ function AppRoutes() {
     if (pathname === '/kullanim-kosullari') {
       return <TermsPage />;
     }
-    return <HomePage mobileInlinePlacement={bySlot('mobile_inline')} />;
+    return (
+      <HomePage
+        mobileInlinePlacement={legacyMobileInline}
+        leftPlacement={unified.mobileSides.left}
+        rightPlacement={unified.mobileSides.right}
+      />
+    );
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#08090D] text-[#E8E6E1]">
+    <div className="min-h-screen flex flex-col bg-[#08090D] text-[#E8E6E1] overflow-x-clip">
       <Navbar />
       {showPublicAds && (
         <TopPlacementBanner
-          desktopPlacement={bySlot('desktop_top')}
-          mobilePlacement={bySlot('mobile_top')}
+          desktopPlacement={unified.topDesktop}
+          mobilePlacement={unified.topMobile}
         />
       )}
 
       {showPublicAds ? (
-        <div className="flex-1 w-full max-w-[1680px] mx-auto flex justify-center gap-6 2xl:px-6">
-          <DesktopSideRailAd placement={bySlot('desktop_left')} side="left" />
+        <div className="flex-1 w-full max-w-[1720px] mx-auto flex justify-center gap-4 2xl:gap-6 xl:px-4 2xl:px-6">
+          <DesktopSideRailAd placement={unified.left} side="left" />
           <div className="flex-1 min-w-0">{renderPage()}</div>
-          <DesktopSideRailAd placement={bySlot('desktop_right')} side="right" />
+          <DesktopSideRailAd placement={unified.right} side="right" />
         </div>
       ) : (
         <div className="flex-1">{renderPage()}</div>
@@ -112,8 +154,8 @@ function AppRoutes() {
       {!isAdminRoute && <Footer />}
       {showPublicAds && (
         <AdPopupModal
-          desktopPlacement={bySlot('desktop_popup')}
-          mobilePlacement={bySlot('mobile_popup')}
+          desktopPlacement={unified.popupDesktop}
+          mobilePlacement={unified.popupMobile}
         />
       )}
     </div>

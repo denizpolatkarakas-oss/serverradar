@@ -28,6 +28,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { AnalyticsCharts } from '../components/AnalyticsCharts.tsx';
 import { DiscoveryCenterTab } from '../components/DiscoveryCenterTab.tsx';
 import { ResilientImage } from '../components/ResilientImage.tsx';
+import { AD_SLOT_CONFIGS, UNIFIED_PLACEMENT_ORDER } from '../config/adSlots.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import {
@@ -37,7 +38,9 @@ import {
   formatDateTimeTr,
   formatDateTr,
   formatTL,
+  fromIstanbulDateTimeLocal,
   getStatusLabel,
+  toIstanbulDateTimeLocal,
 } from '../lib/api.ts';
 import type {
   AdPlacement,
@@ -340,16 +343,22 @@ export function AdminDashboardPage() {
     e.preventDefault();
     if (!editingServer) return;
     try {
+      const normalizedOpening =
+        fromIstanbulDateTimeLocal(editingServer.opening_date || '') || editingServer.opening_date;
+      const payload = {
+        ...editingServer,
+        opening_date: normalizedOpening,
+      };
       if (editingServer.id) {
         await apiRequest(`/api/admin/servers/${editingServer.id}`, {
           method: 'PUT',
-          body: JSON.stringify(editingServer),
+          body: JSON.stringify(payload),
         });
         notify('ok', 'Sunucu bilgileri güncellendi.');
       } else {
         await apiRequest('/api/admin/servers', {
           method: 'POST',
-          body: JSON.stringify(editingServer),
+          body: JSON.stringify(payload),
         });
         notify('ok', 'Yeni sunucu doğrudan yayına eklendi.');
       }
@@ -607,6 +616,7 @@ export function AdminDashboardPage() {
           }),
         }
       );
+      window.dispatchEvent(new Event('serverradar:placements-updated'));
       notify('ok', res.message);
       await loadAllAdminData();
     } catch (err) {
@@ -999,7 +1009,7 @@ export function AdminDashboardPage() {
                         name: '',
                         server_type: categories[0]?.name || 'Orta Emek',
                         level_range: '1-105',
-                        opening_date: new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 16),
+                        opening_date: toIstanbulDateTimeLocal(Date.now() + 5 * 86400000),
                         status: 'online',
                         short_description: '',
                         description: '',
@@ -1072,7 +1082,7 @@ export function AdminDashboardPage() {
                               onClick={() =>
                                 setEditingServer({
                                   ...srv,
-                                  opening_date: srv.opening_date.slice(0, 16),
+                                  opening_date: toIstanbulDateTimeLocal(srv.opening_date),
                                 })
                               }
                               className="text-[#E8C966] hover:underline cursor-pointer"
@@ -1738,19 +1748,26 @@ export function AdminDashboardPage() {
               </div>
             )}
 
-            {/* TAB 7: REKLAM YERLEŞİMLERİ V2 (DESKTOP & MOBILE INDEPENDENT) */}
+            {/* TAB 7: REKLAM YERLEŞİMLERİ V2 (TEK AYARLA MASAÜSTÜ + MOBİL) */}
             {tab === 'placements' && (
               <div className="space-y-6">
-                <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 text-xs text-[#9A958C]">
-                  Masaüstü (<strong className="text-[#F5F2EB]">desktop_left, desktop_right, desktop_top, desktop_popup</strong>)
-                  ve mobil (<strong className="text-[#F5F2EB]">mobile_top, mobile_inline, mobile_popup</strong>) yerleşimleri
-                  birbirinden bağımsız çalışır. Her alana doğrudan görsel yükleyebilir veya onaylı bir kampanyayı bağlayabilirsiniz.
+                <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 text-xs text-[#9A958C] space-y-1.5">
+                  <div className="font-semibold text-[#F5F2EB]">
+                    Birleşik Reklam Yerleşimi Yönetimi (Masaüstü + Mobil Tek Ayar)
+                  </div>
+                  <p>
+                    Her reklam alanını buradan bir kez düzenleyip görsel yüklemeniz yeterlidir.
+                    Yaptığınız ayarlar hem masaüstü hem de mobil cihazlarda ekrana uygun biçimde
+                    otomatik olarak yayınlanır; mevcut tüm verileriniz korunur.
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                  {placements.map((slot) => {
-                    const isPopup = slot.slot_key.includes('popup');
-                    const isDesktop = slot.device_type === 'desktop';
+                  {UNIFIED_PLACEMENT_ORDER.map((unifiedKey) => {
+                    const slot = placements.find((p) => p.slot_key === unifiedKey);
+                    if (!slot) return null;
+                    const cfg = AD_SLOT_CONFIGS[unifiedKey];
+                    const isPopup = unifiedKey === 'desktop_popup';
                     return (
                       <div
                         key={slot.slot_key}
@@ -1758,17 +1775,16 @@ export function AdminDashboardPage() {
                       >
                         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/[0.06]">
                           <div className="flex items-center gap-2.5">
-                            {isDesktop ? (
-                              <Monitor className="w-4 h-4 text-[#E8C966]" />
-                            ) : (
-                              <Smartphone className="w-4 h-4 text-emerald-400" />
-                            )}
+                            <div className="flex items-center gap-1 text-[#E8C966]">
+                              <Monitor className="w-4 h-4" />
+                              <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                            </div>
                             <div>
                               <div className="font-display text-sm font-bold text-[#F5F2EB]">
-                                {slot.name}
+                                {cfg.label}
                               </div>
                               <div className="font-mono-tabular text-[11px] text-[#7D786F]">
-                                {slot.slot_key} · {isDesktop ? 'Masaüstü' : 'Mobil'}
+                                Masaüstü + Mobil · {cfg.recommendedSizeText}
                               </div>
                             </div>
                           </div>
@@ -1790,6 +1806,8 @@ export function AdminDashboardPage() {
                             </span>
                           </label>
                         </div>
+
+                        <p className="text-[11px] text-[#9A958C]">{cfg.description}</p>
 
                         <div>
                           <label className="block text-[11px] text-[#9A958C] mb-1">
@@ -1833,7 +1851,7 @@ export function AdminDashboardPage() {
 
                         <div className="space-y-2">
                           <div className="flex items-center justify-between text-[11px] text-[#9A958C]">
-                            <span>Yerleşim Görseli</span>
+                            <span>Yerleşim Görseli (Masaüstü & Mobil)</span>
                             <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] cursor-pointer hover:border-[#D4AF37]">
                               <ImagePlus className="w-3.5 h-3.5" />
                               <span>
@@ -1854,12 +1872,14 @@ export function AdminDashboardPage() {
                             </label>
                           </div>
                           {slot.image_url && (
-                            <ResilientImage
-                              src={slot.image_url}
-                              alt={slot.name}
-                              useBearerAuth
-                              className="w-full h-24 object-cover rounded-lg border border-white/[0.08]"
-                            />
+                            <div className="w-full h-32 rounded-lg border border-white/[0.08] bg-[#0B0D13] overflow-hidden p-1.5">
+                              <ResilientImage
+                                src={slot.image_url}
+                                alt={cfg.label}
+                                useBearerAuth
+                                className="w-full h-full object-contain"
+                              />
+                            </div>
                           )}
                           <input
                             type="text"
@@ -1906,16 +1926,14 @@ export function AdminDashboardPage() {
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div>
                             <label className="block text-[11px] text-[#9A958C] mb-1">
-                              Başlangıç Tarihi
+                              Başlangıç Tarihi (TR)
                             </label>
                             <input
                               type="datetime-local"
-                              value={slot.starts_at ? slot.starts_at.slice(0, 16) : ''}
+                              value={toIstanbulDateTimeLocal(slot.starts_at)}
                               onChange={(e) =>
                                 updateLocalPlacement(slot.slot_key, {
-                                  starts_at: e.target.value
-                                    ? new Date(e.target.value).toISOString()
-                                    : null,
+                                  starts_at: fromIstanbulDateTimeLocal(e.target.value),
                                 })
                               }
                               className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
@@ -1923,16 +1941,14 @@ export function AdminDashboardPage() {
                           </div>
                           <div>
                             <label className="block text-[11px] text-[#9A958C] mb-1">
-                              Bitiş Tarihi
+                              Bitiş Tarihi (TR)
                             </label>
                             <input
                               type="datetime-local"
-                              value={slot.ends_at ? slot.ends_at.slice(0, 16) : ''}
+                              value={toIstanbulDateTimeLocal(slot.ends_at)}
                               onChange={(e) =>
                                 updateLocalPlacement(slot.slot_key, {
-                                  ends_at: e.target.value
-                                    ? new Date(e.target.value).toISOString()
-                                    : null,
+                                  ends_at: fromIstanbulDateTimeLocal(e.target.value),
                                 })
                               }
                               className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-1.5 text-xs text-white"
@@ -1945,11 +1961,11 @@ export function AdminDashboardPage() {
                             <button
                               type="button"
                               onClick={() => {
-                                const now = new Date();
-                                const ends = new Date(now.getTime() + 7 * 86400000);
+                                const nowMs = Date.now();
+                                const endsMs = nowMs + 7 * 86400000;
                                 updateLocalPlacement(slot.slot_key, {
-                                  starts_at: now.toISOString(),
-                                  ends_at: ends.toISOString(),
+                                  starts_at: new Date(nowMs).toISOString(),
+                                  ends_at: new Date(endsMs).toISOString(),
                                 });
                               }}
                               className="px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.08] text-[11px] text-[#D1CCC2] hover:border-[#D4AF37] cursor-pointer"
