@@ -2,7 +2,7 @@ import { ArrowRight, ExternalLink, Megaphone, X } from 'lucide-react';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { AD_SLOT_CONFIGS } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
-import { apiRequest, safeExternalUrl } from '../lib/api.ts';
+import { apiRequest, parseTimestampUtcMs, safeExternalUrl } from '../lib/api.ts';
 import type { AdPlacement } from '../types/index.ts';
 import { ResilientImage } from './ResilientImage.tsx';
 
@@ -14,12 +14,28 @@ interface ResolvedPlacement {
   campaignId: number | null;
   slotKey: string;
   cooldownHours: number;
+  versionKey: string;
+}
+
+function buildPlacementVersionKey(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
 }
 
 export function resolvePlacementDisplay(
   placement: AdPlacement | null | undefined
 ): ResolvedPlacement | null {
   if (!placement || !placement.is_active || placement.status !== 'active') return null;
+
+  const nowMs = Date.now();
+  const startsAtMs = parseTimestampUtcMs(placement.starts_at);
+  if (startsAtMs !== null && startsAtMs > nowMs) return null;
+  const endsAtMs = parseTimestampUtcMs(placement.ends_at);
+  if (endsAtMs !== null && endsAtMs <= nowMs) return null;
 
   const title = (
     placement.title ||
@@ -33,6 +49,17 @@ export function resolvePlacementDisplay(
 
   if (!imageUrl && !title) return null;
 
+  const versionKey = buildPlacementVersionKey(
+    [
+      placement.updated_at || '',
+      placement.campaign_id ?? '',
+      imageUrl,
+      title,
+      placement.starts_at || '',
+      placement.ends_at || '',
+    ].join('|')
+  );
+
   return {
     title: title || 'Sponsorlu Tanıtım',
     subtitle,
@@ -41,6 +68,7 @@ export function resolvePlacementDisplay(
     campaignId: placement.campaign_id ?? null,
     slotKey: placement.slot_key,
     cooldownHours: Math.max(1, Number(placement.popup_cooldown_hours || 12)),
+    versionKey,
   };
 }
 
@@ -222,7 +250,9 @@ export function DesktopSideRailAd({
                 src={resolved.imageUrl}
                 alt={resolved.title}
                 fallbackTitle={resolved.title}
-                className={`w-full h-full ${slotConfig.objectFitClass} group-hover:scale-[1.02] transition-transform duration-300`}
+                className={`${
+                  slotConfig.desktopImageClass || `w-full h-full ${slotConfig.objectFitClass}`
+                } group-hover:scale-[1.02] transition-transform duration-300`}
               />
             ) : (
               <div className="w-full h-full flex items-center justify-center p-4 text-center">
@@ -280,7 +310,7 @@ export function TopPlacementBanner({
   if (!resolvedDesktop && !resolvedMobile) {
     return (
       <div className="bg-[#0B0D13] border-b border-white/[0.06]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3">
+        <div className="max-w-[1100px] mx-auto px-4 sm:px-6 py-3">
           <button
             type="button"
             onClick={() => navigate('/reklam')}
@@ -312,7 +342,7 @@ export function TopPlacementBanner({
   return (
     <div className="bg-[#0B0D13] border-b border-white/[0.06]">
       {resolvedDesktop && (
-        <div ref={desktopRef} className="hidden md:block max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3">
+        <div ref={desktopRef} className="hidden md:block max-w-[1100px] mx-auto px-4 sm:px-6 py-3">
           <PlacementLinkWrapper
             resolved={resolvedDesktop}
             deviceType="desktop"
@@ -445,7 +475,10 @@ function MobileSideCard({
               src={resolved.imageUrl}
               alt={resolved.title}
               fallbackTitle={resolved.title}
-              className={`w-full h-full ${slotConfig.objectFitClass}`}
+              className={
+                slotConfig.mobileImageClass ||
+                `w-full h-full block ${slotConfig.objectFitClass} object-center`
+              }
             />
             <span className="pointer-events-none absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[10px] font-semibold text-[#E8C966]">
               Sponsorlu · {label}
@@ -523,6 +556,7 @@ export function AdPopupModal({
   );
   const [open, setOpen] = useState(false);
   const modalCardRef = useRef<HTMLDivElement | null>(null);
+  const impressionSentRef = useRef<string | null>(null);
   const slotConfig = AD_SLOT_CONFIGS.desktop_popup;
 
   useEffect(() => {
@@ -533,42 +567,76 @@ export function AdPopupModal({
 
   // Unified desktop configuration automatically drives mobile popup too
   const resolvedDesktop = resolvePlacementDisplay(desktopPlacement);
+  const resolvedMobile = resolvePlacementDisplay(mobilePlacement);
   const resolved = isMobileViewport
-    ? resolvedDesktop || resolvePlacementDisplay(mobilePlacement)
+    ? resolvedDesktop || resolvedMobile
     : resolvedDesktop;
   const deviceType: 'desktop' | 'mobile' = isMobileViewport ? 'mobile' : 'desktop';
 
+  const cooldownStorageKey = resolved
+    ? `sr_popup_dismissed_${resolved.slotKey}_${resolved.versionKey}`
+    : null;
+  const sessionStorageKey = resolved
+    ? `sr_popup_session_${resolved.slotKey}_${resolved.versionKey}`
+    : null;
+
+  const persistDismissal = (cKey: string | null, sKey: string | null) => {
+    try {
+      if (sKey) window.sessionStorage.setItem(sKey, '1');
+      if (cKey) window.localStorage.setItem(cKey, String(Date.now()));
+    } catch {
+      // Ignore storage access restriction
+    }
+  };
+
   useEffect(() => {
-    if (!resolved) {
+    if (!resolved || !cooldownStorageKey || !sessionStorageKey) {
       setOpen(false);
       return;
     }
 
-    const storageKey = `sr_popup_dismissed_${resolved.slotKey}`;
+    let suppressed = false;
     try {
-      const raw = window.localStorage.getItem(storageKey);
-      if (raw) {
-        const dismissedAt = Number(raw);
-        const cooldownMs = resolved.cooldownHours * 3600 * 1000;
-        if (Number.isFinite(dismissedAt) && Date.now() - dismissedAt < cooldownMs) {
-          setOpen(false);
-          return;
+      if (window.sessionStorage.getItem(sessionStorageKey) === '1') {
+        suppressed = true;
+      }
+      if (!suppressed) {
+        const raw = window.localStorage.getItem(cooldownStorageKey);
+        if (raw) {
+          const dismissedAt = Number(raw);
+          const cooldownMs = resolved.cooldownHours * 3600 * 1000;
+          if (Number.isFinite(dismissedAt) && Date.now() - dismissedAt < cooldownMs) {
+            suppressed = true;
+          }
         }
       }
     } catch {
       // Ignore storage access restriction
     }
 
+    if (suppressed) {
+      setOpen(false);
+      return;
+    }
+
     const timer = setTimeout(() => {
       setOpen(true);
-    }, 900);
+    }, 800);
 
     return () => clearTimeout(timer);
-  }, [resolved?.slotKey, resolved?.cooldownHours, Boolean(resolved)]);
+  }, [cooldownStorageKey, sessionStorageKey, resolved?.cooldownHours, Boolean(resolved)]);
+
+  const handleDismiss = () => {
+    setOpen(false);
+    persistDismissal(cooldownStorageKey, sessionStorageKey);
+  };
 
   useEffect(() => {
     if (!open || !resolved) return;
-    if (resolved.campaignId) {
+
+    const impKey = `${resolved.slotKey}:${resolved.versionKey}:${deviceType}`;
+    if (resolved.campaignId && impressionSentRef.current !== impKey) {
+      impressionSentRef.current = impKey;
       apiRequest('/api/analytics/ad-event', {
         method: 'POST',
         body: JSON.stringify({
@@ -581,28 +649,20 @@ export function AdPopupModal({
     }
 
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleDismiss();
+      if (e.key === 'Escape') {
+        setOpen(false);
+        persistDismissal(cooldownStorageKey, sessionStorageKey);
+      }
     };
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
-  }, [open]);
-
-  const handleDismiss = () => {
-    setOpen(false);
-    if (resolved) {
-      try {
-        window.localStorage.setItem(`sr_popup_dismissed_${resolved.slotKey}`, String(Date.now()));
-      } catch {
-        // ignore
-      }
-    }
-  };
+  }, [open, resolved, deviceType, cooldownStorageKey, sessionStorageKey]);
 
   if (!open || !resolved) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Sponsorlu Duyuru"
@@ -614,15 +674,18 @@ export function AdPopupModal({
     >
       <div
         ref={modalCardRef}
-        className={`relative w-full rounded-2xl overflow-hidden border border-[#D4AF37]/45 bg-[#101218] shadow-2xl ${
+        className={`relative w-full max-h-[92vh] overflow-y-auto rounded-2xl border border-[#D4AF37]/45 bg-[#101218] shadow-2xl ${
           isMobileViewport ? 'max-w-sm' : 'max-w-xl'
         }`}
       >
         <button
           type="button"
-          onClick={handleDismiss}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleDismiss();
+          }}
           aria-label="Reklamı Kapat"
-          className="absolute top-3 right-3 z-10 w-8 h-8 rounded-full bg-[#08090D]/85 border border-white/15 text-[#E8E6E1] hover:text-[#E8C966] flex items-center justify-center cursor-pointer"
+          className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-[#08090D]/90 border border-white/20 text-[#E8E6E1] hover:text-[#E8C966] hover:border-[#D4AF37]/60 flex items-center justify-center cursor-pointer transition-colors"
         >
           <X className="w-4 h-4" />
         </button>
@@ -643,7 +706,12 @@ export function AdPopupModal({
                 src={resolved.imageUrl}
                 alt={resolved.title}
                 fallbackTitle={resolved.title}
-                className={`w-full h-full ${slotConfig.objectFitClass}`}
+                className={
+                  (isMobileViewport
+                    ? slotConfig.mobileImageClass
+                    : slotConfig.desktopImageClass) ||
+                  `w-full h-full block ${slotConfig.objectFitClass} object-center`
+                }
               />
               <span className="pointer-events-none absolute top-3 left-3 px-2.5 py-1 rounded bg-[#08090D]/85 border border-[#D4AF37]/30 text-[11px] font-medium text-[#E8C966]">
                 Sponsorlu Duyuru
@@ -651,7 +719,7 @@ export function AdPopupModal({
             </div>
           )}
 
-          <div className="p-5 sm:p-6 space-y-3 border-t border-white/[0.06]">
+          <div className="p-4 sm:p-6 space-y-3 border-t border-white/[0.06]">
             <h3 className="font-display text-lg sm:text-xl font-bold text-[#F5F2EB] group-hover:text-[#E8C966] transition-colors">
               {resolved.title}
             </h3>

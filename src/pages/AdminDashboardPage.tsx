@@ -616,6 +616,18 @@ export function AdminDashboardPage() {
           }),
         }
       );
+      if (placement.slot_key === 'desktop_popup' || placement.slot_key === 'mobile_popup') {
+        try {
+          for (const key of Object.keys(window.localStorage)) {
+            if (key.startsWith('sr_popup_dismissed_')) window.localStorage.removeItem(key);
+          }
+          for (const key of Object.keys(window.sessionStorage)) {
+            if (key.startsWith('sr_popup_session_')) window.sessionStorage.removeItem(key);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
       window.dispatchEvent(new Event('serverradar:placements-updated'));
       notify('ok', res.message);
       await loadAllAdminData();
