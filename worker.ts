@@ -47,14 +47,34 @@ function resolveSupabaseEnv(env: WorkerEnv | undefined): SupabaseRuntimeEnv {
   };
 }
 
+let hasLoggedMissingGroqKey = false;
+
 const apiApp = createApiApp((c) => {
   const env = (c.env || {}) as WorkerEnv;
   const supabaseEnv = resolveSupabaseEnv(env);
   const configured = isSupabaseConfigured(supabaseEnv);
+  const groqApiKey = readEnvValue(env, 'GROQ_API_KEY');
   const clientIp =
     c.req.header('cf-connecting-ip') ||
     c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
     'unknown';
+
+  if (!groqApiKey && !hasLoggedMissingGroqKey) {
+    hasLoggedMissingGroqKey = true;
+    console.error(
+      JSON.stringify({
+        service: 'WorkerConfig',
+        level: 'error',
+        timestamp: new Date().toISOString(),
+        event: 'missing_groq_api_key',
+        errorCode: 'MISSING_API_KEY',
+        hasGroqApiKey: false,
+        message: 'GROQ_API_KEY ortam değişkeni veya Cloudflare Worker secret tanımlı değil.',
+      })
+    );
+  } else if (groqApiKey && hasLoggedMissingGroqKey) {
+    hasLoggedMissingGroqKey = false;
+  }
 
   const mediaStorage = env?.AD_BANNERS_BUCKET
     ? createR2MediaStorage(env.AD_BANNERS_BUCKET)
@@ -72,7 +92,7 @@ const apiApp = createApiApp((c) => {
       supabaseEnv.SUPABASE_SECRET_KEY
     ),
     adminPasscode: readEnvValue(env, 'ADMIN_PASSCODE'),
-    groqApiKey: readEnvValue(env, 'GROQ_API_KEY'),
+    groqApiKey,
     isProduction: readEnvValue(env, 'NODE_ENV') !== 'development',
     clientIp,
   };
