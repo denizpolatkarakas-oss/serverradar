@@ -39,15 +39,29 @@ export type SupportAiErrorCode =
   | 'MODEL_ERROR'
   | 'INVALID_RESPONSE';
 
+export interface SupportAiErrorDetails {
+  upstreamHttpStatus?: number | null;
+  upstreamApiStatus?: string | null;
+}
+
 export class SupportAiError extends Error {
   readonly code: SupportAiErrorCode;
   readonly statusCode: number;
+  readonly upstreamHttpStatus: number | null;
+  readonly upstreamApiStatus: string | null;
 
-  constructor(code: SupportAiErrorCode, message: string, statusCode = 502) {
+  constructor(
+    code: SupportAiErrorCode,
+    message: string,
+    statusCode = 502,
+    details?: SupportAiErrorDetails
+  ) {
     super(message);
     this.name = 'SupportAiError';
     this.code = code;
     this.statusCode = statusCode;
+    this.upstreamHttpStatus = details?.upstreamHttpStatus ?? null;
+    this.upstreamApiStatus = details?.upstreamApiStatus ?? null;
   }
 }
 
@@ -153,8 +167,28 @@ function sanitizeHistoryTurns(history: SupportAiHistoryTurn[] | undefined): stri
 function redactSecretFromLog(text: string): string {
   return text
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
-    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_KEY]')
+    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/g, '[REDACTED_KEY]')
+    .replace(/([?&](?:key|api_key)=)[^&\s"']+/gi, '$1[REDACTED_KEY]')
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED_TOKEN]');
+}
+
+function logSupportAiError(payload: Record<string, unknown>): void {
+  console.error(
+    JSON.stringify({
+      service: 'SupportAI',
+      level: 'error',
+      timestamp: new Date().toISOString(),
+      model: SUPPORT_AI_MODEL,
+      ...payload,
+    })
+  );
+}
+
+interface ParsedCauseInfo {
+  name: string;
+  code: string | null;
+  httpStatus: number | null;
+  message: string;
 }
 
 interface ParsedGeminiErrorInfo {
@@ -162,35 +196,100 @@ interface ParsedGeminiErrorInfo {
   apiStatus: string;
   safeMessage: string;
   errName: string;
+  errCode: string | null;
+  cause: ParsedCauseInfo | null;
+}
+
+function tryExtractGoogleErrorJson(rawMsg: string): {
+  code?: number;
+  status?: string;
+  message?: string;
+} | null {
+  const trimmed = rawMsg.trim();
+  const candidates = [trimmed];
+  const braceIdx = trimmed.indexOf('{');
+  if (braceIdx > 0) {
+    candidates.push(trimmed.slice(braceIdx));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as {
+        error?: { code?: unknown; status?: unknown; message?: unknown };
+      };
+      if (parsed && typeof parsed === 'object' && parsed.error && typeof parsed.error === 'object') {
+        return {
+          code: typeof parsed.error.code === 'number' ? parsed.error.code : undefined,
+          status: typeof parsed.error.status === 'string' ? parsed.error.status : undefined,
+          message:
+            typeof parsed.error.message === 'string' && parsed.error.message.trim()
+              ? parsed.error.message.trim()
+              : undefined,
+        };
+      }
+    } catch {
+      // Not valid JSON
+    }
+  }
+  return null;
+}
+
+function extractCauseInfo(err: unknown): ParsedCauseInfo | null {
+  const rawCause = (err as { cause?: unknown })?.cause;
+  if (!rawCause) return null;
+
+  const causeName =
+    rawCause instanceof Error
+      ? rawCause.name
+      : typeof (rawCause as { name?: unknown })?.name === 'string'
+        ? String((rawCause as { name: string }).name)
+        : typeof rawCause;
+  const rawCode = (rawCause as { code?: unknown })?.code;
+  const causeCode =
+    typeof rawCode === 'string' || typeof rawCode === 'number' ? String(rawCode) : null;
+  const rawStatus = (rawCause as { status?: unknown })?.status;
+  const causeStatus = typeof rawStatus === 'number' ? rawStatus : null;
+  const causeRawMsg =
+    rawCause instanceof Error
+      ? rawCause.message
+      : typeof (rawCause as { message?: unknown })?.message === 'string'
+        ? String((rawCause as { message: string }).message)
+        : String(rawCause);
+
+  return {
+    name: causeName,
+    code: causeCode,
+    httpStatus: causeStatus,
+    message: redactSecretFromLog(causeRawMsg).slice(0, 300),
+  };
 }
 
 function extractGeminiErrorInfo(err: unknown): ParsedGeminiErrorInfo {
   const errName = err instanceof Error ? err.name : 'UnknownError';
+  const rawErrCode = (err as { code?: unknown })?.code;
+  const errCode =
+    typeof rawErrCode === 'string' || typeof rawErrCode === 'number' ? String(rawErrCode) : null;
   const rawMsg = err instanceof Error ? err.message : String(err || 'Bilinmeyen AI hatası');
+  const cause = extractCauseInfo(err);
+
   let httpStatus =
     typeof (err as { status?: unknown })?.status === 'number'
       ? Number((err as { status: number }).status)
-      : 0;
+      : cause?.httpStatus ?? 0;
   let apiStatus = '';
   let extractedMsg = rawMsg;
 
-  try {
-    const parsed = JSON.parse(rawMsg) as {
-      error?: { code?: unknown; status?: unknown; message?: unknown };
-    };
-    if (parsed && typeof parsed === 'object' && parsed.error) {
-      if (!httpStatus && typeof parsed.error.code === 'number') {
-        httpStatus = parsed.error.code;
-      }
-      if (typeof parsed.error.status === 'string') {
-        apiStatus = parsed.error.status;
-      }
-      if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
-        extractedMsg = parsed.error.message.trim();
-      }
+  const jsonErr = tryExtractGoogleErrorJson(rawMsg);
+  if (jsonErr) {
+    if (!httpStatus && typeof jsonErr.code === 'number') {
+      httpStatus = jsonErr.code;
     }
-  } catch {
-    // Message is not JSON-formatted; keep rawMsg
+    if (jsonErr.status) {
+      apiStatus = jsonErr.status;
+    }
+    if (jsonErr.message) {
+      extractedMsg = jsonErr.message;
+    }
   }
 
   return {
@@ -198,6 +297,8 @@ function extractGeminiErrorInfo(err: unknown): ParsedGeminiErrorInfo {
     apiStatus,
     safeMessage: redactSecretFromLog(extractedMsg).slice(0, 400),
     errName,
+    errCode,
+    cause,
   };
 }
 
@@ -208,78 +309,126 @@ function mapGeminiSdkError(
   if (err instanceof SupportAiError) return err;
 
   const info = extractGeminiErrorInfo(err);
-  const lower = info.safeMessage.toLowerCase();
-
-  console.error('[SupportAI] Gemini API hatası', {
-    operation: context.operation,
-    model: SUPPORT_AI_MODEL,
-    httpStatus: info.httpStatus || null,
-    apiStatus: info.apiStatus || null,
-    errName: info.errName,
-    didTimeout: context.didTimeout,
-    elapsedMs: context.elapsedMs,
-    message: info.safeMessage,
-  });
-
-  if (
+  const lower = `${info.safeMessage} ${info.cause?.message ?? ''}`.toLowerCase();
+  const isTimeout =
     context.didTimeout ||
     info.errName === 'TimeoutError' ||
     info.apiStatus === 'DEADLINE_EXCEEDED' ||
     info.httpStatus === 408 ||
-    info.httpStatus === 504
-  ) {
+    info.httpStatus === 504;
+
+  const isInvalidKey =
+    !isTimeout &&
+    (info.apiStatus === 'API_KEY_INVALID' ||
+      info.apiStatus === 'PERMISSION_DENIED' ||
+      info.httpStatus === 401 ||
+      info.httpStatus === 403 ||
+      (info.httpStatus === 400 && (lower.includes('api_key') || lower.includes('api key'))));
+
+  const isRateLimited =
+    !isTimeout &&
+    !isInvalidKey &&
+    (info.httpStatus === 429 ||
+      info.apiStatus === 'RESOURCE_EXHAUSTED' ||
+      lower.includes('resource_exhausted') ||
+      lower.includes('quota'));
+
+  const isNotFound = !isTimeout && !isInvalidKey && !isRateLimited && (info.httpStatus === 404 || info.apiStatus === 'NOT_FOUND');
+
+  const mappedCode: SupportAiErrorCode = isTimeout
+    ? 'TIMEOUT'
+    : isInvalidKey
+      ? 'INVALID_API_KEY'
+      : isRateLimited
+        ? 'RATE_LIMITED'
+        : 'MODEL_ERROR';
+
+  logSupportAiError({
+    event: 'gemini_sdk_error',
+    operation: context.operation,
+    errorCode: mappedCode,
+    httpStatus: info.httpStatus || null,
+    apiStatus: info.apiStatus || null,
+    errName: info.errName,
+    errCode: info.errCode,
+    didTimeout: context.didTimeout,
+    elapsedMs: context.elapsedMs,
+    message: info.safeMessage,
+    ...(info.cause ? { cause: info.cause } : {}),
+  });
+
+  const details: SupportAiErrorDetails = {
+    upstreamHttpStatus: info.httpStatus || null,
+    upstreamApiStatus: info.apiStatus || null,
+  };
+
+  if (isTimeout) {
     return new SupportAiError(
       'TIMEOUT',
       'Yapay zekâ yanıt süresi aşıldı. Tekrar deneyebilir veya canlı desteğe bağlanabilirsiniz.',
-      504
+      504,
+      details
     );
   }
 
-  if (
-    info.apiStatus === 'API_KEY_INVALID' ||
-    info.apiStatus === 'PERMISSION_DENIED' ||
-    info.httpStatus === 401 ||
-    info.httpStatus === 403 ||
-    (info.httpStatus === 400 && (lower.includes('api_key') || lower.includes('api key')))
-  ) {
+  if (isInvalidKey) {
     return new SupportAiError(
       'INVALID_API_KEY',
       'Gemini API erişim anahtarı geçersiz veya yetkisiz görünüyor. Lütfen sunucu ayarlarını kontrol edin.',
-      502
+      502,
+      details
     );
   }
 
-  if (
-    info.httpStatus === 429 ||
-    info.apiStatus === 'RESOURCE_EXHAUSTED' ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota')
-  ) {
+  if (isRateLimited) {
     return new SupportAiError(
       'RATE_LIMITED',
       'Yapay zekâ destek servisi şu anda yoğun. Lütfen kısa süre sonra tekrar deneyin veya canlı desteğe bağlanın.',
-      429
+      429,
+      details
     );
   }
 
-  if (info.httpStatus === 404 || info.apiStatus === 'NOT_FOUND') {
+  if (isNotFound) {
     return new SupportAiError(
       'MODEL_ERROR',
       'Yapay zekâ modeli şu anda erişilebilir değil. Dilerseniz canlı desteğe bağlanabilirsiniz.',
-      502
+      502,
+      details
     );
   }
 
   return new SupportAiError(
     'MODEL_ERROR',
     'Yapay zekâ destek servisinden yanıt alınamadı. Dilerseniz canlı desteğe bağlanabilirsiniz.',
-    502
+    502,
+    details
   );
 }
 
-function parseStructuredReply(rawText: string | undefined): SupportAiReply {
+interface StructuredParseContext {
+  operation: 'reply';
+  elapsedMs: number;
+  finishReason?: string | null;
+  blockReason?: string | null;
+}
+
+function parseStructuredReply(
+  rawText: string | undefined,
+  ctx: StructuredParseContext
+): SupportAiReply {
   const trimmed = String(rawText || '').trim();
   if (!trimmed) {
+    logSupportAiError({
+      event: 'gemini_invalid_response',
+      operation: ctx.operation,
+      errorCode: 'INVALID_RESPONSE',
+      reason: 'empty_response',
+      responseLength: 0,
+      finishReason: ctx.finishReason ?? null,
+      blockReason: ctx.blockReason ?? null,
+      elapsedMs: ctx.elapsedMs,
+    });
     throw new SupportAiError(
       'INVALID_RESPONSE',
       'Yapay zekâ servisi boş yanıt döndürdü.',
@@ -290,7 +439,18 @@ function parseStructuredReply(rawText: string | undefined): SupportAiReply {
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
-  } catch {
+  } catch (parseErr) {
+    logSupportAiError({
+      event: 'gemini_invalid_response',
+      operation: ctx.operation,
+      errorCode: 'INVALID_RESPONSE',
+      reason: 'invalid_json',
+      responseLength: trimmed.length,
+      finishReason: ctx.finishReason ?? null,
+      blockReason: ctx.blockReason ?? null,
+      parseError: parseErr instanceof Error ? parseErr.message : String(parseErr),
+      elapsedMs: ctx.elapsedMs,
+    });
     throw new SupportAiError(
       'INVALID_RESPONSE',
       'Yapay zekâ servisinden beklenen JSON yanıtı alınamadı.',
@@ -299,6 +459,16 @@ function parseStructuredReply(rawText: string | undefined): SupportAiReply {
   }
 
   if (!parsed || typeof parsed !== 'object') {
+    logSupportAiError({
+      event: 'gemini_invalid_response',
+      operation: ctx.operation,
+      errorCode: 'INVALID_RESPONSE',
+      reason: 'invalid_shape',
+      responseLength: trimmed.length,
+      finishReason: ctx.finishReason ?? null,
+      blockReason: ctx.blockReason ?? null,
+      elapsedMs: ctx.elapsedMs,
+    });
     throw new SupportAiError(
       'INVALID_RESPONSE',
       'Yapay zekâ yanıt biçimi geçersiz.',
@@ -309,6 +479,16 @@ function parseStructuredReply(rawText: string | undefined): SupportAiReply {
   const record = parsed as Record<string, unknown>;
   const reply = String(record.reply || '').trim();
   if (!reply) {
+    logSupportAiError({
+      event: 'gemini_invalid_response',
+      operation: ctx.operation,
+      errorCode: 'INVALID_RESPONSE',
+      reason: 'empty_reply_field',
+      responseLength: trimmed.length,
+      finishReason: ctx.finishReason ?? null,
+      blockReason: ctx.blockReason ?? null,
+      elapsedMs: ctx.elapsedMs,
+    });
     throw new SupportAiError(
       'INVALID_RESPONSE',
       'Yapay zekâ yanıt metni boş geldi.',
@@ -333,6 +513,13 @@ export async function generateSupportAiReply(
 ): Promise<GenerateSupportReplyResult> {
   const apiKey = resolveGeminiApiKey(input.apiKey);
   if (!apiKey) {
+    logSupportAiError({
+      event: 'gemini_config_error',
+      operation: 'reply',
+      errorCode: 'MISSING_API_KEY',
+      httpStatus: 503,
+      message: 'GEMINI_API_KEY sunucu ortam değişkeni yapılandırılmamış.',
+    });
     throw new SupportAiError(
       'MISSING_API_KEY',
       'GEMINI_API_KEY sunucu ortam değişkeni yapılandırılmamış.',
@@ -346,6 +533,13 @@ export async function generateSupportAiReply(
     .slice(0, 1500);
 
   if (!cleanUserMessage) {
+    logSupportAiError({
+      event: 'gemini_invalid_input',
+      operation: 'reply',
+      errorCode: 'INVALID_RESPONSE',
+      reason: 'empty_user_message',
+      httpStatus: 400,
+    });
     throw new SupportAiError(
       'INVALID_RESPONSE',
       'Boş mesaj için yapay zekâ yanıtı üretilemez.',
@@ -393,7 +587,20 @@ export async function generateSupportAiReply(
       },
     });
 
-    const data = parseStructuredReply(response.text);
+    const elapsedMs = Date.now() - startedAt;
+    const finishReason = response.candidates?.[0]?.finishReason
+      ? String(response.candidates[0].finishReason)
+      : null;
+    const blockReason = response.promptFeedback?.blockReason
+      ? String(response.promptFeedback.blockReason)
+      : null;
+
+    const data = parseStructuredReply(response.text, {
+      operation: 'reply',
+      elapsedMs,
+      finishReason,
+      blockReason,
+    });
     return {
       data,
       model: SUPPORT_AI_MODEL,
@@ -416,6 +623,13 @@ export async function summarizeSupportConversationForAdmin(input: {
 }): Promise<string> {
   const apiKey = resolveGeminiApiKey(input.apiKey);
   if (!apiKey) {
+    logSupportAiError({
+      event: 'gemini_config_error',
+      operation: 'summary',
+      errorCode: 'MISSING_API_KEY',
+      httpStatus: 503,
+      message: 'GEMINI_API_KEY sunucu ortam değişkeni yapılandırılmamış.',
+    });
     throw new SupportAiError(
       'MISSING_API_KEY',
       'GEMINI_API_KEY sunucu ortam değişkeni yapılandırılmamış.',
@@ -459,8 +673,25 @@ export async function summarizeSupportConversationForAdmin(input: {
       },
     });
 
+    const elapsedMs = Date.now() - startedAt;
     const summary = String(response.text || '').trim();
     if (!summary) {
+      const finishReason = response.candidates?.[0]?.finishReason
+        ? String(response.candidates[0].finishReason)
+        : null;
+      const blockReason = response.promptFeedback?.blockReason
+        ? String(response.promptFeedback.blockReason)
+        : null;
+      logSupportAiError({
+        event: 'gemini_invalid_response',
+        operation: 'summary',
+        errorCode: 'INVALID_RESPONSE',
+        reason: 'empty_summary',
+        responseLength: 0,
+        finishReason,
+        blockReason,
+        elapsedMs,
+      });
       throw new SupportAiError('INVALID_RESPONSE', 'Görüşme özeti üretilemedi.', 502);
     }
     return summary.slice(0, 600);

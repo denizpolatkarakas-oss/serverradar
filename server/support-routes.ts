@@ -546,6 +546,20 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
       );
     } catch (err) {
       if (err instanceof SupportAiError) {
+        console.error(
+          JSON.stringify({
+            service: 'SupportRoute',
+            level: 'error',
+            timestamp: new Date().toISOString(),
+            route: 'POST /api/support/sessions/:uuid/messages',
+            conversationId: conv.id,
+            mode: conv.mode,
+            errorCode: err.code,
+            responseStatus: err.statusCode,
+            upstreamHttpStatus: err.upstreamHttpStatus,
+            upstreamApiStatus: err.upstreamApiStatus,
+          })
+        );
         return c.json(
           {
             error: err.message,
@@ -556,6 +570,24 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
           err.statusCode as 400 | 429 | 502 | 503 | 504
         );
       }
+      const unexpectedMsg = (err instanceof Error ? err.message : String(err || 'UnknownError'))
+        .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+        .replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/g, '[REDACTED_KEY]')
+        .replace(/([?&](?:key|api_key)=)[^&\s"']+/gi, '$1[REDACTED_KEY]')
+        .slice(0, 300);
+      console.error(
+        JSON.stringify({
+          service: 'SupportRoute',
+          level: 'error',
+          timestamp: new Date().toISOString(),
+          route: 'POST /api/support/sessions/:uuid/messages',
+          conversationId: conv.id,
+          mode: conv.mode,
+          errorCode: 'UNEXPECTED_ERROR',
+          errName: err instanceof Error ? err.name : 'UnknownError',
+          message: unexpectedMsg,
+        })
+      );
       throw err;
     }
   });
