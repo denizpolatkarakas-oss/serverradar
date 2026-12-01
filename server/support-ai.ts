@@ -31,6 +31,12 @@ export interface GenerateSupportReplyResult {
 const AI_REQUEST_TIMEOUT_MS = 15000;
 const SUMMARY_REQUEST_TIMEOUT_MS = 8000;
 
+const GEMINI_MAX_RETRIES = 2;
+const GEMINI_MAX_ATTEMPTS = GEMINI_MAX_RETRIES + 1;
+const GEMINI_RETRY_BASE_DELAYS_MS = [1000, 2000] as const;
+const GEMINI_RETRY_JITTER_MAX_MS = 250;
+const GEMINI_MIN_ATTEMPT_BUDGET_MS = 1500;
+
 export type SupportAiErrorCode =
   | 'MISSING_API_KEY'
   | 'INVALID_API_KEY'
@@ -172,16 +178,27 @@ function redactSecretFromLog(text: string): string {
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED_TOKEN]');
 }
 
+type SupportAiLogLevel = 'info' | 'warn' | 'error';
+
+function logSupportAi(level: SupportAiLogLevel, payload: Record<string, unknown>): void {
+  const line = JSON.stringify({
+    service: 'SupportAI',
+    level,
+    timestamp: new Date().toISOString(),
+    model: SUPPORT_AI_MODEL,
+    ...payload,
+  });
+  if (level === 'info') {
+    console.info(line);
+  } else if (level === 'warn') {
+    console.warn(line);
+  } else {
+    console.error(line);
+  }
+}
+
 function logSupportAiError(payload: Record<string, unknown>): void {
-  console.error(
-    JSON.stringify({
-      service: 'SupportAI',
-      level: 'error',
-      timestamp: new Date().toISOString(),
-      model: SUPPORT_AI_MODEL,
-      ...payload,
-    })
-  );
+  logSupportAi('error', payload);
 }
 
 interface ParsedCauseInfo {
@@ -302,9 +319,96 @@ function extractGeminiErrorInfo(err: unknown): ParsedGeminiErrorInfo {
   };
 }
 
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const NON_RETRYABLE_HTTP_STATUSES = new Set([400, 401, 403, 404, 409, 422]);
+const RETRYABLE_API_STATUSES = new Set([
+  'UNAVAILABLE',
+  'RESOURCE_EXHAUSTED',
+  'INTERNAL',
+  'DEADLINE_EXCEEDED',
+]);
+const NON_RETRYABLE_API_STATUSES = new Set([
+  'API_KEY_INVALID',
+  'PERMISSION_DENIED',
+  'UNAUTHENTICATED',
+  'INVALID_ARGUMENT',
+  'NOT_FOUND',
+  'FAILED_PRECONDITION',
+  'OUT_OF_RANGE',
+  'ALREADY_EXISTS',
+]);
+
+function classifyGeminiRetryability(
+  info: ParsedGeminiErrorInfo,
+  didTimeout: boolean
+): { retryable: boolean; reason: string } {
+  if (didTimeout) {
+    return { retryable: false, reason: 'timeout_exceeded' };
+  }
+
+  const normalizedApiStatus = info.apiStatus.trim().toUpperCase();
+  if (NON_RETRYABLE_HTTP_STATUSES.has(info.httpStatus)) {
+    return { retryable: false, reason: `non_retryable_http_${info.httpStatus}` };
+  }
+  if (normalizedApiStatus && NON_RETRYABLE_API_STATUSES.has(normalizedApiStatus)) {
+    return { retryable: false, reason: `non_retryable_status_${normalizedApiStatus}` };
+  }
+
+  if (RETRYABLE_HTTP_STATUSES.has(info.httpStatus)) {
+    return { retryable: true, reason: `transient_http_${info.httpStatus}` };
+  }
+  if (normalizedApiStatus && RETRYABLE_API_STATUSES.has(normalizedApiStatus)) {
+    return { retryable: true, reason: `transient_status_${normalizedApiStatus}` };
+  }
+
+  // Transient transport/network errors before receiving an HTTP response
+  if (info.httpStatus === 0) {
+    const netText = `${info.errName} ${info.errCode ?? ''} ${info.safeMessage} ${info.cause?.code ?? ''} ${info.cause?.message ?? ''}`.toLowerCase();
+    if (
+      netText.includes('api_key') ||
+      netText.includes('api key') ||
+      netText.includes('permission_denied') ||
+      netText.includes('unauthorized')
+    ) {
+      return { retryable: false, reason: 'non_retryable_auth_error' };
+    }
+    if (
+      info.errName !== 'AbortError' &&
+      (netText.includes('fetch failed') ||
+        netText.includes('econnreset') ||
+        netText.includes('etimedout') ||
+        netText.includes('epipe') ||
+        netText.includes('eai_again') ||
+        netText.includes('und_err_') ||
+        netText.includes('socket') ||
+        netText.includes('network'))
+    ) {
+      return { retryable: true, reason: 'transient_network_error' };
+    }
+  }
+
+  return { retryable: false, reason: 'non_retryable_error' };
+}
+
+function computeRetryDelayMs(retryIndex: number): number {
+  const baseDelayMs =
+    GEMINI_RETRY_BASE_DELAYS_MS[Math.min(retryIndex, GEMINI_RETRY_BASE_DELAYS_MS.length - 1)];
+  const jitterMs = Math.floor(Math.random() * GEMINI_RETRY_JITTER_MAX_MS);
+  return baseDelayMs + jitterMs;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function mapGeminiSdkError(
   err: unknown,
-  context: { operation: 'reply' | 'summary'; didTimeout: boolean; elapsedMs: number }
+  context: {
+    operation: 'reply' | 'summary';
+    didTimeout: boolean;
+    elapsedMs: number;
+    attempts?: number;
+  }
 ): SupportAiError {
   if (err instanceof SupportAiError) return err;
 
@@ -352,6 +456,7 @@ function mapGeminiSdkError(
     errName: info.errName,
     errCode: info.errCode,
     didTimeout: context.didTimeout,
+    attempts: context.attempts ?? 1,
     elapsedMs: context.elapsedMs,
     message: info.safeMessage,
     ...(info.cause ? { cause: info.cause } : {}),
@@ -408,7 +513,9 @@ function mapGeminiSdkError(
 
 interface StructuredParseContext {
   operation: 'reply';
+  attempt?: number;
   elapsedMs: number;
+  totalElapsedMs?: number;
   finishReason?: string | null;
   blockReason?: string | null;
 }
@@ -417,6 +524,8 @@ function parseStructuredReply(
   rawText: string | undefined,
   ctx: StructuredParseContext
 ): SupportAiReply {
+  const attempt = ctx.attempt ?? 1;
+  const totalElapsedMs = ctx.totalElapsedMs ?? ctx.elapsedMs;
   const trimmed = String(rawText || '').trim();
   if (!trimmed) {
     logSupportAiError({
@@ -424,10 +533,12 @@ function parseStructuredReply(
       operation: ctx.operation,
       errorCode: 'INVALID_RESPONSE',
       reason: 'empty_response',
+      attempt,
       responseLength: 0,
       finishReason: ctx.finishReason ?? null,
       blockReason: ctx.blockReason ?? null,
       elapsedMs: ctx.elapsedMs,
+      totalElapsedMs,
     });
     throw new SupportAiError(
       'INVALID_RESPONSE',
@@ -445,11 +556,13 @@ function parseStructuredReply(
       operation: ctx.operation,
       errorCode: 'INVALID_RESPONSE',
       reason: 'invalid_json',
+      attempt,
       responseLength: trimmed.length,
       finishReason: ctx.finishReason ?? null,
       blockReason: ctx.blockReason ?? null,
       parseError: parseErr instanceof Error ? parseErr.message : String(parseErr),
       elapsedMs: ctx.elapsedMs,
+      totalElapsedMs,
     });
     throw new SupportAiError(
       'INVALID_RESPONSE',
@@ -464,10 +577,12 @@ function parseStructuredReply(
       operation: ctx.operation,
       errorCode: 'INVALID_RESPONSE',
       reason: 'invalid_shape',
+      attempt,
       responseLength: trimmed.length,
       finishReason: ctx.finishReason ?? null,
       blockReason: ctx.blockReason ?? null,
       elapsedMs: ctx.elapsedMs,
+      totalElapsedMs,
     });
     throw new SupportAiError(
       'INVALID_RESPONSE',
@@ -484,10 +599,12 @@ function parseStructuredReply(
       operation: ctx.operation,
       errorCode: 'INVALID_RESPONSE',
       reason: 'empty_reply_field',
+      attempt,
       responseLength: trimmed.length,
       finishReason: ctx.finishReason ?? null,
       blockReason: ctx.blockReason ?? null,
       elapsedMs: ctx.elapsedMs,
+      totalElapsedMs,
     });
     throw new SupportAiError(
       'INVALID_RESPONSE',
@@ -506,6 +623,119 @@ function parseStructuredReply(
       ? rawReason || 'Kullanıcı canlı destek veya yetkili incelemesi talep etti.'
       : '',
   };
+}
+
+async function executeGeminiWithRetry<T>(options: {
+  operation: 'reply' | 'summary';
+  totalTimeoutMs: number;
+  invoke: (signal: AbortSignal) => Promise<T>;
+}): Promise<{ response: T; attempt: number; attemptElapsedMs: number; totalElapsedMs: number }> {
+  const totalStartedAt = Date.now();
+  const overallDeadline = totalStartedAt + options.totalTimeoutMs;
+
+  for (let attempt = 1; attempt <= GEMINI_MAX_ATTEMPTS; attempt += 1) {
+    const remainingBudgetMs = overallDeadline - Date.now();
+    if (remainingBudgetMs <= 0) {
+      throw mapGeminiSdkError(new Error('Gemini request deadline exceeded'), {
+        operation: options.operation,
+        didTimeout: true,
+        elapsedMs: Date.now() - totalStartedAt,
+        attempts: attempt - 1,
+      });
+    }
+
+    const controller = new AbortController();
+    let didTimeout = false;
+    const attemptStartedAt = Date.now();
+    const timeoutId = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, remainingBudgetMs);
+
+    try {
+      const response = await options.invoke(controller.signal);
+      const attemptElapsedMs = Date.now() - attemptStartedAt;
+      const totalElapsedMs = Date.now() - totalStartedAt;
+
+      logSupportAi('info', {
+        event: 'gemini_attempt',
+        outcome: 'success',
+        operation: options.operation,
+        attempt,
+        maxAttempts: GEMINI_MAX_ATTEMPTS,
+        httpStatus: 200,
+        apiStatus: 'OK',
+        elapsedMs: attemptElapsedMs,
+        totalElapsedMs,
+      });
+
+      return {
+        response,
+        attempt,
+        attemptElapsedMs,
+        totalElapsedMs,
+      };
+    } catch (err) {
+      const attemptElapsedMs = Date.now() - attemptStartedAt;
+      const totalElapsedMs = Date.now() - totalStartedAt;
+      const info = extractGeminiErrorInfo(err);
+      const retryability = classifyGeminiRetryability(info, didTimeout);
+      const hasRetryLeft = attempt < GEMINI_MAX_ATTEMPTS;
+      const desiredDelayMs = hasRetryLeft ? computeRetryDelayMs(attempt - 1) : 0;
+      const remainingAfterAttemptMs = overallDeadline - Date.now();
+      const canFitRetryInBudget =
+        hasRetryLeft && remainingAfterAttemptMs > desiredDelayMs + GEMINI_MIN_ATTEMPT_BUDGET_MS;
+      const willRetry = retryability.retryable && canFitRetryInBudget;
+
+      const retryStopReason = willRetry
+        ? null
+        : !retryability.retryable
+          ? retryability.reason
+          : !hasRetryLeft
+            ? 'max_retries_exhausted'
+            : 'timeout_budget_exhausted';
+
+      logSupportAi(willRetry ? 'warn' : 'error', {
+        event: 'gemini_attempt',
+        outcome: willRetry ? 'retry_scheduled' : 'failed',
+        operation: options.operation,
+        attempt,
+        maxAttempts: GEMINI_MAX_ATTEMPTS,
+        httpStatus: info.httpStatus || null,
+        apiStatus: info.apiStatus || null,
+        errName: info.errName,
+        errCode: info.errCode,
+        didTimeout,
+        willRetry,
+        ...(willRetry ? { retryDelayMs: desiredDelayMs } : { retryStopReason }),
+        elapsedMs: attemptElapsedMs,
+        totalElapsedMs,
+        message: info.safeMessage,
+        ...(info.cause ? { cause: info.cause } : {}),
+      });
+
+      if (willRetry) {
+        await sleepMs(desiredDelayMs);
+        continue;
+      }
+
+      throw mapGeminiSdkError(err, {
+        operation: options.operation,
+        didTimeout,
+        elapsedMs: totalElapsedMs,
+        attempts: attempt,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  throw mapGeminiSdkError(new Error('Gemini retry loop exhausted'), {
+    operation: options.operation,
+    didTimeout: false,
+    elapsedMs: Date.now() - totalStartedAt,
+    attempts: GEMINI_MAX_ATTEMPTS,
+  });
 }
 
 export async function generateSupportAiReply(
@@ -564,56 +794,44 @@ export async function generateSupportAiReply(
   ].join('\n');
 
   const ai = createGeminiClient(apiKey);
-  const controller = new AbortController();
-  let didTimeout = false;
-  const startedAt = Date.now();
-  const timeoutId = setTimeout(() => {
-    didTimeout = true;
-    controller.abort();
-  }, AI_REQUEST_TIMEOUT_MS);
-
-  try {
-    const response = await ai.models.generateContent({
-      model: SUPPORT_AI_MODEL,
-      contents: userPrompt,
-      config: {
-        abortSignal: controller.signal,
-        systemInstruction: SERVERRADAR_SUPPORT_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: SUPPORT_REPLY_SCHEMA,
-        thinkingConfig: {
-          thinkingLevel: ThinkingLevel.LOW,
+  const { response, attempt, attemptElapsedMs, totalElapsedMs } = await executeGeminiWithRetry({
+    operation: 'reply',
+    totalTimeoutMs: AI_REQUEST_TIMEOUT_MS,
+    invoke: (signal) =>
+      ai.models.generateContent({
+        model: SUPPORT_AI_MODEL,
+        contents: userPrompt,
+        config: {
+          abortSignal: signal,
+          systemInstruction: SERVERRADAR_SUPPORT_SYSTEM_INSTRUCTION,
+          responseMimeType: 'application/json',
+          responseSchema: SUPPORT_REPLY_SCHEMA,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
         },
-      },
-    });
+      }),
+  });
 
-    const elapsedMs = Date.now() - startedAt;
-    const finishReason = response.candidates?.[0]?.finishReason
-      ? String(response.candidates[0].finishReason)
-      : null;
-    const blockReason = response.promptFeedback?.blockReason
-      ? String(response.promptFeedback.blockReason)
-      : null;
+  const finishReason = response.candidates?.[0]?.finishReason
+    ? String(response.candidates[0].finishReason)
+    : null;
+  const blockReason = response.promptFeedback?.blockReason
+    ? String(response.promptFeedback.blockReason)
+    : null;
 
-    const data = parseStructuredReply(response.text, {
-      operation: 'reply',
-      elapsedMs,
-      finishReason,
-      blockReason,
-    });
-    return {
-      data,
-      model: SUPPORT_AI_MODEL,
-    };
-  } catch (err) {
-    throw mapGeminiSdkError(err, {
-      operation: 'reply',
-      didTimeout,
-      elapsedMs: Date.now() - startedAt,
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  const data = parseStructuredReply(response.text, {
+    operation: 'reply',
+    attempt,
+    elapsedMs: attemptElapsedMs,
+    totalElapsedMs,
+    finishReason,
+    blockReason,
+  });
+  return {
+    data,
+    model: SUPPORT_AI_MODEL,
+  };
 }
 
 export async function summarizeSupportConversationForAdmin(input: {
@@ -651,57 +869,44 @@ export async function summarizeSupportConversationForAdmin(input: {
   ].join('\n');
 
   const ai = createGeminiClient(apiKey);
-  const controller = new AbortController();
-  let didTimeout = false;
-  const startedAt = Date.now();
-  const timeoutId = setTimeout(() => {
-    didTimeout = true;
-    controller.abort();
-  }, SUMMARY_REQUEST_TIMEOUT_MS);
-
-  try {
-    const response = await ai.models.generateContent({
-      model: SUPPORT_AI_MODEL,
-      contents: prompt,
-      config: {
-        abortSignal: controller.signal,
-        systemInstruction:
-          'Sen ServerRadar yönetici destek paneli için kısa Türkçe görüşme özeti hazırlayan asistansın. Verilen geçmişten yalnızca doğrulanabilir kullanıcı talebini ve mevcut durumu 1-2 kısa Türkçe cümleyle özetle. Yeni bilgi veya varsayım ekleme.',
-        thinkingConfig: {
-          thinkingLevel: ThinkingLevel.LOW,
+  const { response, attemptElapsedMs } = await executeGeminiWithRetry({
+    operation: 'summary',
+    totalTimeoutMs: SUMMARY_REQUEST_TIMEOUT_MS,
+    invoke: (signal) =>
+      ai.models.generateContent({
+        model: SUPPORT_AI_MODEL,
+        contents: prompt,
+        config: {
+          abortSignal: signal,
+          systemInstruction:
+            'Sen ServerRadar yönetici destek paneli için kısa Türkçe görüşme özeti hazırlayan asistansın. Verilen geçmişten yalnızca doğrulanabilir kullanıcı talebini ve mevcut durumu 1-2 kısa Türkçe cümleyle özetle. Yeni bilgi veya varsayım ekleme.',
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
         },
-      },
-    });
+      }),
+  });
 
-    const elapsedMs = Date.now() - startedAt;
-    const summary = String(response.text || '').trim();
-    if (!summary) {
-      const finishReason = response.candidates?.[0]?.finishReason
-        ? String(response.candidates[0].finishReason)
-        : null;
-      const blockReason = response.promptFeedback?.blockReason
-        ? String(response.promptFeedback.blockReason)
-        : null;
-      logSupportAiError({
-        event: 'gemini_invalid_response',
-        operation: 'summary',
-        errorCode: 'INVALID_RESPONSE',
-        reason: 'empty_summary',
-        responseLength: 0,
-        finishReason,
-        blockReason,
-        elapsedMs,
-      });
-      throw new SupportAiError('INVALID_RESPONSE', 'Görüşme özeti üretilemedi.', 502);
-    }
-    return summary.slice(0, 600);
-  } catch (err) {
-    throw mapGeminiSdkError(err, {
+  const summary = String(response.text || '').trim();
+  if (!summary) {
+    const finishReason = response.candidates?.[0]?.finishReason
+      ? String(response.candidates[0].finishReason)
+      : null;
+    const blockReason = response.promptFeedback?.blockReason
+      ? String(response.promptFeedback.blockReason)
+      : null;
+    logSupportAiError({
+      event: 'gemini_invalid_response',
       operation: 'summary',
-      didTimeout,
-      elapsedMs: Date.now() - startedAt,
+      errorCode: 'INVALID_RESPONSE',
+      reason: 'empty_summary',
+      responseLength: 0,
+      finishReason,
+      blockReason,
+      elapsedMs: attemptElapsedMs,
     });
-  } finally {
-    clearTimeout(timeoutId);
+    throw new SupportAiError('INVALID_RESPONSE', 'Görüşme özeti üretilemedi.', 502);
   }
+  return summary.slice(0, 600);
 }
+
