@@ -487,3 +487,51 @@ export interface DiscoveryOverviewStats {
   unreadScanNotification: DiscoveryScan | null;
 }
 
+export type SupportConversationMode = 'ai' | 'waiting_admin' | 'human' | 'closed';
+export type SupportConversationStatus = 'open' | 'closed';
+export type SupportMessageSenderType = 'user' | 'ai' | 'admin' | 'system';
+
+export interface SupportConversationView {
+  id: number;
+  public_uuid: string;
+  mode: SupportConversationMode;
+  status: SupportConversationStatus;
+  visitor_name: string;
+  handoff_reason: string | null;
+  unread_for_user: number;
+  last_message_at: string;
+  closed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SupportMessageView {
+  id: number;
+  conversation_id: number;
+  sender_type: SupportMessageSenderType;
+  sender_label: string;
+  content: string;
+  created_at: string;
+}
+
+export interface SupportAdminConversationView extends SupportConversationView {
+  user_id: EntityId | null;
+  user_username?: string | null;
+  user_email?: string | null;
+  visitor_email: string | null;
+  assigned_admin_id: EntityId | null;
+  ai_summary: string | null;
+  unread_for_admin: number;
+  last_message_preview?: string | null;
+  last_message_sender?: SupportMessageSenderType | null;
+  message_count?: number;
+  closed_by: EntityId | null;
+}
+
+export interface SupportOverviewStats {
+  waitingCount: number;
+  humanCount: number;
+  aiCount: number;
+  closedCount: number;
+  unreadTotal: number;
+}

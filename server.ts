@@ -36,6 +36,7 @@ const apiApp = createApiApp((c) => {
       process.env.SUPABASE_SECRET_KEY
     ),
     adminPasscode: process.env.ADMIN_PASSCODE?.trim(),
+    geminiApiKey: process.env.GEMINI_API_KEY?.trim(),
     isProduction,
     clientIp,
   };

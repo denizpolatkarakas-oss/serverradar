@@ -7,6 +7,7 @@ import {
   CreditCard,
   Database,
   FolderTree,
+  Headset,
   ImagePlus,
   LayoutGrid,
   LogOut,
@@ -25,6 +26,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { AdminSupportTab } from '../components/AdminSupportTab.tsx';
 import { AnalyticsCharts } from '../components/AnalyticsCharts.tsx';
 import { DiscoveryCenterTab } from '../components/DiscoveryCenterTab.tsx';
 import { ResilientImage } from '../components/ResilientImage.tsx';
@@ -55,12 +57,14 @@ import type {
   PlatformStats,
   ServerItem,
   ServerSubmission,
+  SupportOverviewStats,
   UserProfile,
 } from '../types/index.ts';
 
 type AdminTab =
   | 'analytics'
   | 'discovery'
+  | 'support'
   | 'submissions'
   | 'servers'
   | 'categories'
@@ -78,6 +82,13 @@ export function AdminDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [discoveryBadgeCount, setDiscoveryBadgeCount] = useState(0);
+  const [supportOverview, setSupportOverview] = useState<SupportOverviewStats>({
+    waitingCount: 0,
+    humanCount: 0,
+    aiCount: 0,
+    closedCount: 0,
+    unreadTotal: 0,
+  });
 
   const [analytics, setAnalytics] = useState<AnalyticsOverview | null>(null);
   const [stats, setStats] = useState<PlatformStats | null>(null);
@@ -234,6 +245,17 @@ export function AdminDashboardPage() {
         .catch(() => {
           // ignore if discovery schema is not yet initialized
         });
+
+      // Load live support badge counts non-blockingly
+      apiRequest<{ overview: SupportOverviewStats }>('/api/admin/support/overview')
+        .then((res) => {
+          if (res.overview) {
+            setSupportOverview(res.overview);
+          }
+        })
+        .catch(() => {
+          // ignore if support schema is not yet initialized
+        });
     } catch (err) {
       setActionMsg({
         type: 'err',
@@ -247,6 +269,36 @@ export function AdminDashboardPage() {
   useEffect(() => {
     loadAllAdminData();
   }, [loadAllAdminData]);
+
+  useEffect(() => {
+    if (!user || user.role !== 'admin' || tab === 'support') return;
+
+    const refreshSupportBadge = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      apiRequest<{ overview: SupportOverviewStats }>('/api/admin/support/overview')
+        .then((res) => {
+          if (res.overview) {
+            setSupportOverview(res.overview);
+          }
+        })
+        .catch(() => {
+          // ignore transient badge poll errors
+        });
+    };
+
+    const intervalId = window.setInterval(refreshSupportBadge, 10000);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        refreshSupportBadge();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [user, tab]);
 
   if (authLoading) {
     return (
@@ -669,10 +721,12 @@ export function AdminDashboardPage() {
 
   const pendingSubmissionsCount = submissions.filter((s) => s.approval_status === 'pending').length;
   const pendingPaymentsCount = payments.filter((p) => p.status === 'pending').length;
+  const supportBadgeCount = Math.max(supportOverview.waitingCount, supportOverview.unreadTotal);
 
   const sidebarItems: Array<{ id: AdminTab; label: string; icon: typeof BarChart3; count?: number }> = [
     { id: 'analytics', label: 'Analitik & Genel Bakış', icon: BarChart3 },
     { id: 'discovery', label: 'Sunucu Keşif Merkezi', icon: Compass, count: discoveryBadgeCount },
+    { id: 'support', label: 'Canlı Destek', icon: Headset, count: supportBadgeCount },
     { id: 'submissions', label: 'Sunucu Başvuruları', icon: ClipboardCheck, count: pendingSubmissionsCount },
     { id: 'servers', label: 'Sunucular', icon: Server },
     { id: 'categories', label: 'Kategoriler', icon: FolderTree },
@@ -2461,6 +2515,14 @@ export function AdminDashboardPage() {
               <DiscoveryCenterTab
                 onPublishedServer={loadAllAdminData}
                 onBadgeCountChange={setDiscoveryBadgeCount}
+              />
+            )}
+
+            {/* TAB 9: CANLI DESTEK */}
+            {tab === 'support' && (
+              <AdminSupportTab
+                onOverviewChange={setSupportOverview}
+                notify={notify}
               />
             )}
           </>

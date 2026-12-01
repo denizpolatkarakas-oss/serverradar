@@ -17,6 +17,7 @@ import {
   type AdMediaStorageAdapter,
 } from './storage-shared.ts';
 import type { AuthUserRecord, DataStore } from './store-types.ts';
+import { registerSupportRoutes } from './support-routes.ts';
 import { parseIstanbulInputToUtcIso } from '../shared/timezone.ts';
 
 export interface ApiRuntimeContext {
@@ -26,6 +27,7 @@ export interface ApiRuntimeContext {
   supabaseConfigured: boolean;
   sessionSecret?: string;
   adminPasscode?: string;
+  geminiApiKey?: string;
   isProduction: boolean;
   clientIp: string;
 }
@@ -1632,6 +1634,15 @@ export function createApiApp(
   app.get('/api/admin/contact-messages', requireStore, requireAuth, requireAdmin, async (c) => {
     const messages = await getStoreOrThrow(c).listContactMessages();
     return c.json({ messages });
+  });
+
+  // -------------------- LIVE SUPPORT ROUTES --------------------
+  registerSupportRoutes(app, {
+    requireStore,
+    requireAuth,
+    requireAdmin,
+    getStore: getStoreOrThrow,
+    readBody,
   });
 
   // -------------------- AUTONOMOUS DISCOVERY ROUTES --------------------

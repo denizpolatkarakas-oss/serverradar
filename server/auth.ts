@@ -188,3 +188,81 @@ export function hashVisitorIdentifier(ip: string, userAgent: string): string {
     .digest('hex')
     .slice(0, 24);
 }
+
+export interface SupportGuestTokenPayload {
+  sub: 'support_guest';
+  jti: string;
+  iat: number;
+  exp: number;
+}
+
+export function hashSupportGuestToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function signSupportGuestToken(
+  ttlSeconds = 60 * 60 * 24 * 7,
+  secretOverride?: string
+): { token: string; tokenHash: string } {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload: SupportGuestTokenPayload = {
+    sub: 'support_guest',
+    jti: crypto.randomBytes(18).toString('hex'),
+    iat: nowSec,
+    exp: nowSec + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', getSessionSecret(secretOverride))
+    .update(`support-guest:${encoded}`)
+    .digest('base64url');
+  const token = `${encoded}.${signature}`;
+  return {
+    token,
+    tokenHash: hashSupportGuestToken(token),
+  };
+}
+
+export function verifySupportGuestToken(
+  token: string,
+  secretOverride?: string
+): SupportGuestTokenPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, signature] = parts;
+  if (!encoded || !signature) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret(secretOverride))
+    .update(`support-guest:${encoded}`)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(signature);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const decoded = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8')
+    ) as SupportGuestTokenPayload;
+    if (
+      !decoded ||
+      decoded.sub !== 'support_guest' ||
+      typeof decoded.jti !== 'string' ||
+      decoded.jti.length < 16 ||
+      typeof decoded.exp !== 'number'
+    ) {
+      return null;
+    }
+    if (decoded.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+

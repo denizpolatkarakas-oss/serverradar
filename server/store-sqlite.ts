@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   formatShortDateIstanbul,
   getIstanbulDateKey,
@@ -17,6 +18,12 @@ import type {
   DataStore,
   EntityId,
   ServerSubmissionInput,
+  SupportConversationMode,
+  SupportConversationRecord,
+  SupportConversationStatus,
+  SupportMessageRecord,
+  SupportMessageSenderType,
+  SupportOverviewStats,
 } from './store-types.ts';
 import { isSupabaseConfigured } from './supabase.ts';
 
@@ -88,6 +95,78 @@ function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function toPositiveIntOrNull(id: EntityId | null | undefined): number | null {
+  if (id == null) return null;
+  const num = Number(id);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+function formatSupportConversationRowSqlite(
+  row: Record<string, unknown>
+): SupportConversationRecord {
+  const rawMode = String(row.mode || 'ai');
+  const mode: SupportConversationMode =
+    rawMode === 'waiting_admin' || rawMode === 'human' || rawMode === 'closed'
+      ? rawMode
+      : 'ai';
+  const status: SupportConversationStatus = row.status === 'closed' ? 'closed' : 'open';
+  const rawLastSender = row.last_message_sender != null ? String(row.last_message_sender) : '';
+  const lastMessageSender: SupportMessageSenderType | undefined =
+    rawLastSender === 'user' ||
+    rawLastSender === 'ai' ||
+    rawLastSender === 'admin' ||
+    rawLastSender === 'system'
+      ? rawLastSender
+      : undefined;
+
+  return {
+    id: Number(row.id),
+    public_uuid: String(row.public_uuid),
+    user_id: row.user_id != null ? Number(row.user_id) : null,
+    guest_token_hash: row.guest_token_hash != null ? String(row.guest_token_hash) : null,
+    visitor_name: String(row.visitor_name || 'Ziyaretçi'),
+    visitor_email: row.visitor_email != null ? String(row.visitor_email) : null,
+    visitor_hash: String(row.visitor_hash || ''),
+    mode,
+    status,
+    assigned_admin_id: row.assigned_admin_id != null ? Number(row.assigned_admin_id) : null,
+    handoff_reason: row.handoff_reason != null ? String(row.handoff_reason) : null,
+    ai_summary: row.ai_summary != null ? String(row.ai_summary) : null,
+    unread_for_admin: Number(row.unread_for_admin || 0),
+    unread_for_user: Number(row.unread_for_user || 0),
+    last_message_at: String(row.last_message_at || row.created_at || ''),
+    closed_at: row.closed_at != null ? String(row.closed_at) : null,
+    closed_by: row.closed_by != null ? Number(row.closed_by) : null,
+    created_at: String(row.created_at || ''),
+    updated_at: String(row.updated_at || ''),
+    ...(row.user_username != null ? { user_username: String(row.user_username) } : {}),
+    ...(row.user_email != null ? { user_email: String(row.user_email) } : {}),
+    ...(row.last_message_preview != null
+      ? { last_message_preview: String(row.last_message_preview).slice(0, 180) }
+      : {}),
+    ...(lastMessageSender ? { last_message_sender: lastMessageSender } : {}),
+    ...(row.message_count != null ? { message_count: Number(row.message_count) } : {}),
+  };
+}
+
+function formatSupportMessageRowSqlite(row: Record<string, unknown>): SupportMessageRecord {
+  const rawSender = String(row.sender_type || 'system');
+  const sender_type: SupportMessageSenderType =
+    rawSender === 'user' || rawSender === 'ai' || rawSender === 'admin'
+      ? rawSender
+      : 'system';
+  return {
+    id: Number(row.id),
+    conversation_id: Number(row.conversation_id),
+    sender_type,
+    sender_user_id: row.sender_user_id != null ? Number(row.sender_user_id) : null,
+    sender_label: String(row.sender_label || ''),
+    content: String(row.content || ''),
+    metadata: parseJsonSafe<Record<string, unknown>>(row.metadata, {}),
+    created_at: String(row.created_at || ''),
+  };
 }
 
 function formatServerRow(row: Record<string, unknown>) {
@@ -1940,6 +2019,339 @@ export function createSqliteStore(): DataStore {
       return db
         .prepare('SELECT * FROM contact_messages ORDER BY created_at DESC LIMIT 50')
         .all() as Array<Record<string, unknown>>;
+    },
+
+    async findOpenSupportConversation(filter) {
+      const uid = toPositiveIntOrNull(filter.userId);
+      const guestHash = filter.guestTokenHash?.trim() || null;
+
+      if (uid) {
+        const byUser = db
+          .prepare(
+            `SELECT c.*, u.username AS user_username, u.email AS user_email
+             FROM support_conversations c
+             LEFT JOIN users u ON u.id = c.user_id
+             WHERE c.user_id = ? AND c.status = 'open'
+             ORDER BY c.last_message_at DESC, c.id DESC
+             LIMIT 1`
+          )
+          .get(uid) as Record<string, unknown> | undefined;
+        if (byUser) return formatSupportConversationRowSqlite(byUser);
+      }
+
+      if (guestHash) {
+        const byGuest = uid
+          ? (db
+              .prepare(
+                `SELECT c.*, u.username AS user_username, u.email AS user_email
+                 FROM support_conversations c
+                 LEFT JOIN users u ON u.id = c.user_id
+                 WHERE c.guest_token_hash = ? AND c.status = 'open' AND (c.user_id IS NULL OR c.user_id = ?)
+                 ORDER BY c.last_message_at DESC, c.id DESC
+                 LIMIT 1`
+              )
+              .get(guestHash, uid) as Record<string, unknown> | undefined)
+          : (db
+              .prepare(
+                `SELECT c.*, u.username AS user_username, u.email AS user_email
+                 FROM support_conversations c
+                 LEFT JOIN users u ON u.id = c.user_id
+                 WHERE c.guest_token_hash = ? AND c.status = 'open'
+                 ORDER BY c.last_message_at DESC, c.id DESC
+                 LIMIT 1`
+              )
+              .get(guestHash) as Record<string, unknown> | undefined);
+        if (byGuest) return formatSupportConversationRowSqlite(byGuest);
+      }
+
+      return null;
+    },
+
+    async getSupportConversationByUuid(publicUuid) {
+      const cleanUuid = String(publicUuid || '').trim();
+      if (!cleanUuid) return null;
+      const row = db
+        .prepare(
+          `SELECT c.*, u.username AS user_username, u.email AS user_email
+           FROM support_conversations c
+           LEFT JOIN users u ON u.id = c.user_id
+           WHERE c.public_uuid = ?
+           LIMIT 1`
+        )
+        .get(cleanUuid) as Record<string, unknown> | undefined;
+      return row ? formatSupportConversationRowSqlite(row) : null;
+    },
+
+    async getSupportConversationById(id) {
+      const idNum = toPositiveIntOrNull(id);
+      if (!idNum) return null;
+      const row = db
+        .prepare(
+          `SELECT c.*, u.username AS user_username, u.email AS user_email
+           FROM support_conversations c
+           LEFT JOIN users u ON u.id = c.user_id
+           WHERE c.id = ?
+           LIMIT 1`
+        )
+        .get(idNum) as Record<string, unknown> | undefined;
+      return row ? formatSupportConversationRowSqlite(row) : null;
+    },
+
+    async createSupportConversation(input) {
+      const nowIso = new Date().toISOString();
+      const publicUuid = input.publicUuid?.trim() || crypto.randomUUID();
+      const userId = toPositiveIntOrNull(input.userId);
+      const guestTokenHash = input.guestTokenHash?.trim() || null;
+      const visitorName = (input.visitorName || 'Ziyaretçi').trim() || 'Ziyaretçi';
+      const visitorEmail = input.visitorEmail?.trim() || null;
+      const visitorHash = input.visitorHash || '';
+      const mode: SupportConversationMode = input.mode || 'ai';
+      const status: SupportConversationStatus = mode === 'closed' ? 'closed' : 'open';
+
+      const info = db
+        .prepare(
+          `INSERT INTO support_conversations (
+            public_uuid, user_id, guest_token_hash, visitor_name, visitor_email, visitor_hash,
+            mode, status, unread_for_admin, unread_for_user, last_message_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
+        )
+        .run(
+          publicUuid,
+          userId,
+          guestTokenHash,
+          visitorName,
+          visitorEmail,
+          visitorHash,
+          mode,
+          status,
+          nowIso,
+          nowIso,
+          nowIso
+        );
+
+      const created = await this.getSupportConversationById(Number(info.lastInsertRowid));
+      if (!created) {
+        throw new Error('Destek görüşmesi oluşturulamadı.');
+      }
+      return created;
+    },
+
+    async listSupportMessages(conversationId, opts) {
+      const convId = toPositiveIntOrNull(conversationId);
+      if (!convId) return [];
+      const limit = Math.min(Math.max(Number(opts?.limit ?? 200), 1), 500);
+      const afterId = Number(opts?.afterId ?? 0);
+
+      const rows =
+        Number.isInteger(afterId) && afterId > 0
+          ? (db
+              .prepare(
+                `SELECT * FROM support_messages
+                 WHERE conversation_id = ? AND id > ?
+                 ORDER BY id ASC
+                 LIMIT ?`
+              )
+              .all(convId, afterId, limit) as Array<Record<string, unknown>>)
+          : (db
+              .prepare(
+                `SELECT * FROM support_messages
+                 WHERE conversation_id = ?
+                 ORDER BY id ASC
+                 LIMIT ?`
+              )
+              .all(convId, limit) as Array<Record<string, unknown>>);
+
+      return rows.map(formatSupportMessageRowSqlite);
+    },
+
+    async addSupportMessage(input) {
+      const convId = toPositiveIntOrNull(input.conversationId);
+      if (!convId) throw new Error('Geçersiz destek görüşmesi.');
+
+      const existing = await this.getSupportConversationById(convId);
+      if (!existing) throw new Error('Destek görüşmesi bulunamadı.');
+
+      const nowIso = new Date().toISOString();
+      const senderUserId = toPositiveIntOrNull(input.senderUserId);
+      const metadataJson = JSON.stringify(input.metadata ?? {});
+
+      const msgInfo = db
+        .prepare(
+          `INSERT INTO support_messages (
+            conversation_id, sender_type, sender_user_id, sender_label, content, metadata, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          convId,
+          input.senderType,
+          senderUserId,
+          input.senderLabel,
+          input.content,
+          metadataJson,
+          nowIso
+        );
+
+      const adminInc = input.senderType === 'user' ? 1 : 0;
+      const userInc = input.senderType === 'ai' || input.senderType === 'admin' ? 1 : 0;
+
+      db.prepare(
+        `UPDATE support_conversations
+         SET unread_for_admin = unread_for_admin + ?,
+             unread_for_user = unread_for_user + ?,
+             last_message_at = ?,
+             updated_at = ?
+         WHERE id = ?`
+      ).run(adminInc, userInc, nowIso, nowIso, convId);
+
+      const msgRow = db
+        .prepare('SELECT * FROM support_messages WHERE id = ? LIMIT 1')
+        .get(Number(msgInfo.lastInsertRowid)) as Record<string, unknown> | undefined;
+      const updatedConv = await this.getSupportConversationById(convId);
+
+      if (!msgRow || !updatedConv) {
+        throw new Error('Destek mesajı kaydedilemedi.');
+      }
+
+      return {
+        message: formatSupportMessageRowSqlite(msgRow),
+        conversation: updatedConv,
+      };
+    },
+
+    async updateSupportConversation(id, patch) {
+      const convId = toPositiveIntOrNull(id);
+      if (!convId) return null;
+      const existing = await this.getSupportConversationById(convId);
+      if (!existing) return null;
+
+      const nowIso = new Date().toISOString();
+      const mode = patch.mode ?? existing.mode;
+      const status = patch.status ?? existing.status;
+      const assignedAdminId =
+        patch.assignedAdminId !== undefined
+          ? toPositiveIntOrNull(patch.assignedAdminId)
+          : toPositiveIntOrNull(existing.assigned_admin_id);
+      const handoffReason =
+        patch.handoffReason !== undefined ? patch.handoffReason : existing.handoff_reason;
+      const aiSummary = patch.aiSummary !== undefined ? patch.aiSummary : existing.ai_summary;
+      const visitorName =
+        patch.visitorName !== undefined ? patch.visitorName : existing.visitor_name;
+      const visitorEmail =
+        patch.visitorEmail !== undefined ? patch.visitorEmail : existing.visitor_email;
+      const closedAt = patch.closedAt !== undefined ? patch.closedAt : existing.closed_at;
+      const closedBy =
+        patch.closedBy !== undefined
+          ? toPositiveIntOrNull(patch.closedBy)
+          : toPositiveIntOrNull(existing.closed_by);
+
+      db.prepare(
+        `UPDATE support_conversations
+         SET mode = ?,
+             status = ?,
+             assigned_admin_id = ?,
+             handoff_reason = ?,
+             ai_summary = ?,
+             visitor_name = ?,
+             visitor_email = ?,
+             closed_at = ?,
+             closed_by = ?,
+             updated_at = ?
+         WHERE id = ?`
+      ).run(
+        mode,
+        status,
+        assignedAdminId,
+        handoffReason,
+        aiSummary,
+        visitorName,
+        visitorEmail,
+        closedAt,
+        closedBy,
+        nowIso,
+        convId
+      );
+
+      return await this.getSupportConversationById(convId);
+    },
+
+    async markSupportConversationRead(id, audience) {
+      const convId = toPositiveIntOrNull(id);
+      if (!convId) return;
+      const nowIso = new Date().toISOString();
+      if (audience === 'admin') {
+        db.prepare(
+          'UPDATE support_conversations SET unread_for_admin = 0, updated_at = ? WHERE id = ?'
+        ).run(nowIso, convId);
+      } else {
+        db.prepare(
+          'UPDATE support_conversations SET unread_for_user = 0, updated_at = ? WHERE id = ?'
+        ).run(nowIso, convId);
+      }
+    },
+
+    async listAdminSupportConversations(filter) {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+
+      if (filter?.status && filter.status !== 'all') {
+        clauses.push('c.status = ?');
+        params.push(filter.status);
+      }
+      if (filter?.mode && filter.mode !== 'all') {
+        clauses.push('c.mode = ?');
+        params.push(filter.mode);
+      }
+
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const limit = Math.min(Math.max(Number(filter?.limit ?? 100), 1), 300);
+
+      const rows = db
+        .prepare(
+          `SELECT c.*,
+             u.username AS user_username,
+             u.email AS user_email,
+             (SELECT m.content FROM support_messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message_preview,
+             (SELECT m.sender_type FROM support_messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message_sender,
+             (SELECT COUNT(*) FROM support_messages m WHERE m.conversation_id = c.id) AS message_count
+           FROM support_conversations c
+           LEFT JOIN users u ON u.id = c.user_id
+           ${whereSql}
+           ORDER BY
+             CASE
+               WHEN c.mode = 'waiting_admin' THEN 0
+               WHEN c.mode = 'human' THEN 1
+               WHEN c.mode = 'ai' THEN 2
+               ELSE 3
+             END ASC,
+             c.last_message_at DESC,
+             c.id DESC
+           LIMIT ?`
+        )
+        .all(...params, limit) as Array<Record<string, unknown>>;
+
+      return rows.map(formatSupportConversationRowSqlite);
+    },
+
+    async getAdminSupportOverview(): Promise<SupportOverviewStats> {
+      const row = db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN status = 'open' AND mode = 'waiting_admin' THEN 1 ELSE 0 END), 0) AS waiting_count,
+             COALESCE(SUM(CASE WHEN status = 'open' AND mode = 'human' THEN 1 ELSE 0 END), 0) AS human_count,
+             COALESCE(SUM(CASE WHEN status = 'open' AND mode = 'ai' THEN 1 ELSE 0 END), 0) AS ai_count,
+             COALESCE(SUM(CASE WHEN status = 'closed' OR mode = 'closed' THEN 1 ELSE 0 END), 0) AS closed_count,
+             COALESCE(SUM(CASE WHEN status = 'open' THEN unread_for_admin ELSE 0 END), 0) AS unread_total
+           FROM support_conversations`
+        )
+        .get() as Record<string, unknown> | undefined;
+
+      return {
+        waitingCount: Number(row?.waiting_count || 0),
+        humanCount: Number(row?.human_count || 0),
+        aiCount: Number(row?.ai_count || 0),
+        closedCount: Number(row?.closed_count || 0),
+        unreadTotal: Number(row?.unread_total || 0),
+      };
     },
   };
 }

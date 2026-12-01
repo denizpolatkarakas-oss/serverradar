@@ -98,6 +98,57 @@ export interface AdMediaAssetRecord {
   created_at: string;
 }
 
+export type SupportConversationMode = 'ai' | 'waiting_admin' | 'human' | 'closed';
+export type SupportConversationStatus = 'open' | 'closed';
+export type SupportMessageSenderType = 'user' | 'ai' | 'admin' | 'system';
+
+export interface SupportConversationRecord {
+  id: number;
+  public_uuid: string;
+  user_id: EntityId | null;
+  guest_token_hash: string | null;
+  visitor_name: string;
+  visitor_email: string | null;
+  visitor_hash: string;
+  mode: SupportConversationMode;
+  status: SupportConversationStatus;
+  assigned_admin_id: EntityId | null;
+  handoff_reason: string | null;
+  ai_summary: string | null;
+  unread_for_admin: number;
+  unread_for_user: number;
+  last_message_at: string;
+  closed_at: string | null;
+  closed_by: EntityId | null;
+  created_at: string;
+  updated_at: string;
+  // Optional enriched fields for admin inbox
+  user_username?: string;
+  user_email?: string;
+  last_message_preview?: string;
+  last_message_sender?: SupportMessageSenderType;
+  message_count?: number;
+}
+
+export interface SupportMessageRecord {
+  id: number;
+  conversation_id: number;
+  sender_type: SupportMessageSenderType;
+  sender_user_id: EntityId | null;
+  sender_label: string;
+  content: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface SupportOverviewStats {
+  waitingCount: number;
+  humanCount: number;
+  aiCount: number;
+  closedCount: number;
+  unreadTotal: number;
+}
+
 export interface DataStore {
   readonly mode: 'local_sqlite' | 'supabase';
 
@@ -344,4 +395,54 @@ export interface DataStore {
   }): Promise<Record<string, unknown>>;
   deleteAnnouncement(id: EntityId): Promise<void>;
   listContactMessages(): Promise<Array<Record<string, unknown>>>;
+
+  // Live Support (AI + Admin Handoff)
+  findOpenSupportConversation(filter: {
+    userId?: EntityId | null;
+    guestTokenHash?: string | null;
+  }): Promise<SupportConversationRecord | null>;
+  getSupportConversationByUuid(publicUuid: string): Promise<SupportConversationRecord | null>;
+  getSupportConversationById(id: EntityId): Promise<SupportConversationRecord | null>;
+  createSupportConversation(input: {
+    publicUuid?: string;
+    userId?: EntityId | null;
+    guestTokenHash?: string | null;
+    visitorName: string;
+    visitorEmail?: string | null;
+    visitorHash: string;
+    mode?: SupportConversationMode;
+  }): Promise<SupportConversationRecord>;
+  listSupportMessages(
+    conversationId: EntityId,
+    opts?: { afterId?: number; limit?: number }
+  ): Promise<SupportMessageRecord[]>;
+  addSupportMessage(input: {
+    conversationId: EntityId;
+    senderType: SupportMessageSenderType;
+    senderUserId?: EntityId | null;
+    senderLabel: string;
+    content: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{ message: SupportMessageRecord; conversation: SupportConversationRecord }>;
+  updateSupportConversation(
+    id: EntityId,
+    patch: Partial<{
+      mode: SupportConversationMode;
+      status: SupportConversationStatus;
+      assignedAdminId: EntityId | null;
+      handoffReason: string | null;
+      aiSummary: string | null;
+      visitorName: string;
+      visitorEmail: string | null;
+      closedAt: string | null;
+      closedBy: EntityId | null;
+    }>
+  ): Promise<SupportConversationRecord | null>;
+  markSupportConversationRead(id: EntityId, audience: 'admin' | 'user'): Promise<void>;
+  listAdminSupportConversations(filter?: {
+    mode?: SupportConversationMode | 'all';
+    status?: SupportConversationStatus | 'all';
+    limit?: number;
+  }): Promise<SupportConversationRecord[]>;
+  getAdminSupportOverview(): Promise<SupportOverviewStats>;
 }

@@ -5,6 +5,7 @@ import {
   TopPlacementBanner,
 } from './components/AdPlacements.tsx';
 import { Footer } from './components/Footer.tsx';
+import { LiveSupportWidget } from './components/LiveSupportWidget.tsx';
 import { Navbar } from './components/Navbar.tsx';
 import { resolveUnifiedPlacements } from './config/adSlots.ts';
 import { AuthProvider } from './context/AuthContext.tsx';
@@ -152,6 +153,7 @@ function AppRoutes() {
       )}
 
       {!isAdminRoute && <Footer />}
+      {!isAdminRoute && <LiveSupportWidget />}
       {showPublicAds && (
         <AdPopupModal
           desktopPlacement={unified.popupDesktop}

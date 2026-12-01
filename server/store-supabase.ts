@@ -17,6 +17,12 @@ import type {
   DataStore,
   EntityId,
   ServerSubmissionInput,
+  SupportConversationMode,
+  SupportConversationRecord,
+  SupportConversationStatus,
+  SupportMessageRecord,
+  SupportMessageSenderType,
+  SupportOverviewStats,
 } from './store-types.ts';
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from './supabase.ts';
 
@@ -35,6 +41,12 @@ function parseJsonSafe<T>(raw: unknown, fallback: T): T {
 function toPositiveInt(id: EntityId): number | null {
   const num = Number(id);
   return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+function toUuidOrNull(id: EntityId | null | undefined): string | null {
+  if (id == null) return null;
+  const clean = String(id).trim();
+  return clean.length > 0 ? clean : null;
 }
 
 interface PgErrorLike {
@@ -225,6 +237,70 @@ function formatAdMediaAssetRow(row: Record<string, unknown>): AdMediaAssetRecord
     original_filename: String(row.original_filename || ''),
     approval_status: String(row.approval_status) as AdMediaAssetRecord['approval_status'],
     created_at: String(row.created_at),
+  };
+}
+
+function formatSupportConversationRowSupabase(
+  row: Record<string, unknown>,
+  userMeta?: { username?: string; email?: string },
+  extra?: {
+    last_message_preview?: string;
+    last_message_sender?: SupportMessageSenderType;
+    message_count?: number;
+  }
+): SupportConversationRecord {
+  const rawMode = String(row.mode || 'ai');
+  const mode: SupportConversationMode =
+    rawMode === 'waiting_admin' || rawMode === 'human' || rawMode === 'closed'
+      ? rawMode
+      : 'ai';
+  const status: SupportConversationStatus = row.status === 'closed' ? 'closed' : 'open';
+
+  return {
+    id: Number(row.id),
+    public_uuid: String(row.public_uuid),
+    user_id: toUuidOrNull(row.user_id as EntityId | null | undefined),
+    guest_token_hash: row.guest_token_hash != null ? String(row.guest_token_hash) : null,
+    visitor_name: String(row.visitor_name || 'Ziyaretçi'),
+    visitor_email: row.visitor_email != null ? String(row.visitor_email) : null,
+    visitor_hash: String(row.visitor_hash || ''),
+    mode,
+    status,
+    assigned_admin_id: toUuidOrNull(row.assigned_admin_id as EntityId | null | undefined),
+    handoff_reason: row.handoff_reason != null ? String(row.handoff_reason) : null,
+    ai_summary: row.ai_summary != null ? String(row.ai_summary) : null,
+    unread_for_admin: Number(row.unread_for_admin || 0),
+    unread_for_user: Number(row.unread_for_user || 0),
+    last_message_at: String(row.last_message_at || row.created_at || ''),
+    closed_at: row.closed_at != null ? String(row.closed_at) : null,
+    closed_by: toUuidOrNull(row.closed_by as EntityId | null | undefined),
+    created_at: String(row.created_at || ''),
+    updated_at: String(row.updated_at || ''),
+    ...(userMeta?.username ? { user_username: userMeta.username } : {}),
+    ...(userMeta?.email ? { user_email: userMeta.email } : {}),
+    ...(extra?.last_message_preview != null
+      ? { last_message_preview: extra.last_message_preview.slice(0, 180) }
+      : {}),
+    ...(extra?.last_message_sender ? { last_message_sender: extra.last_message_sender } : {}),
+    ...(extra?.message_count != null ? { message_count: extra.message_count } : {}),
+  };
+}
+
+function formatSupportMessageRowSupabase(row: Record<string, unknown>): SupportMessageRecord {
+  const rawSender = String(row.sender_type || 'system');
+  const sender_type: SupportMessageSenderType =
+    rawSender === 'user' || rawSender === 'ai' || rawSender === 'admin'
+      ? rawSender
+      : 'system';
+  return {
+    id: Number(row.id),
+    conversation_id: Number(row.conversation_id),
+    sender_type,
+    sender_user_id: toUuidOrNull(row.sender_user_id as EntityId | null | undefined),
+    sender_label: String(row.sender_label || ''),
+    content: String(row.content || ''),
+    metadata: parseJsonSafe<Record<string, unknown>>(row.metadata, {}),
+    created_at: String(row.created_at || ''),
   };
 }
 
@@ -2789,6 +2865,459 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         ...r,
         id: Number(r.id),
       }));
+    },
+
+    async findOpenSupportConversation(filter) {
+      const supabase = client();
+      const userId = toUuidOrNull(filter.userId);
+      const guestHash = filter.guestTokenHash?.trim() || null;
+
+      const enrichSingle = async (row: Record<string, unknown>) => {
+        const uid = toUuidOrNull(row.user_id as EntityId | null | undefined);
+        const usersMap = uid ? await fetchUsersMap([uid]) : new Map();
+        return formatSupportConversationRowSupabase(row, uid ? usersMap.get(uid) : undefined);
+      };
+
+      if (userId) {
+        const res = await supabase
+          .from('support_conversations')
+          .select('*')
+          .eq('user_id', userId)
+          .eq('status', 'open')
+          .order('last_message_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (res.error) {
+          if (isSchemaNotMigratedError(res.error)) return null;
+          throw new Error(formatPgError(res.error, 'findOpenSupportConversation:user', res.status));
+        }
+        if (res.data) {
+          return await enrichSingle(res.data as Record<string, unknown>);
+        }
+      }
+
+      if (guestHash) {
+        let query = supabase
+          .from('support_conversations')
+          .select('*')
+          .eq('guest_token_hash', guestHash)
+          .eq('status', 'open')
+          .order('last_message_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(1);
+
+        if (userId) {
+          query = query.or(`user_id.is.null,user_id.eq.${userId}`);
+        }
+
+        const res = await query.maybeSingle();
+        if (res.error) {
+          if (isSchemaNotMigratedError(res.error)) return null;
+          throw new Error(formatPgError(res.error, 'findOpenSupportConversation:guest', res.status));
+        }
+        if (res.data) {
+          return await enrichSingle(res.data as Record<string, unknown>);
+        }
+      }
+
+      return null;
+    },
+
+    async getSupportConversationByUuid(publicUuid) {
+      const cleanUuid = String(publicUuid || '').trim();
+      if (!cleanUuid) return null;
+      const supabase = client();
+      const res = await supabase
+        .from('support_conversations')
+        .select('*')
+        .eq('public_uuid', cleanUuid)
+        .maybeSingle();
+
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return null;
+        throw new Error(formatPgError(res.error, 'getSupportConversationByUuid', res.status));
+      }
+      if (!res.data) return null;
+      const row = res.data as Record<string, unknown>;
+      const uid = toUuidOrNull(row.user_id as EntityId | null | undefined);
+      const usersMap = uid ? await fetchUsersMap([uid]) : new Map();
+      return formatSupportConversationRowSupabase(row, uid ? usersMap.get(uid) : undefined);
+    },
+
+    async getSupportConversationById(id) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return null;
+      const supabase = client();
+      const res = await supabase
+        .from('support_conversations')
+        .select('*')
+        .eq('id', idNum)
+        .maybeSingle();
+
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return null;
+        throw new Error(formatPgError(res.error, 'getSupportConversationById', res.status));
+      }
+      if (!res.data) return null;
+      const row = res.data as Record<string, unknown>;
+      const uid = toUuidOrNull(row.user_id as EntityId | null | undefined);
+      const usersMap = uid ? await fetchUsersMap([uid]) : new Map();
+      return formatSupportConversationRowSupabase(row, uid ? usersMap.get(uid) : undefined);
+    },
+
+    async createSupportConversation(input) {
+      const supabase = client();
+      const nowIso = new Date().toISOString();
+      const mode: SupportConversationMode = input.mode || 'ai';
+      const status: SupportConversationStatus = mode === 'closed' ? 'closed' : 'open';
+      const userId = toUuidOrNull(input.userId);
+      const payload: Record<string, unknown> = {
+        user_id: userId,
+        guest_token_hash: input.guestTokenHash?.trim() || null,
+        visitor_name: (input.visitorName || 'Ziyaretçi').trim() || 'Ziyaretçi',
+        visitor_email: input.visitorEmail?.trim() || null,
+        visitor_hash: input.visitorHash || '',
+        mode,
+        status,
+        unread_for_admin: 0,
+        unread_for_user: 0,
+        last_message_at: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      if (input.publicUuid?.trim()) {
+        payload.public_uuid = input.publicUuid.trim();
+      }
+
+      const inserted = assertSingle(
+        await supabase.from('support_conversations').insert(payload).select('*').single(),
+        'createSupportConversation'
+      );
+
+      const uid = toUuidOrNull(inserted.user_id as EntityId | null | undefined);
+      const usersMap = uid ? await fetchUsersMap([uid]) : new Map();
+      return formatSupportConversationRowSupabase(inserted, uid ? usersMap.get(uid) : undefined);
+    },
+
+    async listSupportMessages(conversationId, opts) {
+      const convId = toPositiveInt(conversationId);
+      if (!convId) return [];
+      const supabase = client();
+      const limit = Math.min(Math.max(Number(opts?.limit ?? 200), 1), 500);
+      const afterId = Number(opts?.afterId ?? 0);
+
+      let query = supabase
+        .from('support_messages')
+        .select('*')
+        .eq('conversation_id', convId);
+
+      if (Number.isInteger(afterId) && afterId > 0) {
+        query = query.gt('id', afterId);
+      }
+
+      const res = await query.order('id', { ascending: true }).limit(limit);
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return [];
+        throw new Error(formatPgError(res.error, 'listSupportMessages', res.status));
+      }
+
+      return (res.data || []).map((row) =>
+        formatSupportMessageRowSupabase(row as Record<string, unknown>)
+      );
+    },
+
+    async addSupportMessage(input) {
+      const convId = toPositiveInt(input.conversationId);
+      if (!convId) throw new Error('Geçersiz destek görüşmesi.');
+
+      const existing = await this.getSupportConversationById(convId);
+      if (!existing) throw new Error('Destek görüşmesi bulunamadı.');
+
+      const supabase = client();
+      const nowIso = new Date().toISOString();
+      const senderUserId = toUuidOrNull(input.senderUserId);
+
+      const msgRow = assertSingle(
+        await supabase
+          .from('support_messages')
+          .insert({
+            conversation_id: convId,
+            sender_type: input.senderType,
+            sender_user_id: senderUserId,
+            sender_label: input.senderLabel,
+            content: input.content,
+            metadata: input.metadata ?? {},
+            created_at: nowIso,
+          })
+          .select('*')
+          .single(),
+        'addSupportMessage:insertMsg'
+      );
+
+      const nextUnreadAdmin =
+        existing.unread_for_admin + (input.senderType === 'user' ? 1 : 0);
+      const nextUnreadUser =
+        existing.unread_for_user +
+        (input.senderType === 'ai' || input.senderType === 'admin' ? 1 : 0);
+
+      const convRow = assertSingle(
+        await supabase
+          .from('support_conversations')
+          .update({
+            unread_for_admin: nextUnreadAdmin,
+            unread_for_user: nextUnreadUser,
+            last_message_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', convId)
+          .select('*')
+          .single(),
+        'addSupportMessage:updateConv'
+      );
+
+      const uid = toUuidOrNull(convRow.user_id as EntityId | null | undefined);
+      const usersMap = uid ? await fetchUsersMap([uid]) : new Map();
+
+      return {
+        message: formatSupportMessageRowSupabase(msgRow),
+        conversation: formatSupportConversationRowSupabase(
+          convRow,
+          uid ? usersMap.get(uid) : undefined
+        ),
+      };
+    },
+
+    async updateSupportConversation(id, patch) {
+      const convId = toPositiveInt(id);
+      if (!convId) return null;
+      const existing = await this.getSupportConversationById(convId);
+      if (!existing) return null;
+
+      const supabase = client();
+      const nowIso = new Date().toISOString();
+      const updates: Record<string, unknown> = {
+        mode: patch.mode ?? existing.mode,
+        status: patch.status ?? existing.status,
+        assigned_admin_id:
+          patch.assignedAdminId !== undefined
+            ? toUuidOrNull(patch.assignedAdminId)
+            : toUuidOrNull(existing.assigned_admin_id),
+        handoff_reason:
+          patch.handoffReason !== undefined ? patch.handoffReason : existing.handoff_reason,
+        ai_summary: patch.aiSummary !== undefined ? patch.aiSummary : existing.ai_summary,
+        visitor_name:
+          patch.visitorName !== undefined ? patch.visitorName : existing.visitor_name,
+        visitor_email:
+          patch.visitorEmail !== undefined ? patch.visitorEmail : existing.visitor_email,
+        closed_at: patch.closedAt !== undefined ? patch.closedAt : existing.closed_at,
+        closed_by:
+          patch.closedBy !== undefined
+            ? toUuidOrNull(patch.closedBy)
+            : toUuidOrNull(existing.closed_by),
+        updated_at: nowIso,
+      };
+
+      const updated = assertSingle(
+        await supabase
+          .from('support_conversations')
+          .update(updates)
+          .eq('id', convId)
+          .select('*')
+          .single(),
+        'updateSupportConversation'
+      );
+
+      const uid = toUuidOrNull(updated.user_id as EntityId | null | undefined);
+      const usersMap = uid ? await fetchUsersMap([uid]) : new Map();
+      return formatSupportConversationRowSupabase(
+        updated,
+        uid ? usersMap.get(uid) : undefined
+      );
+    },
+
+    async markSupportConversationRead(id, audience) {
+      const convId = toPositiveInt(id);
+      if (!convId) return;
+      const supabase = client();
+      const nowIso = new Date().toISOString();
+      const updatePayload =
+        audience === 'admin'
+          ? { unread_for_admin: 0, updated_at: nowIso }
+          : { unread_for_user: 0, updated_at: nowIso };
+
+      const res = await supabase
+        .from('support_conversations')
+        .update(updatePayload)
+        .eq('id', convId);
+
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return;
+        throw new Error(formatPgError(res.error, 'markSupportConversationRead', res.status));
+      }
+    },
+
+    async listAdminSupportConversations(filter) {
+      const supabase = client();
+      const limit = Math.min(Math.max(Number(filter?.limit ?? 100), 1), 300);
+
+      let query = supabase.from('support_conversations').select('*');
+      if (filter?.status && filter.status !== 'all') {
+        query = query.eq('status', filter.status);
+      }
+      if (filter?.mode && filter.mode !== 'all') {
+        query = query.eq('mode', filter.mode);
+      }
+
+      const res = await query
+        .order('last_message_at', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(limit);
+
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return [];
+        throw new Error(formatPgError(res.error, 'listAdminSupportConversations', res.status));
+      }
+
+      const rows = (res.data || []) as Array<Record<string, unknown>>;
+      if (rows.length === 0) return [];
+
+      const userIds = rows
+        .map((r) => toUuidOrNull(r.user_id as EntityId | null | undefined))
+        .filter((v): v is string => Boolean(v));
+      const usersMap = await fetchUsersMap(userIds);
+
+      const convIds = rows.map((r) => Number(r.id)).filter((n) => Number.isInteger(n) && n > 0);
+      const msgStats = new Map<
+        number,
+        {
+          last_message_preview?: string;
+          last_message_sender?: SupportMessageSenderType;
+          message_count: number;
+        }
+      >();
+
+      if (convIds.length > 0) {
+        const msgRes = await supabase
+          .from('support_messages')
+          .select('id, conversation_id, sender_type, content')
+          .in('conversation_id', convIds)
+          .order('id', { ascending: false });
+
+        if (!msgRes.error && msgRes.data) {
+          for (const m of msgRes.data as Array<Record<string, unknown>>) {
+            const cId = Number(m.conversation_id);
+            const existing = msgStats.get(cId);
+            if (!existing) {
+              const rawSender = String(m.sender_type || 'system');
+              const sender: SupportMessageSenderType =
+                rawSender === 'user' || rawSender === 'ai' || rawSender === 'admin'
+                  ? rawSender
+                  : 'system';
+              msgStats.set(cId, {
+                last_message_preview: String(m.content || '').slice(0, 180),
+                last_message_sender: sender,
+                message_count: 1,
+              });
+            } else {
+              existing.message_count += 1;
+            }
+          }
+        }
+      }
+
+      const priority: Record<SupportConversationMode, number> = {
+        waiting_admin: 0,
+        human: 1,
+        ai: 2,
+        closed: 3,
+      };
+
+      return rows
+        .map((row) => {
+          const uid = toUuidOrNull(row.user_id as EntityId | null | undefined);
+          const convId = Number(row.id);
+          const stats = msgStats.get(convId) ?? { message_count: 0 };
+          return formatSupportConversationRowSupabase(
+            row,
+            uid ? usersMap.get(uid) : undefined,
+            stats
+          );
+        })
+        .sort((a, b) => {
+          const pDiff = priority[a.mode] - priority[b.mode];
+          if (pDiff !== 0) return pDiff;
+          const timeDiff =
+            new Date(b.last_message_at).getTime() - new Date(a.last_message_at).getTime();
+          if (timeDiff !== 0) return timeDiff;
+          return b.id - a.id;
+        });
+    },
+
+    async getAdminSupportOverview(): Promise<SupportOverviewStats> {
+      const supabase = client();
+      const emptyStats: SupportOverviewStats = {
+        waitingCount: 0,
+        humanCount: 0,
+        aiCount: 0,
+        closedCount: 0,
+        unreadTotal: 0,
+      };
+
+      const [waitingRes, humanRes, aiRes, closedRes, unreadRes] = await Promise.all([
+        supabase
+          .from('support_conversations')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'open')
+          .eq('mode', 'waiting_admin'),
+        supabase
+          .from('support_conversations')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'open')
+          .eq('mode', 'human'),
+        supabase
+          .from('support_conversations')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'open')
+          .eq('mode', 'ai'),
+        supabase
+          .from('support_conversations')
+          .select('id', { count: 'exact', head: true })
+          .or('status.eq.closed,mode.eq.closed'),
+        supabase
+          .from('support_conversations')
+          .select('unread_for_admin')
+          .eq('status', 'open'),
+      ]);
+
+      const errors = [
+        waitingRes.error,
+        humanRes.error,
+        aiRes.error,
+        closedRes.error,
+        unreadRes.error,
+      ].filter(Boolean);
+
+      if (errors.length > 0) {
+        if (errors.some((e) => isSchemaNotMigratedError(e))) {
+          return emptyStats;
+        }
+        throw new Error(formatPgError(errors[0]!, 'getAdminSupportOverview'));
+      }
+
+      const unreadTotal = (unreadRes.data || []).reduce(
+        (sum, row) => sum + Number((row as Record<string, unknown>).unread_for_admin || 0),
+        0
+      );
+
+      return {
+        waitingCount: Number(waitingRes.count || 0),
+        humanCount: Number(humanRes.count || 0),
+        aiCount: Number(aiRes.count || 0),
+        closedCount: Number(closedRes.count || 0),
+        unreadTotal,
+      };
     },
   };
 }

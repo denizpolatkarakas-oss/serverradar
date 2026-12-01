@@ -365,6 +365,48 @@ export function initializeDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_disc_cand_status ON discovery_candidates(status, confidence_score DESC);
     CREATE INDEX IF NOT EXISTS idx_disc_cand_norm ON discovery_candidates(normalized_name);
     CREATE INDEX IF NOT EXISTS idx_disc_cand_domain ON discovery_candidates(canonical_domain);
+
+    CREATE TABLE IF NOT EXISTS support_conversations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      public_uuid TEXT NOT NULL UNIQUE,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      guest_token_hash TEXT,
+      visitor_name TEXT NOT NULL DEFAULT 'Ziyaretçi',
+      visitor_email TEXT,
+      visitor_hash TEXT NOT NULL DEFAULT '',
+      mode TEXT NOT NULL DEFAULT 'ai' CHECK (mode IN ('ai', 'waiting_admin', 'human', 'closed')),
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+      assigned_admin_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      handoff_reason TEXT,
+      ai_summary TEXT,
+      unread_for_admin INTEGER NOT NULL DEFAULT 0 CHECK (unread_for_admin >= 0),
+      unread_for_user INTEGER NOT NULL DEFAULT 0 CHECK (unread_for_user >= 0),
+      last_message_at TEXT NOT NULL DEFAULT (datetime('now')),
+      closed_at TEXT,
+      closed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS support_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER NOT NULL REFERENCES support_conversations(id) ON DELETE CASCADE,
+      sender_type TEXT NOT NULL CHECK (sender_type IN ('user', 'ai', 'admin', 'system')),
+      sender_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      sender_label TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      metadata TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_support_conv_status_mode_last
+      ON support_conversations(status, mode, last_message_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_support_conv_user_open
+      ON support_conversations(user_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_support_conv_guest_open
+      ON support_conversations(guest_token_hash, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_support_msg_conv_id
+      ON support_messages(conversation_id, id ASC);
   `);
 
   migrateSqliteDiscoveryV2Columns();
