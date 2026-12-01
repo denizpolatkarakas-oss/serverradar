@@ -10,8 +10,6 @@ import {
 import {
   SupportAiError,
   generateSupportAiReply,
-  isGeminiConfigured,
-  summarizeSupportConversationForAdmin,
   type SupportAiHistoryTurn,
 } from './support-ai.ts';
 import type {
@@ -39,8 +37,7 @@ const SESSION_RATE_MAX = 6;
 const MESSAGE_RATE_WINDOW_MS = 60 * 1000;
 const MESSAGE_RATE_MAX = 12;
 
-const WELCOME_AI_MESSAGE =
-  'Merhaba! Ben ServerRadar Yapay Zekâ Destek Asistanıyım. Sunucu ekleme, reklam paketleri, Havale/EFT ödeme bildirimi veya üyelik işlemleri hakkında size yardımcı olabilirim. İsterseniz sizi canlı destek ekibimize de aktarabilirim.';
+const WELCOME_AI_MESSAGE = 'Merhaba, hoş geldiniz! Size nasıl yardımcı olabilirim?';
 
 function sanitizeConversationForUser(conv: SupportConversationRecord) {
   return {
@@ -86,6 +83,13 @@ function sanitizeConversationForAdmin(conv: SupportConversationRecord) {
 }
 
 function sanitizeMessage(msg: SupportMessageRecord) {
+  const suggestHandoff =
+    msg.sender_type === 'ai' && Boolean(msg.metadata && msg.metadata.should_handoff === true);
+  const handoffReason =
+    suggestHandoff && typeof msg.metadata?.handoff_reason === 'string'
+      ? msg.metadata.handoff_reason
+      : undefined;
+
   return {
     id: msg.id,
     conversation_id: msg.conversation_id,
@@ -93,6 +97,8 @@ function sanitizeMessage(msg: SupportMessageRecord) {
     sender_label: msg.sender_label,
     content: msg.content,
     created_at: msg.created_at,
+    ...(suggestHandoff ? { suggest_handoff: true } : {}),
+    ...(handoffReason ? { handoff_reason: handoffReason } : {}),
   };
 }
 
@@ -494,47 +500,13 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
         metadata: {
           model: aiResult.model,
           should_handoff: aiResult.data.should_handoff,
+          ...(aiResult.data.should_handoff && aiResult.data.handoff_reason
+            ? { handoff_reason: aiResult.data.handoff_reason }
+            : {}),
         },
       });
 
       let finalConv = savedAiTurn.conversation;
-      let systemMessage: SupportMessageRecord | null = null;
-
-      if (aiResult.data.should_handoff) {
-        const handoffReason =
-          aiResult.data.handoff_reason || 'Yapay zekâ canlı desteğe aktarım önerdi.';
-        const fullHistory = [...historyBefore, savedUserTurn.message, savedAiTurn.message];
-
-        let aiSummary = buildFallbackSummary(fullHistory, handoffReason);
-        try {
-          aiSummary = await summarizeSupportConversationForAdmin({
-            history: toAiHistoryTurns(fullHistory),
-            handoffReason,
-            apiKey: runtime.geminiApiKey,
-          });
-        } catch {
-          // Fallback summary already prepared; do not block handoff
-        }
-
-        const updatedConv = await store.updateSupportConversation(conv.id, {
-          mode: 'waiting_admin',
-          handoffReason,
-          aiSummary,
-        });
-        if (updatedConv) finalConv = updatedConv;
-
-        const sysAdded = await store.addSupportMessage({
-          conversationId: conv.id,
-          senderType: 'system',
-          senderLabel: 'Sistem',
-          content:
-            'Görüşmeniz canlı destek ekibine aktarıldı. Bir yönetici en kısa sürede sohbete katılacaktır.',
-          metadata: { handoff: true, reason: handoffReason },
-        });
-        finalConv = sysAdded.conversation;
-        systemMessage = sysAdded.message;
-      }
-
       await store.markSupportConversationRead(conv.id, 'user');
       finalConv = { ...finalConv, unread_for_user: 0 };
 
@@ -543,7 +515,12 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
           conversation: sanitizeConversationForUser(finalConv),
           userMessage: sanitizeMessage(savedUserTurn.message),
           aiMessage: sanitizeMessage(savedAiTurn.message),
-          ...(systemMessage ? { systemMessage: sanitizeMessage(systemMessage) } : {}),
+          handoffOffer: aiResult.data.should_handoff
+            ? {
+                suggested: true,
+                reason: aiResult.data.handoff_reason,
+              }
+            : { suggested: false, reason: '' },
         },
         201
       );
@@ -556,7 +533,7 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
             conversation: sanitizeConversationForUser(savedUserTurn.conversation),
             userMessage: sanitizeMessage(savedUserTurn.message),
           },
-          err.statusCode as 400 | 429 | 502 | 503
+          err.statusCode as 400 | 429 | 502 | 503 | 504
         );
       }
       throw err;
@@ -565,7 +542,6 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
 
   app.post('/api/support/sessions/:uuid/handoff', deps.requireStore, async (c) => {
     const store = deps.getStore(c);
-    const runtime = c.get('runtime');
     const uuid = String(c.req.param('uuid') || '').trim();
 
     if (!uuid || uuid.length > 64) {
@@ -607,20 +583,8 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
         .trim()
         .slice(0, MAX_HANDOFF_REASON_LENGTH) || 'Kullanıcı canlı desteğe bağlanmak istedi.';
 
-    const history = await store.listSupportMessages(conv.id, { limit: 100 });
-    let aiSummary = buildFallbackSummary(history, reason);
-
-    if (isGeminiConfigured(runtime.geminiApiKey)) {
-      try {
-        aiSummary = await summarizeSupportConversationForAdmin({
-          history: toAiHistoryTurns(history),
-          handoffReason: reason,
-          apiKey: runtime.geminiApiKey,
-        });
-      } catch {
-        // Keep deterministic fallback summary if Gemini call fails
-      }
-    }
+    const history = await store.listSupportMessages(conv.id, { limit: 30 });
+    const aiSummary = buildFallbackSummary(history, reason);
 
     await store.updateSupportConversation(conv.id, {
       mode: 'waiting_admin',

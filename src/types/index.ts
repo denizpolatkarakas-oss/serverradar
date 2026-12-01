@@ -512,6 +512,8 @@ export interface SupportMessageView {
   sender_label: string;
   content: string;
   created_at: string;
+  suggest_handoff?: boolean;
+  handoff_reason?: string;
 }
 
 export interface SupportAdminConversationView extends SupportConversationView {

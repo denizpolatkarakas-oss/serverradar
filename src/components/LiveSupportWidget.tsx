@@ -93,9 +93,16 @@ function writeStoredOpenState(open: boolean): void {
   }
 }
 
-async function supportFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  if (!headers.has('Content-Type') && options.body) {
+const REQUEST_TIMEOUT_MS = 12000;
+const AI_MESSAGE_TIMEOUT_MS = 22000;
+
+async function supportFetch<T>(
+  url: string,
+  options: RequestInit & { timeoutMs?: number } = {}
+): Promise<T> {
+  const { timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!headers.has('Content-Type') && fetchOptions.body) {
     headers.set('Content-Type', 'application/json');
   }
   const authToken = getAuthToken();
@@ -107,11 +114,28 @@ async function supportFetch<T>(url: string, options: RequestInit = {}): Promise<
     headers.set('X-Support-Guest-Token', guestToken);
   }
 
-  const res = await fetch(url, {
-    ...options,
-    headers,
-    cache: 'no-store',
-  });
+  const controller = new AbortController();
+  const timerId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...fetchOptions,
+      headers,
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new SupportClientError(
+        'Bağlantı zaman aşımına uğradı. Lütfen tekrar deneyin.',
+        504
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timerId);
+  }
 
   const data = (await res.json().catch(() => ({}))) as SupportClientErrorPayload & T;
   if (!res.ok) {
@@ -169,6 +193,7 @@ export function LiveSupportWidget() {
   const [isBootstrapping, setIsBootstrapping] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isActionBusy, setIsActionBusy] = useState(false);
+  const [dismissedHandoffMsgId, setDismissedHandoffMsgId] = useState<number | null>(null);
   const [errorState, setErrorState] = useState<{
     message: string;
     canRetrySend: boolean;
@@ -197,6 +222,7 @@ export function LiveSupportWidget() {
       setMessages([]);
       setPendingUserText(null);
       setFailedDraft(null);
+      setDismissedHandoffMsgId(null);
       setErrorState(null);
     }
     prevUserIdRef.current = currentId;
@@ -217,6 +243,9 @@ export function LiveSupportWidget() {
   const loadOrCreateSession = useCallback(async (forceCreateNew = false) => {
     setIsBootstrapping(true);
     setErrorState(null);
+    if (forceCreateNew) {
+      setDismissedHandoffMsgId(null);
+    }
     try {
       if (!forceCreateNew) {
         const current = await supportFetch<{
@@ -280,7 +309,9 @@ export function LiveSupportWidget() {
       const res = await supportFetch<{
         conversation: SupportConversationView | null;
         messages: SupportMessageView[];
-      }>(`/api/support/sessions/current?${params.toString()}`);
+      }>(`/api/support/sessions/current?${params.toString()}`, {
+        timeoutMs: 8000,
+      });
 
       if (res.conversation) {
         setConversation(res.conversation);
@@ -358,6 +389,7 @@ export function LiveSupportWidget() {
       }>(`/api/support/sessions/${encodeURIComponent(conversation.public_uuid)}/messages`, {
         method: 'POST',
         body: JSON.stringify({ content: clean }),
+        timeoutMs: AI_MESSAGE_TIMEOUT_MS,
       });
 
       setPendingUserText(null);
@@ -419,17 +451,19 @@ export function LiveSupportWidget() {
     }
   };
 
-  const handleRequestHandoff = async () => {
+  const handleRequestHandoff = async (customReason?: string) => {
     if (!conversation || conversation.status === 'closed' || isActionBusy) return;
     setIsActionBusy(true);
     setErrorState(null);
+    const reasonText =
+      customReason?.trim() || 'Kullanıcı canlı desteğe bağlanmayı onayladı.';
     try {
       const res = await supportFetch<{
         conversation: SupportConversationView;
         systemMessage?: SupportMessageView;
       }>(`/api/support/sessions/${encodeURIComponent(conversation.public_uuid)}/handoff`, {
         method: 'POST',
-        body: JSON.stringify({ reason: 'Kullanıcı canlı desteğe bağlanmak istedi.' }),
+        body: JSON.stringify({ reason: reasonText }),
       });
       setConversation(res.conversation);
       if (res.systemMessage) {
@@ -528,18 +562,19 @@ export function LiveSupportWidget() {
           <Bot className="w-4 h-4 text-[#D4AF37] shrink-0" />
           <span className="truncate font-medium">Yapay zekâ asistanı aktif</span>
         </div>
-        <button
-          type="button"
-          onClick={() => void handleRequestHandoff()}
-          disabled={isActionBusy || isSending}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[32px] rounded-lg border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#E8C966] hover:bg-[#D4AF37]/20 disabled:opacity-50 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-        >
-          <Headset className="w-3.5 h-3.5" />
-          <span>Canlı Desteğe Bağlan</span>
-        </button>
       </div>
     );
   };
+
+  const latestMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+  const activeHandoffOffer =
+    !isClosed &&
+    mode === 'ai' &&
+    latestMessage?.sender_type === 'ai' &&
+    latestMessage.suggest_handoff === true &&
+    dismissedHandoffMsgId !== latestMessage.id
+      ? latestMessage
+      : null;
 
   return (
     <>
@@ -701,6 +736,42 @@ export function LiveSupportWidget() {
                 <div className="rounded-xl px-3.5 py-2.5 bg-[#141824] border border-white/10 text-xs text-[#C2BCB0] flex items-center gap-2">
                   <Loader2 className="w-3.5 h-3.5 text-[#D4AF37] animate-spin shrink-0" />
                   <span>Yanıt hazırlanıyor...</span>
+                </div>
+              </div>
+            )}
+
+            {/* Conditional AI-Offered Handoff Confirmation */}
+            {activeHandoffOffer && !isSending && (
+              <div className="rounded-xl border border-[#D4AF37]/30 bg-[#141824] p-3 space-y-2.5">
+                <div className="flex items-start gap-2 text-xs text-[#E8E6E1] leading-relaxed">
+                  <Headset className="w-4 h-4 text-[#D4AF37] shrink-0 mt-0.5" />
+                  <span>
+                    Dilerseniz görüşmeyi canlı destek ekibimize aktarabilirim. Yöneticiye
+                    bağlanmak ister misiniz?
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleRequestHandoff(activeHandoffOffer.handoff_reason)}
+                    disabled={isActionBusy}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-[#D4AF37] hover:bg-[#E8C966] text-[#08090D] disabled:opacity-50 text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    {isActionBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Headset className="w-3.5 h-3.5" />
+                    )}
+                    <span>Canlı Desteğe Bağlan</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDismissedHandoffMsgId(activeHandoffOffer.id)}
+                    disabled={isActionBusy}
+                    className="px-3 py-1.5 min-h-[34px] rounded-lg border border-white/10 text-xs text-[#B8B2A6] hover:text-white hover:border-white/25 cursor-pointer transition-colors"
+                  >
+                    AI ile Devam Et
+                  </button>
                 </div>
               </div>
             )}
