@@ -12,7 +12,7 @@ export function Navbar() {
     { label: 'Ana Sayfa', href: '/' },
     { label: 'Sunucular', href: '/sunucular' },
     { label: 'Açılış Takvimi', href: '/sunucular?status=upcoming&sort=opening_soon' },
-    { label: 'Reklam', href: '/reklam' },
+    { label: 'Reklam Ver', href: '/reklam' },
     { label: 'Sunucu Ekle', href: user ? '/panel?tab=submit' : '/giris' },
   ];
 

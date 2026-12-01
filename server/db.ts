@@ -411,6 +411,7 @@ export function initializeDatabase(): void {
 
   migrateSqliteDiscoveryV2Columns();
   migrateSqliteAdsV2Schema();
+  migrateSqliteAdOrdersSchema();
   seedInitialData();
 }
 
@@ -524,6 +525,84 @@ function migrateSqliteAdsV2Schema(): void {
   `);
 }
 
+function migrateSqliteAdOrdersSchema(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ad_products (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_key TEXT NOT NULL UNIQUE CHECK (product_key IN ('wide_package', 'popup_ad', 'slider_ad')),
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      price_tl REAL NOT NULL DEFAULT 0 CHECK (price_tl >= 0),
+      duration_days INTEGER NOT NULL DEFAULT 7 CHECK (duration_days = 7),
+      slot_keys TEXT NOT NULL DEFAULT '[]',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS ad_orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_code TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES ad_products(id) ON DELETE RESTRICT,
+      product_key TEXT NOT NULL CHECK (product_key IN ('wide_package', 'popup_ad', 'slider_ad')),
+      product_name_snapshot TEXT NOT NULL,
+      allocated_slots TEXT NOT NULL DEFAULT '[]',
+      server_name TEXT NOT NULL,
+      contact_name TEXT NOT NULL,
+      contact_info TEXT NOT NULL,
+      ad_title TEXT NOT NULL,
+      ad_description TEXT NOT NULL DEFAULT '',
+      image_url TEXT NOT NULL,
+      image_asset_id INTEGER REFERENCES ad_media_assets(id) ON DELETE SET NULL,
+      target_url TEXT NOT NULL,
+      price_tl REAL NOT NULL CHECK (price_tl >= 0),
+      duration_days INTEGER NOT NULL DEFAULT 7 CHECK (duration_days = 7),
+      payment_method TEXT NOT NULL DEFAULT 'bank_transfer' CHECK (payment_method IN ('bank_transfer', 'eft')),
+      sender_name TEXT NOT NULL DEFAULT '',
+      payment_status TEXT NOT NULL DEFAULT 'pending' CHECK (payment_status IN ('pending', 'paid', 'failed', 'rejected', 'cancelled')),
+      order_status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (order_status IN ('pending_payment', 'awaiting_approval', 'active', 'paused', 'rejected', 'cancelled', 'expired')),
+      reservation_expires_at TEXT,
+      starts_at TEXT,
+      ends_at TEXT,
+      admin_note TEXT,
+      rejection_reason TEXT,
+      payment_verified_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      payment_verified_at TEXT,
+      approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      approved_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ad_orders_user ON ad_orders(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ad_orders_status ON ad_orders(order_status, payment_status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS ad_slot_reservations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL REFERENCES ad_orders(id) ON DELETE CASCADE,
+      slot_key TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved', 'active', 'released', 'expired')),
+      expires_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ad_slot_reservations_unique_busy
+      ON ad_slot_reservations(slot_key)
+      WHERE status IN ('reserved', 'active');
+
+    CREATE INDEX IF NOT EXISTS idx_ad_slot_reservations_order
+      ON ad_slot_reservations(order_id);
+  `);
+
+  const placeCols = db.prepare('PRAGMA table_info(ad_placements)').all() as Array<{ name: string }>;
+  const placeSet = new Set(placeCols.map((c) => c.name));
+  if (!placeSet.has('order_id')) {
+    db.exec('ALTER TABLE ad_placements ADD COLUMN order_id INTEGER REFERENCES ad_orders(id) ON DELETE SET NULL;');
+  }
+}
+
 function seedInitialData(): void {
   const catCount = (db.prepare('SELECT COUNT(*) as c FROM categories').get() as { c: number }).c;
   if (catCount === 0) {
@@ -625,6 +704,40 @@ function seedInitialData(): void {
   `);
   for (const [slotKey, name, deviceType] of placementSlots) {
     insPlace.run(slotKey, name, deviceType);
+  }
+
+  const insProduct = db.prepare(`
+    INSERT OR IGNORE INTO ad_products (product_key, name, description, price_tl, duration_days, slot_keys, is_active, sort_order)
+    VALUES (?, ?, ?, ?, 7, ?, 1, ?)
+  `);
+  const defaultAdProducts: Array<[string, string, string, number, string, number]> = [
+    [
+      'wide_package',
+      'Geniş Reklam Alanı Paketi (Sol + Sağ + Üst)',
+      'Masaüstü sol ve sağ dikey alanlar ile üst yatay banner alanında aynı anda görünüm sağlayan tam kapsamlı reklam paketi.',
+      3500,
+      JSON.stringify(['desktop_left', 'desktop_right', 'desktop_top']),
+      1,
+    ],
+    [
+      'popup_ad',
+      'Giriş Pop-up Reklamı',
+      'Ziyaretçiler siteye giriş yaptığında açılan büyük pop-up pencerede sunucunuzu öne çıkarın.',
+      1500,
+      JSON.stringify(['desktop_popup']),
+      2,
+    ],
+    [
+      'slider_ad',
+      'Orta Alan – Ana Sayfa Slider Reklamı',
+      'ServerRadar ana sayfasının orta bölümünde bulunan, otomatik kayan görselli reklam alanında sunucunuzu tanıtın.',
+      2000,
+      JSON.stringify(['home_slider_1', 'home_slider_2', 'home_slider_3', 'home_slider_4', 'home_slider_5']),
+      3,
+    ],
+  ];
+  for (const row of defaultAdProducts) {
+    insProduct.run(row[0], row[1], row[2], row[3], row[4], row[5]);
   }
 
   const srvCount = (db.prepare('SELECT COUNT(*) as c FROM servers').get() as { c: number }).c;

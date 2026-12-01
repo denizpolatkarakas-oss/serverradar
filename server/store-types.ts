@@ -67,6 +67,99 @@ export type AdPlacementSlotKey =
   | 'home_slider_4'
   | 'home_slider_5';
 
+export type AdProductKey = 'wide_package' | 'popup_ad' | 'slider_ad';
+
+export type AdOrderPaymentStatus = 'pending' | 'paid' | 'failed' | 'rejected' | 'cancelled';
+
+export type AdOrderStatus =
+  | 'pending_payment'
+  | 'awaiting_approval'
+  | 'active'
+  | 'paused'
+  | 'rejected'
+  | 'cancelled'
+  | 'expired';
+
+export interface PublicAdProductRecord {
+  id: number;
+  product_key: AdProductKey;
+  name: string;
+  description: string;
+  price_tl: number;
+  duration_days: number;
+  is_active: boolean;
+  is_available: boolean;
+  availability_status: 'Müsait' | 'Müsait Değil';
+  sort_order: number;
+}
+
+export interface AdminAdProductRecord extends PublicAdProductRecord {
+  slot_keys: AdPlacementSlotKey[];
+  updated_at: string;
+}
+
+export interface UserAdOrderRecord {
+  id: number;
+  order_code: string;
+  user_id: EntityId;
+  product_id: number;
+  product_key: AdProductKey;
+  product_name_snapshot: string;
+  server_name: string;
+  contact_name: string;
+  contact_info: string;
+  ad_title: string;
+  ad_description: string;
+  image_url: string;
+  image_asset_id: number | null;
+  target_url: string;
+  price_tl: number;
+  duration_days: number;
+  payment_method: 'bank_transfer' | 'eft';
+  sender_name: string;
+  payment_status: AdOrderPaymentStatus;
+  order_status: AdOrderStatus;
+  reservation_expires_at: string | null;
+  starts_at: string | null;
+  ends_at: string | null;
+  admin_note: string | null;
+  rejection_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminAdOrderRecord extends UserAdOrderRecord {
+  allocated_slots: AdPlacementSlotKey[];
+  payment_verified_by: EntityId | null;
+  payment_verified_at: string | null;
+  approved_by: EntityId | null;
+  approved_at: string | null;
+  user_username?: string;
+  user_email?: string;
+}
+
+export interface CreateAdOrderInput {
+  product_key: AdProductKey;
+  server_name: string;
+  contact_name: string;
+  contact_info: string;
+  ad_title: string;
+  ad_description: string;
+  image_url: string;
+  image_asset_id: number | null;
+  target_url: string;
+  payment_method: 'bank_transfer' | 'eft';
+  sender_name: string;
+}
+
+export type AdminAdOrderReviewAction =
+  | 'confirm_payment'
+  | 'approve_and_activate'
+  | 'pause'
+  | 'reject'
+  | 'cancel'
+  | 'fail_payment';
+
 export interface AdPlacementRecord {
   id: number;
   slot_key: AdPlacementSlotKey;
@@ -74,6 +167,7 @@ export interface AdPlacementRecord {
   device_type: 'desktop' | 'mobile';
   is_active: boolean;
   campaign_id: number | null;
+  order_id?: number | null;
   title: string;
   subtitle: string;
   image_url: string;
@@ -89,6 +183,15 @@ export interface AdPlacementRecord {
   campaign_subtitle?: string;
   campaign_image?: string;
   campaign_target_url?: string;
+  // Enriched fields if linked to a customer ad order / reservation (admin only)
+  order_code?: string;
+  order_server_name?: string;
+  order_username?: string;
+  order_contact_info?: string;
+  order_status?: AdOrderStatus;
+  order_payment_status?: AdOrderPaymentStatus;
+  reservation_status?: 'reserved' | 'active';
+  reservation_expires_at?: string | null;
 }
 
 export interface AdMediaAssetRecord {
@@ -280,6 +383,32 @@ export interface DataStore {
     }
   ): Promise<BankSettingsRecord>;
 
+  // Ad Products & Orders
+  listPublicAdProducts(): Promise<PublicAdProductRecord[]>;
+  listAdminAdProducts(): Promise<AdminAdProductRecord[]>;
+  updateAdminAdProduct(
+    keyOrId: EntityId,
+    input: Partial<{
+      name: string;
+      description: string;
+      price_tl: number;
+      is_active: boolean;
+    }>
+  ): Promise<AdminAdProductRecord | null>;
+  createUserAdOrder(
+    userId: EntityId,
+    input: CreateAdOrderInput
+  ): Promise<{ ok: true; order: UserAdOrderRecord } | { ok: false; code: 'NOT_FOUND' | 'INACTIVE' | 'CONFLICT'; error: string }>;
+  listUserAdOrders(userId: EntityId): Promise<UserAdOrderRecord[]>;
+  cancelUserAdOrder(userId: EntityId, orderId: EntityId): Promise<boolean>;
+  listAdminAdOrders(): Promise<AdminAdOrderRecord[]>;
+  reviewAdminAdOrder(
+    orderId: EntityId,
+    adminId: EntityId,
+    action: AdminAdOrderReviewAction,
+    opts?: { reason?: string | null; admin_note?: string | null; confirm_payment?: boolean }
+  ): Promise<{ ok: true; order: AdminAdOrderRecord } | { ok: false; code: 'NOT_FOUND' | 'PAYMENT_REQUIRED' | 'CONFLICT' | 'INVALID'; error: string }>;
+
   // Ad Placements & Expiration
   expireEndedAds(): Promise<{ expiredCampaigns: number; expiredPlacements: number }>;
   listPublicPlacements(deviceType?: 'desktop' | 'mobile' | 'all'): Promise<AdPlacementRecord[]>;
@@ -289,6 +418,7 @@ export interface DataStore {
     input: Partial<{
       is_active: boolean;
       campaign_id: number | null;
+      order_id: number | null;
       title: string;
       subtitle: string;
       image_url: string;

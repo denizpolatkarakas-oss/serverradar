@@ -10,13 +10,19 @@ import { db } from './db.ts';
 import { isSafeStorageKey } from './storage-shared.ts';
 import type {
   AdMediaAssetRecord,
+  AdOrderPaymentStatus,
+  AdOrderStatus,
   AdPlacementRecord,
   AdPlacementSlotKey,
+  AdProductKey,
+  AdminAdOrderRecord,
+  AdminAdProductRecord,
   AuthUserRecord,
   AuthUserWithHash,
   BankSettingsRecord,
   DataStore,
   EntityId,
+  PublicAdProductRecord,
   ServerSubmissionInput,
   SupportConversationMode,
   SupportConversationRecord,
@@ -24,10 +30,20 @@ import type {
   SupportMessageRecord,
   SupportMessageSenderType,
   SupportOverviewStats,
+  UserAdOrderRecord,
 } from './store-types.ts';
 import { isSupabaseConfigured } from './supabase.ts';
 
 const FIXED_AD_DURATION_DAYS = 7;
+const WIDE_PACKAGE_SLOTS: AdPlacementSlotKey[] = ['desktop_left', 'desktop_right', 'desktop_top'];
+const POPUP_AD_SLOTS: AdPlacementSlotKey[] = ['desktop_popup'];
+const SLIDER_AD_SLOTS: AdPlacementSlotKey[] = [
+  'home_slider_1',
+  'home_slider_2',
+  'home_slider_3',
+  'home_slider_4',
+  'home_slider_5',
+];
 
 function getIsoWeekKey(date: Date): string {
   return getIstanbulIsoWeekKey(date);
@@ -48,12 +64,47 @@ function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: 
   const placeRes = db
     .prepare(
       `UPDATE ad_placements
-       SET status = 'expired', is_active = 0, updated_at = ?
+       SET status = 'expired', is_active = 0, order_id = NULL, updated_at = ?
        WHERE (is_active = 1 OR status = 'active')
          AND ends_at IS NOT NULL
          AND datetime(ends_at) <= datetime(?)`
     )
     .run(nowIso, nowIso);
+
+  // Expire active 7-day ad_orders whose broadcast window ended
+  db.prepare(
+    `UPDATE ad_orders
+     SET order_status = 'expired', updated_at = ?
+     WHERE order_status = 'active'
+       AND ends_at IS NOT NULL
+       AND datetime(ends_at) <= datetime(?)`
+  ).run(nowIso, nowIso);
+
+  // Expire unpaid reservation holds older than 24h
+  db.prepare(
+    `UPDATE ad_orders
+     SET order_status = 'expired',
+         payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+         rejection_reason = COALESCE(rejection_reason, '24 saat içinde ödeme doğrulaması tamamlanmadığı için rezervasyon süresi doldu.'),
+         updated_at = ?
+     WHERE payment_status = 'pending'
+       AND order_status IN ('pending_payment', 'awaiting_approval')
+       AND reservation_expires_at IS NOT NULL
+       AND datetime(reservation_expires_at) <= datetime(?)`
+  ).run(nowIso, nowIso);
+
+  // Release/expire slot reservations whose window elapsed or whose order is no longer reserving/active
+  db.prepare(
+    `UPDATE ad_slot_reservations
+     SET status = 'expired', updated_at = ?
+     WHERE status IN ('reserved', 'active')
+       AND (
+         (expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?))
+         OR order_id IN (
+           SELECT id FROM ad_orders WHERE order_status IN ('expired', 'rejected', 'cancelled')
+         )
+       )`
+  ).run(nowIso, nowIso);
 
   return {
     expiredCampaigns: Number(campRes.changes || 0),
@@ -61,7 +112,132 @@ function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: 
   };
 }
 
+function getSqliteOccupiedSlotKeys(): Set<string> {
+  expireEndedSqliteAds();
+  const nowIso = new Date().toISOString();
+  const occupied = new Set<string>();
+
+  const activePlacements = db
+    .prepare(
+      `SELECT slot_key FROM ad_placements
+       WHERE is_active = 1
+         AND status = 'active'
+         AND (ends_at IS NULL OR datetime(ends_at) > datetime(?))`
+    )
+    .all(nowIso) as Array<{ slot_key: string }>;
+  for (const row of activePlacements) {
+    occupied.add(String(row.slot_key));
+  }
+
+  const activeReservations = db
+    .prepare(
+      `SELECT slot_key FROM ad_slot_reservations
+       WHERE status IN ('reserved', 'active')
+         AND (expires_at IS NULL OR datetime(expires_at) > datetime(?))`
+    )
+    .all(nowIso) as Array<{ slot_key: string }>;
+  for (const row of activeReservations) {
+    occupied.add(String(row.slot_key));
+  }
+
+  return occupied;
+}
+
+function computeProductAvailability(productKey: AdProductKey, occupied: Set<string>): boolean {
+  if (productKey === 'wide_package') {
+    return WIDE_PACKAGE_SLOTS.every((slot) => !occupied.has(slot));
+  }
+  if (productKey === 'popup_ad') {
+    return POPUP_AD_SLOTS.every((slot) => !occupied.has(slot));
+  }
+  return SLIDER_AD_SLOTS.some((slot) => !occupied.has(slot));
+}
+
+function formatAdProductPublicSqlite(
+  row: Record<string, unknown>,
+  occupied: Set<string>
+): PublicAdProductRecord {
+  const productKey = String(row.product_key) as AdProductKey;
+  const isActive = Boolean(row.is_active);
+  const isAvailable = isActive && computeProductAvailability(productKey, occupied);
+  return {
+    id: Number(row.id),
+    product_key: productKey,
+    name: String(row.name || ''),
+    description: String(row.description || ''),
+    price_tl: Number(row.price_tl || 0),
+    duration_days: FIXED_AD_DURATION_DAYS,
+    is_active: isActive,
+    is_available: isAvailable,
+    availability_status: isAvailable ? 'Müsait' : 'Müsait Değil',
+    sort_order: Number(row.sort_order || 0),
+  };
+}
+
+function formatAdProductAdminSqlite(
+  row: Record<string, unknown>,
+  occupied: Set<string>
+): AdminAdProductRecord {
+  const pub = formatAdProductPublicSqlite(row, occupied);
+  return {
+    ...pub,
+    slot_keys: parseJsonSafe<AdPlacementSlotKey[]>(row.slot_keys, []),
+    updated_at: String(row.updated_at || ''),
+  };
+}
+
+function formatUserAdOrderSqlite(row: Record<string, unknown>): UserAdOrderRecord {
+  return {
+    id: Number(row.id),
+    order_code: String(row.order_code || ''),
+    user_id: Number(row.user_id),
+    product_id: Number(row.product_id),
+    product_key: String(row.product_key) as AdProductKey,
+    product_name_snapshot: String(row.product_name_snapshot || ''),
+    server_name: String(row.server_name || ''),
+    contact_name: String(row.contact_name || ''),
+    contact_info: String(row.contact_info || ''),
+    ad_title: String(row.ad_title || ''),
+    ad_description: String(row.ad_description || ''),
+    image_url: String(row.image_url || ''),
+    image_asset_id: row.image_asset_id != null ? Number(row.image_asset_id) : null,
+    target_url: String(row.target_url || ''),
+    price_tl: Number(row.price_tl || 0),
+    duration_days: FIXED_AD_DURATION_DAYS,
+    payment_method: row.payment_method === 'eft' ? 'eft' : 'bank_transfer',
+    sender_name: String(row.sender_name || ''),
+    payment_status: String(row.payment_status || 'pending') as AdOrderPaymentStatus,
+    order_status: String(row.order_status || 'pending_payment') as AdOrderStatus,
+    reservation_expires_at: row.reservation_expires_at ? String(row.reservation_expires_at) : null,
+    starts_at: row.starts_at ? String(row.starts_at) : null,
+    ends_at: row.ends_at ? String(row.ends_at) : null,
+    admin_note: row.admin_note ? String(row.admin_note) : null,
+    rejection_reason: row.rejection_reason ? String(row.rejection_reason) : null,
+    created_at: String(row.created_at || ''),
+    updated_at: String(row.updated_at || ''),
+  };
+}
+
+function formatAdminAdOrderSqlite(row: Record<string, unknown>): AdminAdOrderRecord {
+  return {
+    ...formatUserAdOrderSqlite(row),
+    allocated_slots: parseJsonSafe<AdPlacementSlotKey[]>(row.allocated_slots, []),
+    payment_verified_by: row.payment_verified_by != null ? Number(row.payment_verified_by) : null,
+    payment_verified_at: row.payment_verified_at ? String(row.payment_verified_at) : null,
+    approved_by: row.approved_by != null ? Number(row.approved_by) : null,
+    approved_at: row.approved_at ? String(row.approved_at) : null,
+    user_username: row.user_username ? String(row.user_username) : undefined,
+    user_email: row.user_email ? String(row.user_email) : undefined,
+  };
+}
+
 function formatPlacementRowSqlite(row: Record<string, unknown>): AdPlacementRecord {
+  const effectiveOrderId =
+    row.order_id != null
+      ? Number(row.order_id)
+      : row.res_order_id != null
+        ? Number(row.res_order_id)
+        : null;
   return {
     id: Number(row.id),
     slot_key: String(row.slot_key) as AdPlacementSlotKey,
@@ -69,6 +245,7 @@ function formatPlacementRowSqlite(row: Record<string, unknown>): AdPlacementReco
     device_type: row.device_type === 'mobile' ? 'mobile' : 'desktop',
     is_active: Boolean(row.is_active),
     campaign_id: row.campaign_id != null ? Number(row.campaign_id) : null,
+    order_id: effectiveOrderId,
     title: String(row.title || ''),
     subtitle: String(row.subtitle || ''),
     image_url: String(row.image_url || ''),
@@ -85,6 +262,19 @@ function formatPlacementRowSqlite(row: Record<string, unknown>): AdPlacementReco
     campaign_subtitle: row.campaign_subtitle ? String(row.campaign_subtitle) : undefined,
     campaign_image: row.campaign_image ? String(row.campaign_image) : undefined,
     campaign_target_url: row.campaign_target_url ? String(row.campaign_target_url) : undefined,
+    order_code: row.order_code ? String(row.order_code) : undefined,
+    order_server_name: row.order_server_name ? String(row.order_server_name) : undefined,
+    order_username: row.order_username ? String(row.order_username) : undefined,
+    order_contact_info: row.order_contact_info ? String(row.order_contact_info) : undefined,
+    order_status: row.order_status ? (String(row.order_status) as AdOrderStatus) : undefined,
+    order_payment_status: row.order_payment_status
+      ? (String(row.order_payment_status) as AdOrderPaymentStatus)
+      : undefined,
+    reservation_status:
+      row.reservation_status === 'reserved' || row.reservation_status === 'active'
+        ? row.reservation_status
+        : undefined,
+    reservation_expires_at: row.reservation_expires_at ? String(row.reservation_expires_at) : null,
   };
 }
 
@@ -1073,9 +1263,22 @@ export function createSqliteStore(): DataStore {
                  c.banner_title as campaign_title,
                  c.banner_subtitle as campaign_subtitle,
                  c.banner_image as campaign_image,
-                 c.target_url as campaign_target_url
+                 c.target_url as campaign_target_url,
+                 res.order_id as res_order_id,
+                 res.status as reservation_status,
+                 res.expires_at as reservation_expires_at,
+                 o.order_code as order_code,
+                 o.server_name as order_server_name,
+                 o.contact_info as order_contact_info,
+                 o.order_status as order_status,
+                 o.payment_status as order_payment_status,
+                 u.username as order_username
           FROM ad_placements p
           LEFT JOIN advertising_campaigns c ON c.id = p.campaign_id
+          LEFT JOIN ad_slot_reservations res
+            ON res.slot_key = p.slot_key AND res.status IN ('reserved', 'active')
+          LEFT JOIN ad_orders o ON o.id = COALESCE(p.order_id, res.order_id)
+          LEFT JOIN users u ON u.id = o.user_id
           ORDER BY p.id ASC
         `)
         .all() as Array<Record<string, unknown>>;
@@ -1113,6 +1316,12 @@ export function createSqliteStore(): DataStore {
           : 'inactive';
       const campaignId =
         input.campaign_id !== undefined ? input.campaign_id : (existing.campaign_id as number | null);
+      const orderId =
+        input.order_id !== undefined
+          ? input.order_id
+          : isActive
+            ? (existing.order_id != null ? Number(existing.order_id) : null)
+            : null;
       const title = input.title !== undefined ? input.title : String(existing.title || '');
       const subtitle = input.subtitle !== undefined ? input.subtitle : String(existing.subtitle || '');
       const imageUrl = input.image_url !== undefined ? input.image_url : String(existing.image_url || '');
@@ -1150,12 +1359,13 @@ export function createSqliteStore(): DataStore {
 
       db.prepare(`
         UPDATE ad_placements
-        SET is_active = ?, campaign_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+        SET is_active = ?, campaign_id = ?, order_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
             starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, device_type = ?, updated_at = ?
         WHERE id = ?
       `).run(
         isActive,
         campaignId,
+        orderId,
         title,
         subtitle,
         imageUrl,
@@ -1168,6 +1378,12 @@ export function createSqliteStore(): DataStore {
         nowIso,
         Number(existing.id)
       );
+
+      if (!isActive) {
+        db.prepare(
+          "UPDATE ad_slot_reservations SET status = 'released', updated_at = ? WHERE slot_key = ? AND status IN ('reserved', 'active')"
+        ).run(nowIso, String(existing.slot_key));
+      }
 
       if (isActive && imageUrl.startsWith('/api/ads/media/')) {
         const mediaKey = imageUrl.slice('/api/ads/media/'.length).split('?')[0];
@@ -1188,12 +1404,13 @@ export function createSqliteStore(): DataStore {
       if (pairedMobileSlot) {
         db.prepare(`
           UPDATE ad_placements
-          SET is_active = ?, campaign_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
-              starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, updated_at = datetime('now')
+          SET is_active = ?, campaign_id = ?, order_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+              starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, updated_at = ?
           WHERE slot_key = ?
         `).run(
           isActive,
           campaignId,
+          orderId,
           title,
           subtitle,
           imageUrl,
@@ -1202,6 +1419,7 @@ export function createSqliteStore(): DataStore {
           endsAt,
           cooldownHours,
           status,
+          nowIso,
           pairedMobileSlot
         );
       }
@@ -1213,9 +1431,22 @@ export function createSqliteStore(): DataStore {
                  c.banner_title as campaign_title,
                  c.banner_subtitle as campaign_subtitle,
                  c.banner_image as campaign_image,
-                 c.target_url as campaign_target_url
+                 c.target_url as campaign_target_url,
+                 res.order_id as res_order_id,
+                 res.status as reservation_status,
+                 res.expires_at as reservation_expires_at,
+                 o.order_code as order_code,
+                 o.server_name as order_server_name,
+                 o.contact_info as order_contact_info,
+                 o.order_status as order_status,
+                 o.payment_status as order_payment_status,
+                 u.username as order_username
           FROM ad_placements p
           LEFT JOIN advertising_campaigns c ON c.id = p.campaign_id
+          LEFT JOIN ad_slot_reservations res
+            ON res.slot_key = p.slot_key AND res.status IN ('reserved', 'active')
+          LEFT JOIN ad_orders o ON o.id = COALESCE(p.order_id, res.order_id)
+          LEFT JOIN users u ON u.id = o.user_id
           WHERE p.id = ?
         `)
         .get(Number(existing.id)) as Record<string, unknown>;
@@ -2000,6 +2231,537 @@ export function createSqliteStore(): DataStore {
         "UPDATE advertising_campaigns SET status = 'rejected', rejection_reason = ?, updated_at = datetime('now') WHERE id = ?"
       ).run(rejectReason, Number(pay.campaign_id));
       return { ok: true };
+    },
+
+    async listPublicAdProducts() {
+      const occupied = getSqliteOccupiedSlotKeys();
+      const rows = db
+        .prepare('SELECT * FROM ad_products WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')
+        .all() as Array<Record<string, unknown>>;
+      return rows.map((r) => formatAdProductPublicSqlite(r, occupied));
+    },
+
+    async listAdminAdProducts() {
+      const occupied = getSqliteOccupiedSlotKeys();
+      const rows = db
+        .prepare('SELECT * FROM ad_products ORDER BY sort_order ASC, id ASC')
+        .all() as Array<Record<string, unknown>>;
+      return rows.map((r) => formatAdProductAdminSqlite(r, occupied));
+    },
+
+    async updateAdminAdProduct(keyOrId, input) {
+      const idNum = toPositiveIntOrNull(keyOrId);
+      const existing = (
+        idNum
+          ? db.prepare('SELECT * FROM ad_products WHERE id = ?').get(idNum)
+          : db.prepare('SELECT * FROM ad_products WHERE product_key = ?').get(String(keyOrId))
+      ) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+
+      const name = input.name !== undefined ? input.name.trim() : String(existing.name);
+      const description =
+        input.description !== undefined ? input.description.trim() : String(existing.description);
+      const priceTl =
+        input.price_tl !== undefined ? Math.max(0, Number(input.price_tl)) : Number(existing.price_tl);
+      const isActive =
+        input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active);
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        UPDATE ad_products
+        SET name = ?, description = ?, price_tl = ?, duration_days = 7, is_active = ?, updated_at = ?
+        WHERE id = ?
+      `).run(name, description, priceTl, isActive, nowIso, Number(existing.id));
+
+      const updated = db
+        .prepare('SELECT * FROM ad_products WHERE id = ?')
+        .get(Number(existing.id)) as Record<string, unknown>;
+      return formatAdProductAdminSqlite(updated, getSqliteOccupiedSlotKeys());
+    },
+
+    async createUserAdOrder(userId, input) {
+      const userIdNum = toPositiveIntOrNull(userId);
+      if (!userIdNum) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Kullanıcı bulunamadı.' };
+      }
+
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        expireEndedSqliteAds();
+
+        const product = db
+          .prepare('SELECT * FROM ad_products WHERE product_key = ?')
+          .get(input.product_key) as Record<string, unknown> | undefined;
+        if (!product) {
+          db.exec('ROLLBACK;');
+          return { ok: false, code: 'NOT_FOUND', error: 'Seçilen reklam ürünü bulunamadı.' };
+        }
+        if (!Boolean(product.is_active)) {
+          db.exec('ROLLBACK;');
+          return { ok: false, code: 'INACTIVE', error: 'Bu reklam ürünü şu anda satışa kapalıdır.' };
+        }
+
+        const occupied = getSqliteOccupiedSlotKeys();
+        let allocatedSlots: AdPlacementSlotKey[] = [];
+
+        if (input.product_key === 'wide_package') {
+          if (!WIDE_PACKAGE_SLOTS.every((s) => !occupied.has(s))) {
+            db.exec('ROLLBACK;');
+            return {
+              ok: false,
+              code: 'CONFLICT',
+              error: 'Geniş Reklam Alanı Paketi (Sol + Sağ + Üst) için alanlardan en az biri şu anda dolu veya rezerve edilmiş durumda.',
+            };
+          }
+          allocatedSlots = [...WIDE_PACKAGE_SLOTS];
+        } else if (input.product_key === 'popup_ad') {
+          if (!POPUP_AD_SLOTS.every((s) => !occupied.has(s))) {
+            db.exec('ROLLBACK;');
+            return {
+              ok: false,
+              code: 'CONFLICT',
+              error: 'Giriş Pop-up Reklamı alanı şu anda dolu veya rezerve edilmiş durumda.',
+            };
+          }
+          allocatedSlots = [...POPUP_AD_SLOTS];
+        } else {
+          const freeSliders = SLIDER_AD_SLOTS.filter((s) => !occupied.has(s));
+          if (freeSliders.length === 0) {
+            db.exec('ROLLBACK;');
+            return {
+              ok: false,
+              code: 'CONFLICT',
+              error: 'Orta alan slider reklamlarının tamamı şu anda dolu veya rezerve edilmiş durumda.',
+            };
+          }
+          allocatedSlots = [freeSliders[0]];
+        }
+
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const reservationExpiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+        const orderCode = `SR-AD-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+        const insOrder = db
+          .prepare(`
+            INSERT INTO ad_orders (
+              order_code, user_id, product_id, product_key, product_name_snapshot,
+              allocated_slots, server_name, contact_name, contact_info,
+              ad_title, ad_description, image_url, image_asset_id, target_url,
+              price_tl, duration_days, payment_method, sender_name,
+              payment_status, order_status, reservation_expires_at,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 7, ?, ?, 'pending', 'pending_payment', ?, ?, ?)
+          `)
+          .run(
+            orderCode,
+            userIdNum,
+            Number(product.id),
+            input.product_key,
+            String(product.name),
+            JSON.stringify(allocatedSlots),
+            input.server_name,
+            input.contact_name,
+            input.contact_info,
+            input.ad_title,
+            input.ad_description,
+            input.image_url,
+            input.image_asset_id,
+            input.target_url,
+            Number(product.price_tl),
+            input.payment_method,
+            input.sender_name,
+            reservationExpiresAt,
+            nowIso,
+            nowIso
+          );
+
+        const orderId = Number(insOrder.lastInsertRowid);
+        const insRes = db.prepare(`
+          INSERT INTO ad_slot_reservations (order_id, slot_key, status, expires_at, created_at, updated_at)
+          VALUES (?, ?, 'reserved', ?, ?, ?)
+        `);
+
+        for (const slotKey of allocatedSlots) {
+          insRes.run(orderId, slotKey, reservationExpiresAt, nowIso, nowIso);
+        }
+
+        const createdRow = db
+          .prepare('SELECT * FROM ad_orders WHERE id = ?')
+          .get(orderId) as Record<string, unknown>;
+        db.exec('COMMIT;');
+        return { ok: true, order: formatUserAdOrderSqlite(createdRow) };
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore rollback error
+        }
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('UNIQUE') || msg.includes('constraint')) {
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Seçilen reklam alanı eş zamanlı başka bir sipariş tarafından ayrıldı.',
+          };
+        }
+        throw err;
+      }
+    },
+
+    async listUserAdOrders(userId) {
+      expireEndedSqliteAds();
+      const userIdNum = toPositiveIntOrNull(userId);
+      if (!userIdNum) return [];
+      const rows = db
+        .prepare('SELECT * FROM ad_orders WHERE user_id = ? ORDER BY created_at DESC, id DESC')
+        .all(userIdNum) as Array<Record<string, unknown>>;
+      return rows.map((r) => formatUserAdOrderSqlite(r));
+    },
+
+    async cancelUserAdOrder(userId, orderId) {
+      expireEndedSqliteAds();
+      const userIdNum = toPositiveIntOrNull(userId);
+      const orderIdNum = toPositiveIntOrNull(orderId);
+      if (!userIdNum || !orderIdNum) return false;
+
+      const existing = db
+        .prepare('SELECT * FROM ad_orders WHERE id = ? AND user_id = ?')
+        .get(orderIdNum, userIdNum) as Record<string, unknown> | undefined;
+      if (!existing) return false;
+
+      const orderStatus = String(existing.order_status);
+      const paymentStatus = String(existing.payment_status);
+      if (
+        paymentStatus !== 'pending' ||
+        (orderStatus !== 'pending_payment' && orderStatus !== 'awaiting_approval')
+      ) {
+        return false;
+      }
+
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        UPDATE ad_orders
+        SET order_status = 'cancelled',
+            payment_status = 'cancelled',
+            rejection_reason = 'Sipariş kullanıcı tarafından iptal edildi.',
+            updated_at = ?
+        WHERE id = ?
+      `).run(nowIso, orderIdNum);
+
+      db.prepare(`
+        UPDATE ad_slot_reservations
+        SET status = 'released', updated_at = ?
+        WHERE order_id = ? AND status IN ('reserved', 'active')
+      `).run(nowIso, orderIdNum);
+
+      return true;
+    },
+
+    async listAdminAdOrders() {
+      expireEndedSqliteAds();
+      const rows = db
+        .prepare(`
+          SELECT o.*, u.username as user_username, u.email as user_email
+          FROM ad_orders o
+          LEFT JOIN users u ON u.id = o.user_id
+          ORDER BY
+            CASE o.order_status
+              WHEN 'awaiting_approval' THEN 0
+              WHEN 'pending_payment' THEN 1
+              WHEN 'active' THEN 2
+              WHEN 'paused' THEN 3
+              ELSE 4
+            END ASC,
+            o.created_at DESC,
+            o.id DESC
+        `)
+        .all() as Array<Record<string, unknown>>;
+      return rows.map((r) => formatAdminAdOrderSqlite(r));
+    },
+
+    async reviewAdminAdOrder(orderId, adminId, action, opts) {
+      expireEndedSqliteAds();
+      const idNum = toPositiveIntOrNull(orderId);
+      const adminIdNum = toPositiveIntOrNull(adminId);
+      if (!idNum || !adminIdNum) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam siparişi bulunamadı.' };
+      }
+
+      const existing = db
+        .prepare('SELECT * FROM ad_orders WHERE id = ?')
+        .get(idNum) as Record<string, unknown> | undefined;
+      if (!existing) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam siparişi bulunamadı.' };
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const allocatedSlots = parseJsonSafe<AdPlacementSlotKey[]>(existing.allocated_slots, []);
+
+      if (action === 'confirm_payment') {
+        const nextOrderStatus =
+          String(existing.order_status) === 'pending_payment'
+            ? 'awaiting_approval'
+            : String(existing.order_status);
+        db.prepare(`
+          UPDATE ad_orders
+          SET payment_status = 'paid',
+              order_status = ?,
+              payment_verified_by = ?,
+              payment_verified_at = ?,
+              admin_note = COALESCE(?, admin_note),
+              updated_at = ?
+          WHERE id = ?
+        `).run(nextOrderStatus, adminIdNum, nowIso, opts?.admin_note ?? null, nowIso, idNum);
+
+        const updated = db
+          .prepare(
+            'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
+          )
+          .get(idNum) as Record<string, unknown>;
+        return { ok: true, order: formatAdminAdOrderSqlite(updated) };
+      }
+
+      if (action === 'approve_and_activate') {
+        const willBePaid =
+          String(existing.payment_status) === 'paid' || opts?.confirm_payment === true;
+        if (!willBePaid) {
+          return {
+            ok: false,
+            code: 'PAYMENT_REQUIRED',
+            error:
+              'Ödeme doğrulanmadan reklam siparişi yayına alınamaz. Önce ödemeyi onaylayın.',
+          };
+        }
+
+        if (allocatedSlots.length === 0) {
+          return {
+            ok: false,
+            code: 'INVALID',
+            error: 'Bu siparişe atanmış reklam yerleşim alanı bulunamadı.',
+          };
+        }
+
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          for (const slotKey of allocatedSlots) {
+            const conflictingPlacement = db
+              .prepare(
+                `SELECT id, order_id FROM ad_placements
+                 WHERE slot_key = ?
+                   AND is_active = 1
+                   AND status = 'active'
+                   AND (ends_at IS NULL OR datetime(ends_at) > datetime(?))
+                   AND (order_id IS NULL OR order_id != ?)`
+              )
+              .get(slotKey, nowIso, idNum) as { id: number; order_id: number | null } | undefined;
+
+            const conflictingReservation = db
+              .prepare(
+                `SELECT id FROM ad_slot_reservations
+                 WHERE slot_key = ?
+                   AND order_id != ?
+                   AND status IN ('reserved', 'active')
+                   AND (expires_at IS NULL OR datetime(expires_at) > datetime(?))`
+              )
+              .get(slotKey, idNum, nowIso) as { id: number } | undefined;
+
+            if (conflictingPlacement || conflictingReservation) {
+              db.exec('ROLLBACK;');
+              return {
+                ok: false,
+                code: 'CONFLICT',
+                error: `Reklam alanı (${slotKey}) şu anda başka bir aktif reklam veya sipariş tarafından kullanılıyor.`,
+              };
+            }
+          }
+
+          const startsAt = nowIso;
+          const endsAt = new Date(nowMs + FIXED_AD_DURATION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+          db.prepare(`
+            UPDATE ad_orders
+            SET payment_status = 'paid',
+                order_status = 'active',
+                starts_at = ?,
+                ends_at = ?,
+                payment_verified_by = COALESCE(payment_verified_by, ?),
+                payment_verified_at = COALESCE(payment_verified_at, ?),
+                approved_by = ?,
+                approved_at = ?,
+                admin_note = COALESCE(?, admin_note),
+                rejection_reason = NULL,
+                updated_at = ?
+            WHERE id = ?
+          `).run(
+            startsAt,
+            endsAt,
+            adminIdNum,
+            nowIso,
+            adminIdNum,
+            nowIso,
+            opts?.admin_note ?? null,
+            nowIso,
+            idNum
+          );
+
+          // Reset any previous reservations for this order and lock all allocated slots as 'active'
+          db.prepare("UPDATE ad_slot_reservations SET status = 'released', updated_at = ? WHERE order_id = ?").run(
+            nowIso,
+            idNum
+          );
+          const insActiveRes = db.prepare(`
+            INSERT INTO ad_slot_reservations (order_id, slot_key, status, expires_at, created_at, updated_at)
+            VALUES (?, ?, 'active', ?, ?, ?)
+          `);
+
+          const updateSlotStmt = db.prepare(`
+            UPDATE ad_placements
+            SET is_active = 1,
+                status = 'active',
+                order_id = ?,
+                campaign_id = NULL,
+                title = ?,
+                subtitle = ?,
+                image_url = ?,
+                target_url = ?,
+                starts_at = ?,
+                ends_at = ?,
+                updated_at = ?
+            WHERE slot_key = ?
+          `);
+
+          for (const slotKey of allocatedSlots) {
+            insActiveRes.run(idNum, slotKey, endsAt, nowIso, nowIso);
+            updateSlotStmt.run(
+              idNum,
+              String(existing.ad_title || ''),
+              String(existing.ad_description || ''),
+              String(existing.image_url || ''),
+              String(existing.target_url || ''),
+              startsAt,
+              endsAt,
+              nowIso,
+              slotKey
+            );
+
+            const pairedMobile =
+              slotKey === 'desktop_top'
+                ? 'mobile_top'
+                : slotKey === 'desktop_popup'
+                  ? 'mobile_popup'
+                  : null;
+            if (pairedMobile) {
+              updateSlotStmt.run(
+                idNum,
+                String(existing.ad_title || ''),
+                String(existing.ad_description || ''),
+                String(existing.image_url || ''),
+                String(existing.target_url || ''),
+                startsAt,
+                endsAt,
+                nowIso,
+                pairedMobile
+              );
+            }
+          }
+
+          if (existing.image_asset_id != null) {
+            db.prepare("UPDATE ad_media_assets SET approval_status = 'approved' WHERE id = ?").run(
+              Number(existing.image_asset_id)
+            );
+          }
+
+          db.exec('COMMIT;');
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK;');
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
+
+        const updated = db
+          .prepare(
+            'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
+          )
+          .get(idNum) as Record<string, unknown>;
+        return { ok: true, order: formatAdminAdOrderSqlite(updated) };
+      }
+
+      if (action === 'pause') {
+        db.prepare(`
+          UPDATE ad_orders
+          SET order_status = 'paused',
+              admin_note = COALESCE(?, admin_note),
+              updated_at = ?
+          WHERE id = ?
+        `).run(opts?.admin_note ?? null, nowIso, idNum);
+
+        db.prepare(`
+          UPDATE ad_placements
+          SET is_active = 0, status = 'inactive', updated_at = ?
+          WHERE order_id = ?
+        `).run(nowIso, idNum);
+
+        const updated = db
+          .prepare(
+            'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
+          )
+          .get(idNum) as Record<string, unknown>;
+        return { ok: true, order: formatAdminAdOrderSqlite(updated) };
+      }
+
+      // reject, cancel, or fail_payment
+      const nextOrderStatus: AdOrderStatus = action === 'cancel' ? 'cancelled' : 'rejected';
+      const nextPaymentStatus: AdOrderPaymentStatus =
+        action === 'fail_payment'
+          ? 'failed'
+          : action === 'cancel'
+            ? String(existing.payment_status) === 'paid'
+              ? 'paid'
+              : 'cancelled'
+            : String(existing.payment_status) === 'paid'
+              ? 'paid'
+              : 'rejected';
+      const reason =
+        opts?.reason?.trim() ||
+        (action === 'fail_payment'
+          ? 'Ödeme banka hesabında doğrulanamadı.'
+          : action === 'cancel'
+            ? 'Sipariş yönetici tarafından iptal edildi.'
+            : 'Sipariş yönetici tarafından reddedildi.');
+
+      db.prepare(`
+        UPDATE ad_orders
+        SET order_status = ?,
+            payment_status = ?,
+            rejection_reason = ?,
+            admin_note = COALESCE(?, admin_note),
+            updated_at = ?
+        WHERE id = ?
+      `).run(nextOrderStatus, nextPaymentStatus, reason, opts?.admin_note ?? null, nowIso, idNum);
+
+      db.prepare(`
+        UPDATE ad_slot_reservations
+        SET status = 'released', updated_at = ?
+        WHERE order_id = ? AND status IN ('reserved', 'active')
+      `).run(nowIso, idNum);
+
+      db.prepare(`
+        UPDATE ad_placements
+        SET is_active = 0, status = 'inactive', order_id = NULL, updated_at = ?
+        WHERE order_id = ?
+      `).run(nowIso, idNum);
+
+      const updated = db
+        .prepare(
+          'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
+        )
+        .get(idNum) as Record<string, unknown>;
+      return { ok: true, order: formatAdminAdOrderSqlite(updated) };
     },
 
     async listUsers() {

@@ -199,6 +199,77 @@ export type AdPlacementSlotKey =
   | 'home_slider_4'
   | 'home_slider_5';
 
+export type AdProductKey = 'wide_package' | 'popup_ad' | 'slider_ad';
+
+export type AdOrderPaymentStatus = 'pending' | 'paid' | 'failed' | 'rejected' | 'cancelled';
+
+export type AdOrderStatus =
+  | 'pending_payment'
+  | 'awaiting_approval'
+  | 'active'
+  | 'paused'
+  | 'rejected'
+  | 'cancelled'
+  | 'expired';
+
+export interface PublicAdProduct {
+  id: number;
+  product_key: AdProductKey;
+  name: string;
+  description: string;
+  price_tl: number;
+  duration_days: number;
+  is_active: boolean;
+  is_available: boolean;
+  availability_status: 'Müsait' | 'Müsait Değil';
+  sort_order: number;
+}
+
+export interface AdminAdProduct extends PublicAdProduct {
+  slot_keys: AdPlacementSlotKey[];
+  updated_at: string;
+}
+
+export interface UserAdOrder {
+  id: number;
+  order_code: string;
+  user_id: EntityId;
+  product_id: number;
+  product_key: AdProductKey;
+  product_name_snapshot: string;
+  server_name: string;
+  contact_name: string;
+  contact_info: string;
+  ad_title: string;
+  ad_description: string;
+  image_url: string;
+  image_asset_id: number | null;
+  target_url: string;
+  price_tl: number;
+  duration_days: number;
+  payment_method: 'bank_transfer' | 'eft';
+  sender_name: string;
+  payment_status: AdOrderPaymentStatus;
+  order_status: AdOrderStatus;
+  reservation_expires_at: string | null;
+  starts_at: string | null;
+  ends_at: string | null;
+  admin_note: string | null;
+  rejection_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminAdOrder extends UserAdOrder {
+  allocated_slots: AdPlacementSlotKey[];
+  payment_verified_by: EntityId | null;
+  payment_verified_at: string | null;
+  approved_by: EntityId | null;
+  approved_at: string | null;
+  user_username?: string;
+  user_email?: string;
+}
+
 export interface AdPlacement {
   id: number;
   slot_key: AdPlacementSlotKey;
@@ -206,6 +277,7 @@ export interface AdPlacement {
   device_type: 'desktop' | 'mobile';
   is_active: boolean;
   campaign_id: number | null;
+  order_id?: number | null;
   title: string;
   subtitle: string;
   image_url: string;
@@ -220,6 +292,14 @@ export interface AdPlacement {
   campaign_subtitle?: string;
   campaign_image?: string;
   campaign_target_url?: string;
+  order_code?: string;
+  order_server_name?: string;
+  order_username?: string;
+  order_contact_info?: string;
+  order_status?: AdOrderStatus;
+  order_payment_status?: AdOrderPaymentStatus;
+  reservation_status?: 'reserved' | 'active';
+  reservation_expires_at?: string | null;
 }
 
 export interface Announcement {

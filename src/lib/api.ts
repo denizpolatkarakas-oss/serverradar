@@ -167,7 +167,13 @@ export function getStatusLabel(status: string): string {
       return 'Kapalı';
     case 'pending':
     case 'pending_payment':
-      return 'Onay Bekliyor';
+      return 'Ödeme / Onay Bekliyor';
+    case 'awaiting_approval':
+      return 'Ödendi · Onay Bekliyor';
+    case 'paid':
+      return 'Ödendi';
+    case 'failed':
+      return 'Ödeme Başarısız';
     case 'active':
       return 'Aktif';
     case 'paused':

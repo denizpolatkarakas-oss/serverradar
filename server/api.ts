@@ -16,7 +16,12 @@ import {
   validateAdImageFile,
   type AdMediaStorageAdapter,
 } from './storage-shared.ts';
-import type { AuthUserRecord, DataStore } from './store-types.ts';
+import type {
+  AdProductKey,
+  AdminAdOrderReviewAction,
+  AuthUserRecord,
+  DataStore,
+} from './store-types.ts';
 import { registerSupportRoutes } from './support-routes.ts';
 import { parseIstanbulInputToUtcIso } from '../shared/timezone.ts';
 
@@ -539,6 +544,12 @@ export function createApiApp(
     return c.json({ placements });
   });
 
+  app.get('/api/ads/products', requireStore, async (c) => {
+    const products = await getStoreOrThrow(c).listPublicAdProducts();
+    c.header('Cache-Control', 'no-store');
+    return c.json({ products });
+  });
+
   app.get('/api/ads/media/:key', requireStore, async (c) => {
     const storageKey = String(c.req.param('key') || '').trim();
     if (!isSafeStorageKey(storageKey)) {
@@ -1028,6 +1039,121 @@ export function createApiApp(
     return c.json({ cancelled: true, message: 'Reklam talebi ve ödeme bildirimi iptal edildi.' });
   });
 
+  app.get('/api/user/ad-orders', requireStore, requireAuth, async (c) => {
+    const orders = await getStoreOrThrow(c).listUserAdOrders(c.get('user')!.id);
+    c.header('Cache-Control', 'no-store');
+    return c.json({ orders });
+  });
+
+  app.post('/api/user/ad-orders', requireStore, requireAuth, async (c) => {
+    const user = c.get('user')!;
+    const store = getStoreOrThrow(c);
+    const body = await readBody(c);
+
+    const rawProductKey = String(body.product_key || '').trim();
+    if (
+      rawProductKey !== 'wide_package' &&
+      rawProductKey !== 'popup_ad' &&
+      rawProductKey !== 'slider_ad'
+    ) {
+      return c.json({ error: 'Geçersiz reklam ürünü seçimi.' }, 400);
+    }
+    const productKey = rawProductKey as AdProductKey;
+
+    const serverName = String(body.server_name || '').trim();
+    const contactName = String(body.contact_name || user.full_name || '').trim();
+    const contactInfo = String(body.contact_info || '').trim();
+    const adTitle = String(body.ad_title || '').trim();
+    const adDescription = String(body.ad_description || '').trim();
+    const targetUrl = sanitizeSafeUrl(String(body.target_url || ''));
+    const senderName = String(body.sender_name || contactName || user.full_name).trim();
+    const paymentMethod = body.payment_method === 'eft' ? 'eft' : 'bank_transfer';
+
+    let imageAssetId: number | null = null;
+    let imageUrl = sanitizeSafeUrl(String(body.image_url || ''), true);
+
+    if (
+      body.image_asset_id != null &&
+      Number.isInteger(Number(body.image_asset_id)) &&
+      Number(body.image_asset_id) > 0
+    ) {
+      imageAssetId = Number(body.image_asset_id);
+      const asset = await store.getAdMediaAssetById(imageAssetId);
+      if (!asset) {
+        return c.json({ error: 'Yüklenen reklam görseli bulunamadı.' }, 400);
+      }
+      if (asset.user_id != null && String(asset.user_id) !== String(user.id) && user.role !== 'admin') {
+        return c.json({ error: 'Bu reklam görselini kullanma yetkiniz yok.' }, 403);
+      }
+      imageUrl = `/api/ads/media/${asset.storage_key}`;
+    }
+
+    if (
+      serverName.length < 2 ||
+      contactName.length < 2 ||
+      contactInfo.length < 3 ||
+      adTitle.length < 3 ||
+      !targetUrl ||
+      !imageUrl ||
+      senderName.length < 2
+    ) {
+      return c.json(
+        {
+          error:
+            'Sunucu adı, yetkili adı, iletişim bilgisi, reklam başlığı, reklam görseli, geçerli hedef bağlantı (https://) ve ödemeyi yapan ad soyad zorunludur.',
+        },
+        400
+      );
+    }
+
+    const result = await store.createUserAdOrder(user.id, {
+      product_key: productKey,
+      server_name: serverName.slice(0, 120),
+      contact_name: contactName.slice(0, 120),
+      contact_info: contactInfo.slice(0, 160),
+      ad_title: adTitle.slice(0, 140),
+      ad_description: adDescription.slice(0, 260),
+      image_url: imageUrl,
+      image_asset_id: imageAssetId,
+      target_url: targetUrl,
+      payment_method: paymentMethod,
+      sender_name: senderName.slice(0, 120),
+    });
+
+    if (!result.ok) {
+      const status =
+        result.code === 'CONFLICT' ? 409 : result.code === 'NOT_FOUND' ? 404 : 400;
+      return c.json({ error: result.error }, status);
+    }
+
+    return c.json(
+      {
+        order: result.order,
+        message:
+          'Reklam siparişiniz oluşturuldu ve seçilen alan 24 saat boyunca sizin adınıza rezerve edildi. Ödemeniz yönetici tarafından doğrulandığında reklamınız 7 gün boyunca yayına alınacaktır.',
+      },
+      201
+    );
+  });
+
+  app.patch('/api/user/ad-orders/:id/cancel', requireStore, requireAuth, async (c) => {
+    const orderId = Number(c.req.param('id'));
+    if (!Number.isInteger(orderId) || orderId <= 0) {
+      return c.json({ error: 'Geçersiz sipariş kimliği.' }, 400);
+    }
+    const ok = await getStoreOrThrow(c).cancelUserAdOrder(c.get('user')!.id, orderId);
+    if (!ok) {
+      return c.json(
+        { error: 'Yalnızca ödeme/onay bekleyen siparişler iptal edilebilir.' },
+        400
+      );
+    }
+    return c.json({
+      cancelled: true,
+      message: 'Reklam siparişiniz iptal edildi ve rezervasyon serbest bırakıldı.',
+    });
+  });
+
   // -------------------- ADMIN PANEL ROUTES --------------------
 
   app.get('/api/admin/analytics', requireStore, requireAuth, requireAdmin, async (c) => {
@@ -1288,6 +1414,91 @@ export function createApiApp(
     }
 
     return c.json({ package: updated });
+  });
+
+  // Admin 3-Product Pricing & Ad Order Management
+  app.get('/api/admin/ad-products', requireStore, requireAuth, requireAdmin, async (c) => {
+    const products = await getStoreOrThrow(c).listAdminAdProducts();
+    c.header('Cache-Control', 'no-store');
+    return c.json({ products });
+  });
+
+  app.put('/api/admin/ad-products/:keyOrId', requireStore, requireAuth, requireAdmin, async (c) => {
+    const keyOrId = String(c.req.param('keyOrId') || '').trim();
+    if (!keyOrId) {
+      return c.json({ error: 'Geçersiz reklam ürünü kimliği.' }, 400);
+    }
+    const body = await readBody(c);
+    const priceTl = body.price_tl !== undefined ? Number(body.price_tl) : undefined;
+    if (priceTl !== undefined && (!Number.isFinite(priceTl) || priceTl < 0)) {
+      return c.json({ error: 'Geçerli bir TL fiyatı giriniz.' }, 400);
+    }
+
+    const updated = await getStoreOrThrow(c).updateAdminAdProduct(keyOrId, {
+      name: body.name !== undefined ? String(body.name).trim() : undefined,
+      description: body.description !== undefined ? String(body.description).trim() : undefined,
+      price_tl: priceTl,
+      is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+    });
+    if (!updated) {
+      return c.json({ error: 'Reklam ürünü bulunamadı.' }, 404);
+    }
+    return c.json({ product: updated, message: 'Reklam ürünü güncellendi.' });
+  });
+
+  app.get('/api/admin/ad-orders', requireStore, requireAuth, requireAdmin, async (c) => {
+    const orders = await getStoreOrThrow(c).listAdminAdOrders();
+    c.header('Cache-Control', 'no-store');
+    return c.json({ orders });
+  });
+
+  app.post('/api/admin/ad-orders/:id/review', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    const body = await readBody(c);
+    const rawAction = String(body.action || '').trim();
+    const validActions = new Set<AdminAdOrderReviewAction>([
+      'confirm_payment',
+      'approve_and_activate',
+      'pause',
+      'reject',
+      'cancel',
+      'fail_payment',
+    ]);
+    if (!Number.isInteger(id) || id <= 0 || !validActions.has(rawAction as AdminAdOrderReviewAction)) {
+      return c.json({ error: 'Geçersiz sipariş inceleme işlemi.' }, 400);
+    }
+
+    const action = rawAction as AdminAdOrderReviewAction;
+    const reason = body.reason != null ? String(body.reason).trim() : null;
+    const adminNote = body.admin_note != null ? String(body.admin_note).trim() : null;
+    const confirmPayment = body.confirm_payment === true;
+
+    const result = await getStoreOrThrow(c).reviewAdminAdOrder(id, c.get('user')!.id, action, {
+      reason,
+      admin_note: adminNote,
+      confirm_payment: confirmPayment,
+    });
+
+    if (!result.ok) {
+      const status =
+        result.code === 'NOT_FOUND'
+          ? 404
+          : result.code === 'CONFLICT'
+            ? 409
+            : 400;
+      return c.json({ error: result.error }, status);
+    }
+
+    const messages: Record<AdminAdOrderReviewAction, string> = {
+      confirm_payment: 'Ödeme onaylandı. Sipariş yayına alınmaya hazır.',
+      approve_and_activate: 'Sipariş onaylandı ve reklam alanları 7 gün boyunca yayına alındı.',
+      pause: 'Reklam siparişi duraklatıldı ve yerleşim alanları pasife çekildi.',
+      reject: 'Reklam siparişi reddedildi ve ayrılan alanlar serbest bırakıldı.',
+      cancel: 'Reklam siparişi iptal edildi ve ayrılan alanlar serbest bırakıldı.',
+      fail_payment: 'Ödeme başarısız olarak işaretlendi ve ayrılan alanlar serbest bırakıldı.',
+    };
+
+    return c.json({ ok: true, order: result.order, message: messages[action] });
   });
 
   // Admin Image Upload for Banners & Placements

@@ -9,13 +9,19 @@ import { slugifyTr } from './auth.ts';
 import { isSafeStorageKey } from './storage-shared.ts';
 import type {
   AdMediaAssetRecord,
+  AdOrderPaymentStatus,
+  AdOrderStatus,
   AdPlacementRecord,
   AdPlacementSlotKey,
+  AdProductKey,
+  AdminAdOrderRecord,
+  AdminAdProductRecord,
   AuthUserRecord,
   AuthUserWithHash,
   BankSettingsRecord,
   DataStore,
   EntityId,
+  PublicAdProductRecord,
   ServerSubmissionInput,
   SupportConversationMode,
   SupportConversationRecord,
@@ -23,10 +29,39 @@ import type {
   SupportMessageRecord,
   SupportMessageSenderType,
   SupportOverviewStats,
+  UserAdOrderRecord,
 } from './store-types.ts';
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from './supabase.ts';
 
 const FIXED_AD_DURATION_DAYS = 7;
+const WIDE_PACKAGE_SLOTS: AdPlacementSlotKey[] = ['desktop_left', 'desktop_right', 'desktop_top'];
+const POPUP_AD_SLOTS: AdPlacementSlotKey[] = ['desktop_popup'];
+const SLIDER_AD_SLOTS: AdPlacementSlotKey[] = [
+  'home_slider_1',
+  'home_slider_2',
+  'home_slider_3',
+  'home_slider_4',
+  'home_slider_5',
+];
+
+function generateAdOrderCode(): string {
+  const bytes = new Uint8Array(3);
+  globalThis.crypto.getRandomValues(bytes);
+  return (
+    'SR-AD-' +
+    Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase()
+  );
+}
+
+function isPgUniqueViolation(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === '23505') return true;
+  const msg = String(err.message || '').toLowerCase();
+  return msg.includes('duplicate key') || msg.includes('unique constraint');
+}
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (raw == null) return fallback;
@@ -189,7 +224,113 @@ function formatPackageRow(row: Record<string, unknown>) {
   };
 }
 
-function formatPlacementRowSupabase(row: Record<string, unknown>): AdPlacementRecord {
+function computeSupabaseProductAvailability(
+  productKey: AdProductKey,
+  occupied: Set<string>
+): boolean {
+  if (productKey === 'wide_package') {
+    return WIDE_PACKAGE_SLOTS.every((s) => !occupied.has(s));
+  }
+  if (productKey === 'popup_ad') {
+    return POPUP_AD_SLOTS.every((s) => !occupied.has(s));
+  }
+  return SLIDER_AD_SLOTS.some((s) => !occupied.has(s));
+}
+
+function formatAdProductPublicSupabase(
+  row: Record<string, unknown>,
+  occupied: Set<string>
+): PublicAdProductRecord {
+  const productKey = String(row.product_key) as AdProductKey;
+  const isActive = Boolean(row.is_active);
+  const isAvailable = isActive && computeSupabaseProductAvailability(productKey, occupied);
+  return {
+    id: Number(row.id),
+    product_key: productKey,
+    name: String(row.name || ''),
+    description: String(row.description || ''),
+    price_tl: Number(row.price_tl || 0),
+    duration_days: FIXED_AD_DURATION_DAYS,
+    is_active: isActive,
+    is_available: isAvailable,
+    availability_status: isAvailable ? 'Müsait' : 'Müsait Değil',
+    sort_order: Number(row.sort_order || 0),
+  };
+}
+
+function formatAdProductAdminSupabase(
+  row: Record<string, unknown>,
+  occupied: Set<string>
+): AdminAdProductRecord {
+  return {
+    ...formatAdProductPublicSupabase(row, occupied),
+    slot_keys: parseJsonSafe<AdPlacementSlotKey[]>(row.slot_keys, []),
+    updated_at: String(row.updated_at || ''),
+  };
+}
+
+function formatUserAdOrderSupabase(row: Record<string, unknown>): UserAdOrderRecord {
+  return {
+    id: Number(row.id),
+    order_code: String(row.order_code || ''),
+    user_id: String(row.user_id || ''),
+    product_id: Number(row.product_id),
+    product_key: String(row.product_key) as AdProductKey,
+    product_name_snapshot: String(row.product_name_snapshot || ''),
+    server_name: String(row.server_name || ''),
+    contact_name: String(row.contact_name || ''),
+    contact_info: String(row.contact_info || ''),
+    ad_title: String(row.ad_title || ''),
+    ad_description: String(row.ad_description || ''),
+    image_url: String(row.image_url || ''),
+    image_asset_id: row.image_asset_id != null ? Number(row.image_asset_id) : null,
+    target_url: String(row.target_url || ''),
+    price_tl: Number(row.price_tl || 0),
+    duration_days: FIXED_AD_DURATION_DAYS,
+    payment_method: row.payment_method === 'eft' ? 'eft' : 'bank_transfer',
+    sender_name: String(row.sender_name || ''),
+    payment_status: String(row.payment_status || 'pending') as AdOrderPaymentStatus,
+    order_status: String(row.order_status || 'pending_payment') as AdOrderStatus,
+    reservation_expires_at: row.reservation_expires_at != null ? String(row.reservation_expires_at) : null,
+    starts_at: row.starts_at != null ? String(row.starts_at) : null,
+    ends_at: row.ends_at != null ? String(row.ends_at) : null,
+    admin_note: row.admin_note != null ? String(row.admin_note) : null,
+    rejection_reason: row.rejection_reason != null ? String(row.rejection_reason) : null,
+    created_at: String(row.created_at || ''),
+    updated_at: String(row.updated_at || ''),
+  };
+}
+
+function formatAdminAdOrderSupabase(
+  row: Record<string, unknown>,
+  userMeta?: { username?: string; email?: string }
+): AdminAdOrderRecord {
+  return {
+    ...formatUserAdOrderSupabase(row),
+    allocated_slots: parseJsonSafe<AdPlacementSlotKey[]>(row.allocated_slots, []),
+    payment_verified_by: row.payment_verified_by != null ? String(row.payment_verified_by) : null,
+    payment_verified_at: row.payment_verified_at != null ? String(row.payment_verified_at) : null,
+    approved_by: row.approved_by != null ? String(row.approved_by) : null,
+    approved_at: row.approved_at != null ? String(row.approved_at) : null,
+    user_username: userMeta?.username,
+    user_email: userMeta?.email,
+  };
+}
+
+function formatPlacementRowSupabase(
+  row: Record<string, unknown>,
+  orderMeta?: {
+    order_id?: number;
+    order_code?: string;
+    order_server_name?: string;
+    order_username?: string;
+    order_contact_info?: string;
+    order_status?: AdOrderStatus;
+    order_payment_status?: AdOrderPaymentStatus;
+    reservation_status?: 'reserved' | 'active';
+    reservation_expires_at?: string | null;
+  }
+): AdPlacementRecord {
   const campRel = row.advertising_campaigns as
     | {
         server_name?: string;
@@ -209,6 +350,12 @@ function formatPlacementRowSupabase(row: Record<string, unknown>): AdPlacementRe
     device_type: row.device_type === 'mobile' ? 'mobile' : 'desktop',
     is_active: Boolean(row.is_active),
     campaign_id: row.campaign_id != null ? Number(row.campaign_id) : null,
+    order_id:
+      row.order_id != null
+        ? Number(row.order_id)
+        : orderMeta?.order_id != null
+          ? orderMeta.order_id
+          : null,
     title: String(row.title || ''),
     subtitle: String(row.subtitle || ''),
     image_url: String(row.image_url || ''),
@@ -223,6 +370,14 @@ function formatPlacementRowSupabase(row: Record<string, unknown>): AdPlacementRe
     campaign_subtitle: campRel?.banner_subtitle ? String(campRel.banner_subtitle) : undefined,
     campaign_image: campRel?.banner_image ? String(campRel.banner_image) : undefined,
     campaign_target_url: campRel?.target_url ? String(campRel.target_url) : undefined,
+    order_code: orderMeta?.order_code,
+    order_server_name: orderMeta?.order_server_name,
+    order_username: orderMeta?.order_username,
+    order_contact_info: orderMeta?.order_contact_info,
+    order_status: orderMeta?.order_status,
+    order_payment_status: orderMeta?.order_payment_status,
+    reservation_status: orderMeta?.reservation_status,
+    reservation_expires_at: orderMeta?.reservation_expires_at ?? null,
   };
 }
 
@@ -375,18 +530,178 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         .select('id');
     }
 
-    const placeRes = await supabase
+    let placeRes = await supabase
       .from('ad_placements')
-      .update({ status: 'expired', is_active: false, updated_at: nowIso })
+      .update({ status: 'expired', is_active: false, order_id: null, updated_at: nowIso })
       .or('is_active.eq.true,status.eq.active')
       .not('ends_at', 'is', null)
       .lte('ends_at', nowIso)
       .select('id');
+    if (isSchemaNotMigratedError(placeRes.error)) {
+      placeRes = await supabase
+        .from('ad_placements')
+        .update({ status: 'expired', is_active: false, updated_at: nowIso })
+        .or('is_active.eq.true,status.eq.active')
+        .not('ends_at', 'is', null)
+        .lte('ends_at', nowIso)
+        .select('id');
+    }
+
+    // Expire active 7-day ad_orders and unpaid 24-hour reservation holds (graceful if not migrated)
+    const expActiveOrders = await supabase
+      .from('ad_orders')
+      .update({ order_status: 'expired', updated_at: nowIso })
+      .eq('order_status', 'active')
+      .not('ends_at', 'is', null)
+      .lte('ends_at', nowIso)
+      .select('id');
+
+    if (!isSchemaNotMigratedError(expActiveOrders.error)) {
+      const expUnpaidRes = await supabase
+        .from('ad_orders')
+        .update({
+          order_status: 'expired',
+          payment_status: 'failed',
+          rejection_reason:
+            '24 saat içinde ödeme doğrulaması tamamlanmadığı için rezervasyon süresi doldu.',
+          updated_at: nowIso,
+        })
+        .eq('payment_status', 'pending')
+        .in('order_status', ['pending_payment', 'awaiting_approval'])
+        .not('reservation_expires_at', 'is', null)
+        .lte('reservation_expires_at', nowIso)
+        .select('id');
+
+      const expiredOrderIds = [
+        ...((expActiveOrders.data || []) as Array<{ id: number }>).map((r) => Number(r.id)),
+        ...((expUnpaidRes.data || []) as Array<{ id: number }>).map((r) => Number(r.id)),
+      ];
+
+      await supabase
+        .from('ad_slot_reservations')
+        .update({ status: 'expired', updated_at: nowIso })
+        .in('status', ['reserved', 'active'])
+        .not('expires_at', 'is', null)
+        .lte('expires_at', nowIso);
+
+      if (expiredOrderIds.length > 0) {
+        await supabase
+          .from('ad_slot_reservations')
+          .update({ status: 'expired', updated_at: nowIso })
+          .in('order_id', expiredOrderIds)
+          .in('status', ['reserved', 'active']);
+      }
+    }
 
     return {
       expiredCampaigns: Array.isArray(campRes.data) ? campRes.data.length : 0,
       expiredPlacements: Array.isArray(placeRes.data) ? placeRes.data.length : 0,
     };
+  }
+
+  async function getSupabaseOccupiedSlotKeys(): Promise<Set<string>> {
+    await expireEndedSupabaseAds();
+    const supabase = client();
+    const nowMs = Date.now();
+    const occupied = new Set<string>();
+
+    const placeRes = await supabase
+      .from('ad_placements')
+      .select('slot_key, ends_at')
+      .eq('is_active', true)
+      .eq('status', 'active');
+    if (!placeRes.error && placeRes.data) {
+      for (const r of placeRes.data as Array<Record<string, unknown>>) {
+        const endsMs = parseTimestampUtcMs(r.ends_at != null ? String(r.ends_at) : null);
+        if (endsMs === null || endsMs > nowMs) {
+          occupied.add(String(r.slot_key));
+        }
+      }
+    }
+
+    const resvRes = await supabase
+      .from('ad_slot_reservations')
+      .select('slot_key, expires_at')
+      .in('status', ['reserved', 'active']);
+    if (!isSchemaNotMigratedError(resvRes.error) && !resvRes.error && resvRes.data) {
+      for (const r of resvRes.data as Array<Record<string, unknown>>) {
+        const expMs = parseTimestampUtcMs(r.expires_at != null ? String(r.expires_at) : null);
+        if (expMs === null || expMs > nowMs) {
+          occupied.add(String(r.slot_key));
+        }
+      }
+    }
+
+    return occupied;
+  }
+
+  async function enrichPlacementsWithOrdersSupabase(rows: Array<Record<string, unknown>>): Promise<AdPlacementRecord[]> {
+    const supabase = client();
+    const resvRes = await supabase
+      .from('ad_slot_reservations')
+      .select('slot_key, order_id, status, expires_at')
+      .in('status', ['reserved', 'active']);
+
+    if (isSchemaNotMigratedError(resvRes.error)) {
+      return rows.map((r) => formatPlacementRowSupabase(r));
+    }
+
+    const resvBySlot = new Map<
+      string,
+      { order_id: number; status: 'reserved' | 'active'; expires_at: string | null }
+    >();
+    for (const rv of (resvRes.data || []) as Array<Record<string, unknown>>) {
+      resvBySlot.set(String(rv.slot_key), {
+        order_id: Number(rv.order_id),
+        status: rv.status === 'active' ? 'active' : 'reserved',
+        expires_at: rv.expires_at != null ? String(rv.expires_at) : null,
+      });
+    }
+
+    const orderIds = new Set<number>();
+    for (const r of rows) {
+      if (r.order_id != null) orderIds.add(Number(r.order_id));
+      const rv = resvBySlot.get(String(r.slot_key));
+      if (rv) orderIds.add(rv.order_id);
+    }
+
+    const ordersById = new Map<number, Record<string, unknown>>();
+    let usersMap = new Map<string, { username: string; email: string }>();
+    if (orderIds.size > 0) {
+      const ordRes = await supabase
+        .from('ad_orders')
+        .select('id, order_code, server_name, contact_info, order_status, payment_status, user_id')
+        .in('id', [...orderIds]);
+      if (!ordRes.error && ordRes.data) {
+        const userIds: string[] = [];
+        for (const o of ordRes.data as Array<Record<string, unknown>>) {
+          ordersById.set(Number(o.id), o);
+          if (o.user_id) userIds.push(String(o.user_id));
+        }
+        usersMap = await fetchUsersMap(userIds);
+      }
+    }
+
+    return rows.map((r) => {
+      const slotKey = String(r.slot_key);
+      const rv = resvBySlot.get(slotKey);
+      const oid = r.order_id != null ? Number(r.order_id) : rv?.order_id;
+      const ord = oid != null ? ordersById.get(oid) : undefined;
+      const uMeta = ord?.user_id ? usersMap.get(String(ord.user_id)) : undefined;
+      return formatPlacementRowSupabase(r, {
+        order_id: oid,
+        order_code: ord?.order_code ? String(ord.order_code) : undefined,
+        order_server_name: ord?.server_name ? String(ord.server_name) : undefined,
+        order_username: uMeta?.username,
+        order_contact_info: ord?.contact_info ? String(ord.contact_info) : undefined,
+        order_status: ord?.order_status ? (String(ord.order_status) as AdOrderStatus) : undefined,
+        order_payment_status: ord?.payment_status
+          ? (String(ord.payment_status) as AdOrderPaymentStatus)
+          : undefined,
+        reservation_status: rv?.status,
+        reservation_expires_at: rv?.expires_at ?? null,
+      });
+    });
   }
 
   return {
@@ -1616,7 +1931,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           rows = assertOk(refreshed, 'listAdminPlacements:refresh') || rows;
         }
       }
-      return rows.map((r) => formatPlacementRowSupabase(r as Record<string, unknown>));
+      return await enrichPlacementsWithOrdersSupabase(rows as Array<Record<string, unknown>>);
     },
 
     async updateAdPlacement(slotOrId, input) {
@@ -1684,6 +1999,12 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           : 'inactive';
       const nextCampaignId =
         input.campaign_id !== undefined ? input.campaign_id : (existing.campaign_id as number | null);
+      const nextOrderId =
+        input.order_id !== undefined
+          ? input.order_id
+          : isActive
+            ? (existing.order_id != null ? Number(existing.order_id) : null)
+            : null;
       const nextTitle = input.title !== undefined ? input.title : String(existing.title || '');
       const nextSubtitle =
         input.subtitle !== undefined ? input.subtitle : String(existing.subtitle || '');
@@ -1718,33 +2039,53 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           ? Math.max(1, Number(input.popup_cooldown_hours))
           : Number(existing.popup_cooldown_hours || 12);
 
-      const updated = assertSingle(
-        await supabase
+      const updatePayload: Record<string, unknown> = {
+        is_active: isActive,
+        campaign_id: nextCampaignId,
+        order_id: nextOrderId,
+        title: nextTitle,
+        subtitle: nextSubtitle,
+        image_url: nextImageUrl,
+        target_url: nextTargetUrl,
+        starts_at: nextStartsAt,
+        ends_at: nextEndsAt,
+        popup_cooldown_hours: nextCooldownHours,
+        status,
+        device_type:
+          input.device_type === 'desktop' || input.device_type === 'mobile'
+            ? input.device_type
+            : (String(existing.device_type) as 'desktop' | 'mobile'),
+        updated_at: nowIso,
+      };
+
+      let updRes = await supabase
+        .from('ad_placements')
+        .update(updatePayload)
+        .eq('id', Number(existing.id))
+        .select(
+          '*, advertising_campaigns(server_name, banner_title, banner_subtitle, banner_image, target_url)'
+        )
+        .single();
+      if (isSchemaNotMigratedError(updRes.error)) {
+        const { order_id: _omit, ...fallbackPayload } = updatePayload;
+        updRes = await supabase
           .from('ad_placements')
-          .update({
-            is_active: isActive,
-            campaign_id: nextCampaignId,
-            title: nextTitle,
-            subtitle: nextSubtitle,
-            image_url: nextImageUrl,
-            target_url: nextTargetUrl,
-            starts_at: nextStartsAt,
-            ends_at: nextEndsAt,
-            popup_cooldown_hours: nextCooldownHours,
-            status,
-            device_type:
-              input.device_type === 'desktop' || input.device_type === 'mobile'
-                ? input.device_type
-                : (String(existing.device_type) as 'desktop' | 'mobile'),
-            updated_at: nowIso,
-          })
+          .update(fallbackPayload)
           .eq('id', Number(existing.id))
           .select(
             '*, advertising_campaigns(server_name, banner_title, banner_subtitle, banner_image, target_url)'
           )
-          .single(),
-        'updateAdPlacement:update'
-      );
+          .single();
+      }
+      const updated = assertSingle(updRes, 'updateAdPlacement:update');
+
+      if (!isActive) {
+        await supabase
+          .from('ad_slot_reservations')
+          .update({ status: 'released', updated_at: nowIso })
+          .eq('slot_key', String(existing.slot_key))
+          .in('status', ['reserved', 'active']);
+      }
 
       // Ensure referenced uploaded media asset is approved when admin activates a placement
       if (isActive && nextImageUrl.startsWith('/api/ads/media/')) {
@@ -1766,25 +2107,35 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             ? 'mobile_popup'
             : null;
       if (pairedMobileSlot) {
-        await supabase
+        const pairPayload: Record<string, unknown> = {
+          is_active: isActive,
+          campaign_id: nextCampaignId,
+          order_id: nextOrderId,
+          title: nextTitle,
+          subtitle: nextSubtitle,
+          image_url: nextImageUrl,
+          target_url: nextTargetUrl,
+          starts_at: nextStartsAt,
+          ends_at: nextEndsAt,
+          popup_cooldown_hours: nextCooldownHours,
+          status,
+          updated_at: nowIso,
+        };
+        const pairRes = await supabase
           .from('ad_placements')
-          .update({
-            is_active: isActive,
-            campaign_id: nextCampaignId,
-            title: nextTitle,
-            subtitle: nextSubtitle,
-            image_url: nextImageUrl,
-            target_url: nextTargetUrl,
-            starts_at: nextStartsAt,
-            ends_at: nextEndsAt,
-            popup_cooldown_hours: nextCooldownHours,
-            status,
-            updated_at: nowIso,
-          })
+          .update(pairPayload)
           .eq('slot_key', pairedMobileSlot);
+        if (isSchemaNotMigratedError(pairRes.error)) {
+          const { order_id: _omitPair, ...fallbackPair } = pairPayload;
+          await supabase
+            .from('ad_placements')
+            .update(fallbackPair)
+            .eq('slot_key', pairedMobileSlot);
+        }
       }
 
-      return formatPlacementRowSupabase(updated);
+      const [enriched] = await enrichPlacementsWithOrdersSupabase([updated as Record<string, unknown>]);
+      return enriched;
     },
 
     async getAdminAnalytics() {
@@ -3402,6 +3753,608 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         closedCount: Number(closedRes.count || 0),
         unreadTotal,
       };
+    },
+
+    async listPublicAdProducts() {
+      const supabase = client();
+      const res = await supabase
+        .from('ad_products')
+        .select('*')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true })
+        .order('id', { ascending: true });
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return [];
+        throw new Error(formatPgError(res.error, 'listPublicAdProducts', res.status));
+      }
+      const occupied = await getSupabaseOccupiedSlotKeys();
+      return (res.data || []).map((r) =>
+        formatAdProductPublicSupabase(r as Record<string, unknown>, occupied)
+      );
+    },
+
+    async listAdminAdProducts() {
+      const supabase = client();
+      const res = await supabase
+        .from('ad_products')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('id', { ascending: true });
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return [];
+        throw new Error(formatPgError(res.error, 'listAdminAdProducts', res.status));
+      }
+      const occupied = await getSupabaseOccupiedSlotKeys();
+      return (res.data || []).map((r) =>
+        formatAdProductAdminSupabase(r as Record<string, unknown>, occupied)
+      );
+    },
+
+    async updateAdminAdProduct(keyOrId, input) {
+      const supabase = client();
+      const idNum = toPositiveInt(keyOrId);
+      const getRes = idNum
+        ? await supabase.from('ad_products').select('*').eq('id', idNum).maybeSingle()
+        : await supabase.from('ad_products').select('*').eq('product_key', String(keyOrId)).maybeSingle();
+      if (getRes.error) {
+        if (isSchemaNotMigratedError(getRes.error)) return null;
+        throw new Error(formatPgError(getRes.error, 'updateAdminAdProduct:get', getRes.status));
+      }
+      const existing = getRes.data as Record<string, unknown> | null;
+      if (!existing) return null;
+
+      const nowIso = new Date().toISOString();
+      const updated = assertSingle(
+        await supabase
+          .from('ad_products')
+          .update({
+            name: input.name !== undefined ? input.name.trim() : String(existing.name),
+            description:
+              input.description !== undefined
+                ? input.description.trim()
+                : String(existing.description),
+            price_tl:
+              input.price_tl !== undefined
+                ? Math.max(0, Number(input.price_tl))
+                : Number(existing.price_tl),
+            duration_days: FIXED_AD_DURATION_DAYS,
+            is_active:
+              input.is_active !== undefined ? Boolean(input.is_active) : Boolean(existing.is_active),
+            updated_at: nowIso,
+          })
+          .eq('id', Number(existing.id))
+          .select('*')
+          .single(),
+        'updateAdminAdProduct:update'
+      );
+
+      const occupied = await getSupabaseOccupiedSlotKeys();
+      return formatAdProductAdminSupabase(updated, occupied);
+    },
+
+    async createUserAdOrder(userId, input) {
+      const cleanUid = toUuidOrNull(userId);
+      if (!cleanUid) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Kullanıcı bulunamadı.' };
+      }
+
+      const supabase = client();
+      const occupied = await getSupabaseOccupiedSlotKeys();
+
+      const prodRes = await supabase
+        .from('ad_products')
+        .select('*')
+        .eq('product_key', input.product_key)
+        .maybeSingle();
+      if (prodRes.error) {
+        if (isSchemaNotMigratedError(prodRes.error)) {
+          return { ok: false, code: 'NOT_FOUND', error: 'Reklam sipariş tabloları henüz güncellenmedi.' };
+        }
+        throw new Error(formatPgError(prodRes.error, 'createUserAdOrder:product', prodRes.status));
+      }
+      const product = prodRes.data as Record<string, unknown> | null;
+      if (!product) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Seçilen reklam ürünü bulunamadı.' };
+      }
+      if (!Boolean(product.is_active)) {
+        return { ok: false, code: 'INACTIVE', error: 'Bu reklam ürünü şu anda satışa kapalıdır.' };
+      }
+
+      let candidateSliders: AdPlacementSlotKey[] = [];
+      let initialSlots: AdPlacementSlotKey[] = [];
+      if (input.product_key === 'wide_package') {
+        if (!WIDE_PACKAGE_SLOTS.every((s) => !occupied.has(s))) {
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error:
+              'Geniş Reklam Alanı Paketi (Sol + Sağ + Üst) için alanlardan en az biri şu anda dolu veya rezerve edilmiş durumda.',
+          };
+        }
+        initialSlots = [...WIDE_PACKAGE_SLOTS];
+      } else if (input.product_key === 'popup_ad') {
+        if (!POPUP_AD_SLOTS.every((s) => !occupied.has(s))) {
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Giriş Pop-up Reklamı alanı şu anda dolu veya rezerve edilmiş durumda.',
+          };
+        }
+        initialSlots = [...POPUP_AD_SLOTS];
+      } else {
+        candidateSliders = SLIDER_AD_SLOTS.filter((s) => !occupied.has(s));
+        if (candidateSliders.length === 0) {
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Orta alan slider reklamlarının tamamı şu anda dolu veya rezerve edilmiş durumda.',
+          };
+        }
+        initialSlots = [candidateSliders[0]];
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const reservationExpiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+      const orderCode = generateAdOrderCode();
+
+      const insertedOrder = assertSingle(
+        await supabase
+          .from('ad_orders')
+          .insert({
+            order_code: orderCode,
+            user_id: cleanUid,
+            product_id: Number(product.id),
+            product_key: input.product_key,
+            product_name_snapshot: String(product.name),
+            allocated_slots: initialSlots,
+            server_name: input.server_name,
+            contact_name: input.contact_name,
+            contact_info: input.contact_info,
+            ad_title: input.ad_title,
+            ad_description: input.ad_description,
+            image_url: input.image_url,
+            image_asset_id: input.image_asset_id,
+            target_url: input.target_url,
+            price_tl: Number(product.price_tl),
+            duration_days: FIXED_AD_DURATION_DAYS,
+            payment_method: input.payment_method,
+            sender_name: input.sender_name,
+            payment_status: 'pending',
+            order_status: 'pending_payment',
+            reservation_expires_at: reservationExpiresAt,
+            created_at: nowIso,
+            updated_at: nowIso,
+          })
+          .select('*')
+          .single(),
+        'createUserAdOrder:insertOrder'
+      );
+
+      const orderId = Number(insertedOrder.id);
+
+      // Atomic reservation insert protected by idx_ad_slot_reservations_unique_busy
+      if (input.product_key === 'slider_ad') {
+        let lockedSlot: AdPlacementSlotKey | null = null;
+        for (const sliderSlot of candidateSliders) {
+          const resvInsert = await supabase.from('ad_slot_reservations').insert({
+            order_id: orderId,
+            slot_key: sliderSlot,
+            status: 'reserved',
+            expires_at: reservationExpiresAt,
+            created_at: nowIso,
+            updated_at: nowIso,
+          });
+          if (!resvInsert.error) {
+            lockedSlot = sliderSlot;
+            break;
+          }
+          if (!isPgUniqueViolation(resvInsert.error)) {
+            await supabase.from('ad_orders').delete().eq('id', orderId);
+            throw new Error(formatPgError(resvInsert.error, 'createUserAdOrder:sliderLock', resvInsert.status));
+          }
+        }
+        if (!lockedSlot) {
+          await supabase.from('ad_orders').delete().eq('id', orderId);
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Orta alan slider reklamlarının tamamı şu anda dolu veya rezerve edilmiş durumda.',
+          };
+        }
+        if (lockedSlot !== initialSlots[0]) {
+          await supabase
+            .from('ad_orders')
+            .update({ allocated_slots: [lockedSlot], updated_at: nowIso })
+            .eq('id', orderId);
+        }
+      } else {
+        for (const slotKey of initialSlots) {
+          const resvInsert = await supabase.from('ad_slot_reservations').insert({
+            order_id: orderId,
+            slot_key: slotKey,
+            status: 'reserved',
+            expires_at: reservationExpiresAt,
+            created_at: nowIso,
+            updated_at: nowIso,
+          });
+          if (resvInsert.error) {
+            await supabase.from('ad_slot_reservations').delete().eq('order_id', orderId);
+            await supabase.from('ad_orders').delete().eq('id', orderId);
+            if (isPgUniqueViolation(resvInsert.error)) {
+              return {
+                ok: false,
+                code: 'CONFLICT',
+                error: 'Seçilen reklam alanı eş zamanlı başka bir sipariş tarafından ayrıldı.',
+              };
+            }
+            throw new Error(formatPgError(resvInsert.error, 'createUserAdOrder:lock', resvInsert.status));
+          }
+        }
+      }
+
+      return { ok: true, order: formatUserAdOrderSupabase(insertedOrder) };
+    },
+
+    async listUserAdOrders(userId) {
+      await expireEndedSupabaseAds();
+      const cleanUid = toUuidOrNull(userId);
+      if (!cleanUid) return [];
+      const supabase = client();
+      const res = await supabase
+        .from('ad_orders')
+        .select('*')
+        .eq('user_id', cleanUid)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false });
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return [];
+        throw new Error(formatPgError(res.error, 'listUserAdOrders', res.status));
+      }
+      return (res.data || []).map((r) => formatUserAdOrderSupabase(r as Record<string, unknown>));
+    },
+
+    async cancelUserAdOrder(userId, orderId) {
+      await expireEndedSupabaseAds();
+      const cleanUid = toUuidOrNull(userId);
+      const idNum = toPositiveInt(orderId);
+      if (!cleanUid || !idNum) return false;
+
+      const supabase = client();
+      const res = await supabase
+        .from('ad_orders')
+        .select('*')
+        .eq('id', idNum)
+        .eq('user_id', cleanUid)
+        .maybeSingle();
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return false;
+        throw new Error(formatPgError(res.error, 'cancelUserAdOrder:get', res.status));
+      }
+      const existing = res.data as Record<string, unknown> | null;
+      if (!existing) return false;
+
+      const orderStatus = String(existing.order_status);
+      const paymentStatus = String(existing.payment_status);
+      if (
+        paymentStatus !== 'pending' ||
+        (orderStatus !== 'pending_payment' && orderStatus !== 'awaiting_approval')
+      ) {
+        return false;
+      }
+
+      const nowIso = new Date().toISOString();
+      assertOk(
+        await supabase
+          .from('ad_orders')
+          .update({
+            order_status: 'cancelled',
+            payment_status: 'cancelled',
+            rejection_reason: 'Sipariş kullanıcı tarafından iptal edildi.',
+            updated_at: nowIso,
+          })
+          .eq('id', idNum),
+        'cancelUserAdOrder:update'
+      );
+
+      await supabase
+        .from('ad_slot_reservations')
+        .update({ status: 'released', updated_at: nowIso })
+        .eq('order_id', idNum)
+        .in('status', ['reserved', 'active']);
+
+      return true;
+    },
+
+    async listAdminAdOrders() {
+      await expireEndedSupabaseAds();
+      const supabase = client();
+      const res = await supabase
+        .from('ad_orders')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false });
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) return [];
+        throw new Error(formatPgError(res.error, 'listAdminAdOrders', res.status));
+      }
+      const rows = (res.data || []) as Array<Record<string, unknown>>;
+      const usersMap = await fetchUsersMap(
+        rows.map((r) => String(r.user_id || '')).filter(Boolean)
+      );
+      const priority: Record<string, number> = {
+        awaiting_approval: 0,
+        pending_payment: 1,
+        active: 2,
+        paused: 3,
+      };
+      return rows
+        .map((r) => formatAdminAdOrderSupabase(r, usersMap.get(String(r.user_id || ''))))
+        .sort((a, b) => {
+          const pA = priority[a.order_status] ?? 4;
+          const pB = priority[b.order_status] ?? 4;
+          if (pA !== pB) return pA - pB;
+          return b.id - a.id;
+        });
+    },
+
+    async reviewAdminAdOrder(orderId, adminId, action, opts) {
+      await expireEndedSupabaseAds();
+      const idNum = toPositiveInt(orderId);
+      const cleanAdminId = toUuidOrNull(adminId);
+      if (!idNum || !cleanAdminId) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam siparişi bulunamadı.' };
+      }
+
+      const supabase = client();
+      const res = await supabase.from('ad_orders').select('*').eq('id', idNum).maybeSingle();
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) {
+          return { ok: false, code: 'NOT_FOUND', error: 'Reklam sipariş tabloları henüz güncellenmedi.' };
+        }
+        throw new Error(formatPgError(res.error, 'reviewAdminAdOrder:get', res.status));
+      }
+      const existing = res.data as Record<string, unknown> | null;
+      if (!existing) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam siparişi bulunamadı.' };
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const allocatedSlots = parseJsonSafe<AdPlacementSlotKey[]>(existing.allocated_slots, []);
+
+      const enrichOrder = async (row: Record<string, unknown>): Promise<AdminAdOrderRecord> => {
+        const usersMap = await fetchUsersMap([String(row.user_id || '')].filter(Boolean));
+        return formatAdminAdOrderSupabase(row, usersMap.get(String(row.user_id || '')));
+      };
+
+      if (action === 'confirm_payment') {
+        const nextOrderStatus =
+          String(existing.order_status) === 'pending_payment'
+            ? 'awaiting_approval'
+            : String(existing.order_status);
+        const updated = assertSingle(
+          await supabase
+            .from('ad_orders')
+            .update({
+              payment_status: 'paid',
+              order_status: nextOrderStatus,
+              payment_verified_by: cleanAdminId,
+              payment_verified_at: nowIso,
+              admin_note: opts?.admin_note ?? existing.admin_note,
+              updated_at: nowIso,
+            })
+            .eq('id', idNum)
+            .select('*')
+            .single(),
+          'reviewAdminAdOrder:confirmPayment'
+        );
+        return { ok: true, order: await enrichOrder(updated) };
+      }
+
+      if (action === 'approve_and_activate') {
+        const willBePaid =
+          String(existing.payment_status) === 'paid' || opts?.confirm_payment === true;
+        if (!willBePaid) {
+          return {
+            ok: false,
+            code: 'PAYMENT_REQUIRED',
+            error:
+              'Ödeme doğrulanmadan reklam siparişi yayına alınamaz. Önce ödemeyi onaylayın.',
+          };
+        }
+        if (allocatedSlots.length === 0) {
+          return {
+            ok: false,
+            code: 'INVALID',
+            error: 'Bu siparişe atanmış reklam yerleşim alanı bulunamadı.',
+          };
+        }
+
+        // Verify no conflicting placement or reservation holds any allocated slot
+        const [placeCheck, resvCheck] = await Promise.all([
+          supabase
+            .from('ad_placements')
+            .select('slot_key, order_id, ends_at')
+            .in('slot_key', allocatedSlots)
+            .eq('is_active', true)
+            .eq('status', 'active'),
+          supabase
+            .from('ad_slot_reservations')
+            .select('slot_key, order_id, expires_at')
+            .in('slot_key', allocatedSlots)
+            .in('status', ['reserved', 'active'])
+            .neq('order_id', idNum),
+        ]);
+
+        for (const p of (placeCheck.data || []) as Array<Record<string, unknown>>) {
+          const endsMs = parseTimestampUtcMs(p.ends_at != null ? String(p.ends_at) : null);
+          if ((endsMs === null || endsMs > nowMs) && (p.order_id == null || Number(p.order_id) !== idNum)) {
+            return {
+              ok: false,
+              code: 'CONFLICT',
+              error: `Reklam alanı (${String(p.slot_key)}) şu anda başka bir aktif reklam tarafından kullanılıyor.`,
+            };
+          }
+        }
+        for (const rv of (resvCheck.data || []) as Array<Record<string, unknown>>) {
+          const expMs = parseTimestampUtcMs(rv.expires_at != null ? String(rv.expires_at) : null);
+          if (expMs === null || expMs > nowMs) {
+            return {
+              ok: false,
+              code: 'CONFLICT',
+              error: `Reklam alanı (${String(rv.slot_key)}) başka bir aktif sipariş için rezerve edilmiş.`,
+            };
+          }
+        }
+
+        const startsAt = nowIso;
+        const endsAt = new Date(nowMs + FIXED_AD_DURATION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+        const updated = assertSingle(
+          await supabase
+            .from('ad_orders')
+            .update({
+              payment_status: 'paid',
+              order_status: 'active',
+              starts_at: startsAt,
+              ends_at: endsAt,
+              payment_verified_by: existing.payment_verified_by ?? cleanAdminId,
+              payment_verified_at: existing.payment_verified_at ?? nowIso,
+              approved_by: cleanAdminId,
+              approved_at: nowIso,
+              admin_note: opts?.admin_note ?? existing.admin_note,
+              rejection_reason: null,
+              updated_at: nowIso,
+            })
+            .eq('id', idNum)
+            .select('*')
+            .single(),
+          'reviewAdminAdOrder:activateOrder'
+        );
+
+        await supabase
+          .from('ad_slot_reservations')
+          .update({ status: 'released', updated_at: nowIso })
+          .eq('order_id', idNum);
+
+        for (const slotKey of allocatedSlots) {
+          await supabase.from('ad_slot_reservations').insert({
+            order_id: idNum,
+            slot_key: slotKey,
+            status: 'active',
+            expires_at: endsAt,
+            created_at: nowIso,
+            updated_at: nowIso,
+          });
+
+          const slotPatch = {
+            is_active: true,
+            status: 'active',
+            order_id: idNum,
+            campaign_id: null,
+            title: String(existing.ad_title || ''),
+            subtitle: String(existing.ad_description || ''),
+            image_url: String(existing.image_url || ''),
+            target_url: String(existing.target_url || ''),
+            starts_at: startsAt,
+            ends_at: endsAt,
+            updated_at: nowIso,
+          };
+
+          await supabase.from('ad_placements').update(slotPatch).eq('slot_key', slotKey);
+          const pairedMobile =
+            slotKey === 'desktop_top'
+              ? 'mobile_top'
+              : slotKey === 'desktop_popup'
+                ? 'mobile_popup'
+                : null;
+          if (pairedMobile) {
+            await supabase.from('ad_placements').update(slotPatch).eq('slot_key', pairedMobile);
+          }
+        }
+
+        if (existing.image_asset_id != null) {
+          await supabase
+            .from('ad_media_assets')
+            .update({ approval_status: 'approved' })
+            .eq('id', Number(existing.image_asset_id));
+        }
+
+        return { ok: true, order: await enrichOrder(updated) };
+      }
+
+      if (action === 'pause') {
+        const updated = assertSingle(
+          await supabase
+            .from('ad_orders')
+            .update({
+              order_status: 'paused',
+              admin_note: opts?.admin_note ?? existing.admin_note,
+              updated_at: nowIso,
+            })
+            .eq('id', idNum)
+            .select('*')
+            .single(),
+          'reviewAdminAdOrder:pause'
+        );
+
+        await supabase
+          .from('ad_placements')
+          .update({ is_active: false, status: 'inactive', updated_at: nowIso })
+          .eq('order_id', idNum);
+
+        return { ok: true, order: await enrichOrder(updated) };
+      }
+
+      // reject, cancel, fail_payment
+      const nextOrderStatus: AdOrderStatus = action === 'cancel' ? 'cancelled' : 'rejected';
+      const nextPaymentStatus: AdOrderPaymentStatus =
+        action === 'fail_payment'
+          ? 'failed'
+          : action === 'cancel'
+            ? String(existing.payment_status) === 'paid'
+              ? 'paid'
+              : 'cancelled'
+            : String(existing.payment_status) === 'paid'
+              ? 'paid'
+              : 'rejected';
+      const reason =
+        opts?.reason?.trim() ||
+        (action === 'fail_payment'
+          ? 'Ödeme banka hesabında doğrulanamadı.'
+          : action === 'cancel'
+            ? 'Sipariş yönetici tarafından iptal edildi.'
+            : 'Sipariş yönetici tarafından reddedildi.');
+
+      const updated = assertSingle(
+        await supabase
+          .from('ad_orders')
+          .update({
+            order_status: nextOrderStatus,
+            payment_status: nextPaymentStatus,
+            rejection_reason: reason,
+            admin_note: opts?.admin_note ?? existing.admin_note,
+            updated_at: nowIso,
+          })
+          .eq('id', idNum)
+          .select('*')
+          .single(),
+        'reviewAdminAdOrder:reject'
+      );
+
+      await supabase
+        .from('ad_slot_reservations')
+        .update({ status: 'released', updated_at: nowIso })
+        .eq('order_id', idNum)
+        .in('status', ['reserved', 'active']);
+
+      await supabase
+        .from('ad_placements')
+        .update({ is_active: false, status: 'inactive', order_id: null, updated_at: nowIso })
+        .eq('order_id', idNum);
+
+      return { ok: true, order: await enrichOrder(updated) };
     },
   };
 }

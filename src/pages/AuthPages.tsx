@@ -4,10 +4,19 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest } from '../lib/api.ts';
 
+function getSafeRedirectPath(search: string): string | null {
+  const raw = new URLSearchParams(search).get('redirect');
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null;
+  return trimmed;
+}
+
 export function LoginPage() {
   const { login, bootstrapAdmin, bootstrapStatus, loading: authLoading, refreshBootstrap } = useAuth();
   const { navigate, search, setSeoMeta } = useRouter();
   const autoSetup = new URLSearchParams(search).get('setup') === 'admin';
+  const redirectTarget = getSafeRedirectPath(search);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -38,7 +47,7 @@ export function LoginPage() {
     setSubmitting(true);
     try {
       const loggedIn = await login(email, password);
-      navigate(loggedIn.role === 'admin' ? '/admin' : '/panel');
+      navigate(redirectTarget || (loggedIn.role === 'admin' ? '/admin' : '/panel'));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Giriş yapılamadı.');
     } finally {
@@ -131,7 +140,13 @@ export function LoginPage() {
             <span>Henüz hesabınız yok mu?</span>
             <button
               type="button"
-              onClick={() => navigate('/kayit')}
+              onClick={() =>
+                navigate(
+                  redirectTarget
+                    ? `/kayit?redirect=${encodeURIComponent(redirectTarget)}`
+                    : '/kayit'
+                )
+              }
               className="font-semibold text-[#E8C966] hover:underline cursor-pointer"
             >
               Kayıt Ol
@@ -229,7 +244,8 @@ export function LoginPage() {
 
 export function RegisterPage() {
   const { register } = useAuth();
-  const { navigate, setSeoMeta } = useRouter();
+  const { navigate, search, setSeoMeta } = useRouter();
+  const redirectTarget = getSafeRedirectPath(search);
 
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
@@ -260,7 +276,7 @@ export function RegisterPage() {
         discord_tag: discordTag || undefined,
         password,
       });
-      navigate('/panel');
+      navigate(redirectTarget || '/panel');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Kayıt tamamlanamadı.');
     } finally {
@@ -383,7 +399,11 @@ export function RegisterPage() {
           <span>Zaten üye misiniz?</span>
           <button
             type="button"
-            onClick={() => navigate('/giris')}
+            onClick={() =>
+              navigate(
+                redirectTarget ? `/giris?redirect=${encodeURIComponent(redirectTarget)}` : '/giris'
+              )
+            }
             className="font-semibold text-[#E8C966] hover:underline cursor-pointer"
           >
             Giriş Yap
