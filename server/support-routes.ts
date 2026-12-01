@@ -206,6 +206,14 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
       return { ok: true };
     }
 
+    if (user) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Kayıtlı kullanıcı oturumuyla misafir destek görüşmesine erişilemez.',
+      };
+    }
+
     if (!conv.guest_token_hash) {
       return {
         ok: false,
@@ -243,23 +251,15 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
     const visitorHash = resolveVisitorHash(c);
     const body = await deps.readBody(c);
 
-    // 1. Reuse existing open conversation if available
-    const existing = await store.findOpenSupportConversation({
-      userId: user?.id ?? null,
-      guestTokenHash: guest.tokenHash,
-    });
+    // 1. Reuse existing open conversation strictly scoped to authenticated user OR guest token
+    const existing = await store.findOpenSupportConversation(
+      user
+        ? { userId: user.id, guestTokenHash: null }
+        : { userId: null, guestTokenHash: guest.tokenHash }
+    );
 
     if (existing) {
-      // If a guest started a chat and then logged in, safely link ownership to the logged-in user
       let activeConv = existing;
-      if (user && activeConv.user_id == null) {
-        const linked = await store.updateSupportConversation(activeConv.id, {
-          visitorName: user.username || user.full_name || activeConv.visitor_name,
-          visitorEmail: user.email || activeConv.visitor_email,
-        });
-        if (linked) activeConv = linked;
-      }
-
       const authCheck = authorizeConversationOwner(c, activeConv);
       if (!authCheck.ok) {
         return c.json({ error: authCheck.error }, authCheck.status);
@@ -365,10 +365,11 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
       if (!user && !guest.tokenHash) {
         return c.json({ conversation: null, messages: [] });
       }
-      conv = await store.findOpenSupportConversation({
-        userId: user?.id ?? null,
-        guestTokenHash: guest.tokenHash,
-      });
+      conv = await store.findOpenSupportConversation(
+        user
+          ? { userId: user.id, guestTokenHash: null }
+          : { userId: null, guestTokenHash: guest.tokenHash }
+      );
       if (!conv) {
         return c.json({ conversation: null, messages: [] });
       }
@@ -491,6 +492,25 @@ export function registerSupportRoutes(app: Hono<ApiAppEnv>, deps: SupportRouteDe
         isAuthenticatedUser: Boolean(user),
         apiKey: runtime.geminiApiKey,
       });
+
+      // Re-check conversation mode in case an admin joined or handoff/close occurred mid-flight
+      const latestConv = await store.getSupportConversationById(conv.id);
+      if (
+        !latestConv ||
+        latestConv.status === 'closed' ||
+        latestConv.mode === 'human' ||
+        latestConv.mode === 'waiting_admin' ||
+        latestConv.mode === 'closed'
+      ) {
+        return c.json(
+          {
+            conversation: sanitizeConversationForUser(latestConv ?? savedUserTurn.conversation),
+            userMessage: sanitizeMessage(savedUserTurn.message),
+            aiMessage: null,
+          },
+          201
+        );
+      }
 
       const savedAiTurn = await store.addSupportMessage({
         conversationId: conv.id,

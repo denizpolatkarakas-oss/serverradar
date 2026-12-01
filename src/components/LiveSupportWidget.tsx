@@ -108,10 +108,11 @@ async function supportFetch<T>(
   const authToken = getAuthToken();
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
-  }
-  const guestToken = readStoredGuestToken();
-  if (guestToken) {
-    headers.set('X-Support-Guest-Token', guestToken);
+  } else {
+    const guestToken = readStoredGuestToken();
+    if (guestToken) {
+      headers.set('X-Support-Guest-Token', guestToken);
+    }
   }
 
   const controller = new AbortController();
@@ -139,7 +140,7 @@ async function supportFetch<T>(
 
   const data = (await res.json().catch(() => ({}))) as SupportClientErrorPayload & T;
   if (!res.ok) {
-    if ((res.status === 401 || res.status === 403) && !authToken && guestToken) {
+    if ((res.status === 401 || res.status === 403) && !authToken && readStoredGuestToken()) {
       writeStoredGuestToken(null);
     }
     const errMsg =
@@ -204,6 +205,7 @@ export function LiveSupportWidget() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevUserIdRef = useRef<string | number | null | undefined>(undefined);
   const lastMessageIdRef = useRef<number>(0);
+  const inFlightPollRef = useRef<boolean>(false);
 
   useEffect(() => {
     lastMessageIdRef.current = messages.length > 0 ? messages[messages.length - 1].id : 0;
@@ -290,16 +292,17 @@ export function LiveSupportWidget() {
   // Load or start session whenever widget opens and no conversation is loaded
   useEffect(() => {
     if (isAdminRoute || authLoading || !isOpen) return;
-    if (!conversation && !isBootstrapping) {
+    if (!conversation && !isBootstrapping && !errorState) {
       void loadOrCreateSession(false);
     }
-  }, [isAdminRoute, authLoading, isOpen, conversation, isBootstrapping, loadOrCreateSession]);
+  }, [isAdminRoute, authLoading, isOpen, conversation, isBootstrapping, errorState, loadOrCreateSession]);
 
   // Delta polling with afterId (paused automatically when tab is hidden)
   const pollUpdates = useCallback(async () => {
-    if (!conversation || conversation.status === 'closed' || isSending) return;
+    if (!conversation || conversation.status === 'closed' || isSending || inFlightPollRef.current) return;
     if (typeof document !== 'undefined' && document.hidden) return;
 
+    inFlightPollRef.current = true;
     try {
       const params = new URLSearchParams();
       params.set('uuid', conversation.public_uuid);
@@ -324,6 +327,8 @@ export function LiveSupportWidget() {
         setConversation(null);
         setMessages([]);
       }
+    } finally {
+      inFlightPollRef.current = false;
     }
   }, [conversation, isSending]);
 

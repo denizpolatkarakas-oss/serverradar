@@ -48,7 +48,8 @@ function sanitizeErrorMessage(err: unknown): string {
   const rawMsg = err instanceof Error ? err.message : String(err);
   return rawMsg
     .replace(/https?:\/\/[^\s'"]+/gi, '[URL]')
-    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/g, '[KEY]');
+    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/g, '[KEY]')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[KEY]');
 }
 
 async function readBody(c: Context<ApiAppEnv>): Promise<Record<string, unknown>> {

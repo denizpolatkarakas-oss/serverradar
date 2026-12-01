@@ -29,7 +29,7 @@ export interface GenerateSupportReplyResult {
 }
 
 const AI_REQUEST_TIMEOUT_MS = 15000;
-const geminiClientCache = new Map<string, GoogleGenAI>();
+const SUMMARY_REQUEST_TIMEOUT_MS = 8000;
 
 export type SupportAiErrorCode =
   | 'MISSING_API_KEY'
@@ -67,11 +67,8 @@ export function isGeminiConfigured(explicitApiKey?: string): boolean {
   return Boolean(resolveGeminiApiKey(explicitApiKey));
 }
 
-function getGeminiClient(apiKey: string): GoogleGenAI {
-  const cached = geminiClientCache.get(apiKey);
-  if (cached) return cached;
-
-  const client = new GoogleGenAI({
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -79,11 +76,6 @@ function getGeminiClient(apiKey: string): GoogleGenAI {
       },
     },
   });
-  if (geminiClientCache.size > 10) {
-    geminiClientCache.clear();
-  }
-  geminiClientCache.set(apiKey, client);
-  return client;
 }
 
 const SERVERRADAR_SUPPORT_SYSTEM_INSTRUCTION = `Sen ServerRadar platformunun Türkçe yapay zekâ destek asistanısın.
@@ -158,18 +150,84 @@ function sanitizeHistoryTurns(history: SupportAiHistoryTurn[] | undefined): stri
     .join('\n');
 }
 
-function isAbortOrTimeoutError(err: unknown): boolean {
-  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
-    return true;
-  }
-  const msg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
-  return msg.includes('aborted') || msg.includes('abort') || msg.includes('timed out') || msg.includes('timeout');
+function redactSecretFromLog(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED_TOKEN]');
 }
 
-function mapGeminiSdkError(err: unknown): SupportAiError {
+interface ParsedGeminiErrorInfo {
+  httpStatus: number;
+  apiStatus: string;
+  safeMessage: string;
+  errName: string;
+}
+
+function extractGeminiErrorInfo(err: unknown): ParsedGeminiErrorInfo {
+  const errName = err instanceof Error ? err.name : 'UnknownError';
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Bilinmeyen AI hatası');
+  let httpStatus =
+    typeof (err as { status?: unknown })?.status === 'number'
+      ? Number((err as { status: number }).status)
+      : 0;
+  let apiStatus = '';
+  let extractedMsg = rawMsg;
+
+  try {
+    const parsed = JSON.parse(rawMsg) as {
+      error?: { code?: unknown; status?: unknown; message?: unknown };
+    };
+    if (parsed && typeof parsed === 'object' && parsed.error) {
+      if (!httpStatus && typeof parsed.error.code === 'number') {
+        httpStatus = parsed.error.code;
+      }
+      if (typeof parsed.error.status === 'string') {
+        apiStatus = parsed.error.status;
+      }
+      if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+        extractedMsg = parsed.error.message.trim();
+      }
+    }
+  } catch {
+    // Message is not JSON-formatted; keep rawMsg
+  }
+
+  return {
+    httpStatus,
+    apiStatus,
+    safeMessage: redactSecretFromLog(extractedMsg).slice(0, 400),
+    errName,
+  };
+}
+
+function mapGeminiSdkError(
+  err: unknown,
+  context: { operation: 'reply' | 'summary'; didTimeout: boolean; elapsedMs: number }
+): SupportAiError {
   if (err instanceof SupportAiError) return err;
 
-  if (isAbortOrTimeoutError(err)) {
+  const info = extractGeminiErrorInfo(err);
+  const lower = info.safeMessage.toLowerCase();
+
+  console.error('[SupportAI] Gemini API hatası', {
+    operation: context.operation,
+    model: SUPPORT_AI_MODEL,
+    httpStatus: info.httpStatus || null,
+    apiStatus: info.apiStatus || null,
+    errName: info.errName,
+    didTimeout: context.didTimeout,
+    elapsedMs: context.elapsedMs,
+    message: info.safeMessage,
+  });
+
+  if (
+    context.didTimeout ||
+    info.errName === 'TimeoutError' ||
+    info.apiStatus === 'DEADLINE_EXCEEDED' ||
+    info.httpStatus === 408 ||
+    info.httpStatus === 504
+  ) {
     return new SupportAiError(
       'TIMEOUT',
       'Yapay zekâ yanıt süresi aşıldı. Tekrar deneyebilir veya canlı desteğe bağlanabilirsiniz.',
@@ -177,37 +235,41 @@ function mapGeminiSdkError(err: unknown): SupportAiError {
     );
   }
 
-  const rawMsg = err instanceof Error ? err.message : String(err || 'Bilinmeyen AI hatası');
-  const lower = rawMsg.toLowerCase();
-  const status =
-    typeof (err as { status?: unknown })?.status === 'number'
-      ? Number((err as { status: number }).status)
-      : 0;
-
   if (
-    status === 400 &&
-    (lower.includes('api_key') || lower.includes('api key'))
+    info.apiStatus === 'API_KEY_INVALID' ||
+    info.apiStatus === 'PERMISSION_DENIED' ||
+    info.httpStatus === 401 ||
+    info.httpStatus === 403 ||
+    (info.httpStatus === 400 && (lower.includes('api_key') || lower.includes('api key')))
   ) {
     return new SupportAiError(
       'INVALID_API_KEY',
-      'Gemini API anahtarı geçersiz görünüyor. Lütfen sunucu ayarlarını kontrol edin.',
+      'Gemini API erişim anahtarı geçersiz veya yetkisiz görünüyor. Lütfen sunucu ayarlarını kontrol edin.',
       502
     );
   }
-  if (status === 401 || status === 403 || lower.includes('permission_denied')) {
-    return new SupportAiError(
-      'INVALID_API_KEY',
-      'Gemini API erişim yetkisi doğrulanamadı.',
-      502
-    );
-  }
-  if (status === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
+
+  if (
+    info.httpStatus === 429 ||
+    info.apiStatus === 'RESOURCE_EXHAUSTED' ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota')
+  ) {
     return new SupportAiError(
       'RATE_LIMITED',
       'Yapay zekâ destek servisi şu anda yoğun. Lütfen kısa süre sonra tekrar deneyin veya canlı desteğe bağlanın.',
       429
     );
   }
+
+  if (info.httpStatus === 404 || info.apiStatus === 'NOT_FOUND') {
+    return new SupportAiError(
+      'MODEL_ERROR',
+      'Yapay zekâ modeli şu anda erişilebilir değil. Dilerseniz canlı desteğe bağlanabilirsiniz.',
+      502
+    );
+  }
+
   return new SupportAiError(
     'MODEL_ERROR',
     'Yapay zekâ destek servisinden yanıt alınamadı. Dilerseniz canlı desteğe bağlanabilirsiniz.',
@@ -307,9 +369,12 @@ export async function generateSupportAiReply(
     '</kullanici_mesaji>',
   ].join('\n');
 
-  const ai = getGeminiClient(apiKey);
+  const ai = createGeminiClient(apiKey);
   const controller = new AbortController();
+  let didTimeout = false;
+  const startedAt = Date.now();
   const timeoutId = setTimeout(() => {
+    didTimeout = true;
     controller.abort();
   }, AI_REQUEST_TIMEOUT_MS);
 
@@ -334,7 +399,11 @@ export async function generateSupportAiReply(
       model: SUPPORT_AI_MODEL,
     };
   } catch (err) {
-    throw mapGeminiSdkError(err);
+    throw mapGeminiSdkError(err, {
+      operation: 'reply',
+      didTimeout,
+      elapsedMs: Date.now() - startedAt,
+    });
   } finally {
     clearTimeout(timeoutId);
   }
@@ -367,11 +436,14 @@ export async function summarizeSupportConversationForAdmin(input: {
     '</gecmis_mesajlar>',
   ].join('\n');
 
-  const ai = getGeminiClient(apiKey);
+  const ai = createGeminiClient(apiKey);
   const controller = new AbortController();
+  let didTimeout = false;
+  const startedAt = Date.now();
   const timeoutId = setTimeout(() => {
+    didTimeout = true;
     controller.abort();
-  }, 8000);
+  }, SUMMARY_REQUEST_TIMEOUT_MS);
 
   try {
     const response = await ai.models.generateContent({
@@ -393,7 +465,11 @@ export async function summarizeSupportConversationForAdmin(input: {
     }
     return summary.slice(0, 600);
   } catch (err) {
-    throw mapGeminiSdkError(err);
+    throw mapGeminiSdkError(err, {
+      operation: 'summary',
+      didTimeout,
+      elapsedMs: Date.now() - startedAt,
+    });
   } finally {
     clearTimeout(timeoutId);
   }
