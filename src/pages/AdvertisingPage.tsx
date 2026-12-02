@@ -157,6 +157,14 @@ export function AdvertisingPage() {
   }, [setSeoMeta, loadProductsAndBank, search]);
 
   useEffect(() => {
+    const handleRefresh = () => {
+      void loadProductsAndBank();
+    };
+    window.addEventListener('serverradar:placements-updated', handleRefresh);
+    return () => window.removeEventListener('serverradar:placements-updated', handleRefresh);
+  }, [loadProductsAndBank]);
+
+  useEffect(() => {
     if (!user) return;
     if (user.full_name && !didPrefillRef.current.senderName) {
       didPrefillRef.current.senderName = true;

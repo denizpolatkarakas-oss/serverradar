@@ -1,7 +1,9 @@
 import {
   Ban,
+  Banknote,
   BarChart3,
   Building2,
+  Check,
   CheckCheck,
   CheckCircle2,
   ClipboardCheck,
@@ -37,6 +39,7 @@ import { AnalyticsCharts } from '../components/AnalyticsCharts.tsx';
 import { DiscoveryCenterTab } from '../components/DiscoveryCenterTab.tsx';
 import { ResilientImage } from '../components/ResilientImage.tsx';
 import {
+  AD_PRODUCT_ORDER,
   AD_PRODUCT_UI_CONFIGS,
   HOME_SLIDER_SLOT_CONFIGS,
   HOME_SLIDER_SLOT_KEYS,
@@ -86,6 +89,7 @@ type AdminTab =
   | 'servers'
   | 'categories'
   | 'orders'
+  | 'ad_prices'
   | 'campaigns'
   | 'payments'
   | 'placements'
@@ -183,6 +187,13 @@ export function AdminDashboardPage() {
     Record<string, { type: 'ok' | 'err'; text: string }>
   >({});
 
+  // Independent Ad Pricing state
+  const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
+  const [priceSavingKey, setPriceSavingKey] = useState<string | null>(null);
+  const [priceRowStatus, setPriceRowStatus] = useState<
+    Record<string, { type: 'ok' | 'err'; text: string }>
+  >({});
+
   // Announcement form state
   const [annTitle, setAnnTitle] = useState('');
   const [annCategory, setAnnCategory] = useState('Duyuru');
@@ -245,7 +256,15 @@ export function AdminDashboardPage() {
       setServers(srvRes.servers);
       setCategories(catRes.categories);
       setPackages(pkgRes.packages);
-      setAdProducts(adProductsRes.products || []);
+      const loadedAdProducts = adProductsRes.products || [];
+      setAdProducts(loadedAdProducts);
+      setPriceDrafts((prev) => {
+        const next: Record<string, string> = { ...prev };
+        for (const p of loadedAdProducts) {
+          next[p.product_key] = String(p.price_tl);
+        }
+        return next;
+      });
       setAdOrders(adOrdRes.orders || []);
       setCampaigns(cmpRes.campaigns);
       setPayments(payRes.payments);
@@ -782,7 +801,6 @@ export function AdminDashboardPage() {
         body = {
           name: product.name,
           description: product.description,
-          price_tl: Number(product.price_tl),
           is_active: Boolean(product.is_active),
           is_for_sale: Boolean(product.is_for_sale),
           max_concurrent_ads: Math.max(1, Math.round(Number(product.max_concurrent_ads) || 1)),
@@ -828,6 +846,75 @@ export function AdminDashboardPage() {
       setActionMsg({ type: 'err', text: msg });
     } finally {
       setPlacementSavingKey(null);
+    }
+  };
+
+  const handleSaveAdProductPrice = async (product: AdminAdProduct) => {
+    const rawDraft = (priceDrafts[product.product_key] ?? String(product.price_tl))
+      .trim()
+      .replace(',', '.');
+    if (!rawDraft) {
+      const errMsg = 'Lütfen geçerli bir TL fiyatı girin.';
+      setPriceRowStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'err', text: errMsg },
+      }));
+      return;
+    }
+    const parsedPrice = Number(rawDraft);
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      const errMsg = 'Fiyat 0 veya daha büyük geçerli bir sayı olmalıdır.';
+      setPriceRowStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'err', text: errMsg },
+      }));
+      return;
+    }
+
+    const normalizedPrice = Math.round(parsedPrice * 100) / 100;
+    setPriceSavingKey(product.product_key);
+    setPriceRowStatus((prev) => {
+      const next = { ...prev };
+      delete next[product.product_key];
+      return next;
+    });
+
+    try {
+      const res = await apiRequest<{ product: AdminAdProduct; message: string }>(
+        `/api/admin/ad-products/${product.product_key}`,
+        {
+          method: 'PATCH',
+          cache: 'no-store',
+          body: JSON.stringify({ price_tl: normalizedPrice }),
+        }
+      );
+
+      if (res.product) {
+        setAdProducts((prev) =>
+          prev.map((p) => (p.product_key === product.product_key ? res.product : p))
+        );
+        setPriceDrafts((prev) => ({
+          ...prev,
+          [product.product_key]: String(res.product.price_tl),
+        }));
+      }
+
+      const okText = `${product.name} satış fiyatı ${formatTL(res.product?.price_tl ?? normalizedPrice)} olarak güncellendi.`;
+      setPriceRowStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'ok', text: okText },
+      }));
+      setActionMsg({ type: 'ok', text: okText });
+      window.dispatchEvent(new Event('serverradar:placements-updated'));
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Fiyat güncellenemedi.';
+      setPriceRowStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'err', text: errMsg },
+      }));
+      setActionMsg({ type: 'err', text: errMsg });
+    } finally {
+      setPriceSavingKey(null);
     }
   };
 
@@ -1155,6 +1242,7 @@ export function AdminDashboardPage() {
     { id: 'servers', label: 'Sunucular', icon: Server },
     { id: 'categories', label: 'Kategoriler', icon: FolderTree },
     { id: 'orders', label: 'Reklam Siparişleri', icon: ShoppingBag, count: pendingAdOrdersCount },
+    { id: 'ad_prices', label: 'Reklam Fiyatları', icon: Banknote },
     { id: 'placements', label: 'Reklam Ürünleri Yönetimi', icon: LayoutGrid },
     { id: 'campaigns', label: 'Reklam Kampanyaları', icon: Megaphone },
     { id: 'payments', label: 'Ödeme Yönetimi', icon: CreditCard, count: pendingPaymentsCount },
@@ -2812,6 +2900,129 @@ export function AdminDashboardPage() {
               </div>
             )}
 
+            {/* TAB: REKLAM FİYATLARI (BAĞIMSIZ FİYAT YÖNETİMİ) */}
+            {tab === 'ad_prices' && (
+              <div className="space-y-6">
+                <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-1.5">
+                  <div className="flex items-center gap-2 font-display text-base font-bold text-[#F5F2EB]">
+                    <Banknote className="w-4 h-4 text-[#E8C966]" />
+                    <span>Reklam Fiyatları Yönetimi</span>
+                  </div>
+                  <p className="text-xs text-[#9A958C] leading-relaxed">
+                    Bu sayfadan yalnızca 5 reklam ürününün satış fiyatlarını (TL) yönetebilirsiniz.
+                    Güncellenen fiyatlar veritabanına kaydedilir ve satın alma ekranı ile yeni
+                    siparişlerde anında geçerli olur; daha önce oluşturulmuş siparişlerin tutarları
+                    değişmez.
+                  </p>
+                </div>
+
+                <div className="space-y-3">
+                  {AD_PRODUCT_ORDER.map((productKey) =>
+                    adProducts.find((p) => p.product_key === productKey)
+                  )
+                    .filter((p): p is AdminAdProduct => Boolean(p))
+                    .map((product) => {
+                      const pk = product.product_key as SellableAdProductKey;
+                      const uiCfg = AD_PRODUCT_UI_CONFIGS[pk];
+                      const draftValue = priceDrafts[product.product_key] ?? String(product.price_tl);
+                      const isSaving = priceSavingKey === product.product_key;
+                      const rowStatus = priceRowStatus[product.product_key];
+                      const parsedDraft = Number(draftValue.trim().replace(',', '.'));
+                      const isDirty =
+                        draftValue.trim() !== '' &&
+                        Number.isFinite(parsedDraft) &&
+                        Math.round(parsedDraft * 100) / 100 !== Number(product.price_tl);
+
+                      return (
+                        <div
+                          key={product.product_key}
+                          className="rounded-xl bg-[#101218] border border-white/[0.08] p-4 sm:px-5 sm:py-4 space-y-3"
+                        >
+                          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                            {/* Left: Product Name & Scope Summary */}
+                            <div className="lg:w-[40%] min-w-0 space-y-0.5">
+                              <div className="font-display text-base font-bold text-[#F5F2EB]">
+                                {product.name}
+                              </div>
+                              <div className="text-xs text-[#9A958C]">
+                                {uiCfg?.locationSummary || product.product_key} · Sabit 7 Gün
+                              </div>
+                            </div>
+
+                            {/* Center: Current Saved Selling Price */}
+                            <div className="lg:w-[24%] flex items-center lg:flex-col lg:items-start justify-between gap-1 border-y lg:border-y-0 lg:border-x border-white/[0.06] py-2.5 lg:py-0 lg:px-5">
+                              <span className="text-[11px] text-[#9A958C]">
+                                Mevcut Satış Fiyatı
+                              </span>
+                              <span className="font-mono-tabular text-base sm:text-lg font-bold text-[#E8C966]">
+                                {formatTL(product.price_tl)}
+                              </span>
+                            </div>
+
+                            {/* Right: Price Input + Save Action */}
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleSaveAdProductPrice(product);
+                              }}
+                              className="lg:flex-1 flex flex-col sm:flex-row sm:items-center justify-end gap-2.5"
+                            >
+                              <div className="relative flex-1 sm:max-w-[190px]">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="any"
+                                  required
+                                  aria-label={`${product.name} yeni satış fiyatı (TL)`}
+                                  value={draftValue}
+                                  disabled={isSaving}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setPriceDrafts((prev) => ({
+                                      ...prev,
+                                      [product.product_key]: val,
+                                    }));
+                                  }}
+                                  className="w-full min-h-[40px] rounded-lg bg-[#08090D] border border-white/[0.12] focus:border-[#D4AF37] focus:outline-none pl-3 pr-10 py-2 text-sm font-mono-tabular text-[#F5F2EB]"
+                                />
+                                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-[#9A958C]">
+                                  TL
+                                </span>
+                              </div>
+
+                              <button
+                                type="submit"
+                                disabled={isSaving}
+                                className={`min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
+                                  isDirty
+                                    ? 'bg-[#D4AF37] text-[#08090D] hover:bg-[#E8C966]'
+                                    : 'bg-[#161A24] border border-[#D4AF37]/50 text-[#E8C966] hover:bg-[#D4AF37] hover:text-[#08090D]'
+                                }`}
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>{isSaving ? 'Kaydediliyor...' : 'Kaydet'}</span>
+                              </button>
+                            </form>
+                          </div>
+
+                          {rowStatus && (
+                            <div
+                              className={`rounded-lg px-3 py-2 text-xs border ${
+                                rowStatus.type === 'ok'
+                                  ? 'bg-emerald-950/35 border-emerald-500/35 text-emerald-300'
+                                  : 'bg-rose-950/35 border-rose-500/35 text-rose-300'
+                              }`}
+                            >
+                              {rowStatus.text}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
             {/* TAB 7: REKLAM ÜRÜNLERİ YÖNETİMİ (5 ÜRÜN · SABİT 7 GÜN) */}
             {tab === 'placements' && (
               <div className="space-y-6">
@@ -2822,9 +3033,11 @@ export function AdminDashboardPage() {
                   <p>
                     <strong className="text-[#E8C966]">Yan + Üst Reklam Paketi</strong> tek bir ürün
                     olarak yönetilir ve Üst Banner, Sol Sidebar ile Sağ Sidebar alanlarını birlikte
-                    kontrol eder. Diğer 4 reklam ürünü bağımsız olarak yönetilir. Her ürünün sabit 7
-                    günlük TL fiyatını, aktif/satış durumunu, kapasitesini ve doğrudan banner
-                    yayınını buradan düzenleyebilirsiniz.
+                    kontrol eder. Diğer 4 reklam ürünü bağımsız olarak yönetilir. Her ürünün
+                    aktif/satış durumunu, kapasitesini ve doğrudan banner yayınını buradan
+                    düzenleyebilir; fiyat güncellemeleri için sol menüdeki{' '}
+                    <strong className="text-[#E8C966]">Reklam Fiyatları</strong> sekmesini
+                    kullanabilirsiniz.
                   </p>
                 </div>
 
@@ -2959,23 +3172,24 @@ export function AdminDashboardPage() {
                           </div>
                         </div>
 
-                        {/* Fixed 7-Day Price + Capacity */}
+                        {/* Fixed 7-Day Price (Read-only link to Pricing Tab) + Capacity */}
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
                           <div>
                             <label className="block text-[10px] text-[#9A958C] mb-1">
-                              7 Günlük Paket Fiyatı (TL)
+                              7 Günlük Satış Fiyatı
                             </label>
-                            <input
-                              type="number"
-                              min={0}
-                              value={product.price_tl}
-                              onChange={(e) =>
-                                updateLocalAdProduct(product.product_key, {
-                                  price_tl: Number(e.target.value),
-                                })
-                              }
-                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-2.5 py-1.5 text-xs font-mono-tabular text-white"
-                            />
+                            <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                              <span className="text-xs font-mono-tabular font-semibold text-[#E8C966]">
+                                {formatTL(product.price_tl)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setTab('ad_prices')}
+                                className="text-[10px] text-[#D4AF37] hover:underline cursor-pointer whitespace-nowrap"
+                              >
+                                Fiyatı Değiştir
+                              </button>
+                            </div>
                           </div>
                           <div>
                             <label className="block text-[10px] text-[#9A958C] mb-1">
@@ -3778,13 +3992,22 @@ export function AdminDashboardPage() {
                         Yönetimi sekmesinden yönetebilirsiniz.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setTab('placements')}
-                      className="px-4 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      Reklam Ürünlerini Yönet
-                    </button>
+                    <div className="flex flex-wrap gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setTab('ad_prices')}
+                        className="px-4 py-2.5 rounded-lg bg-[#161A24] border border-[#D4AF37]/50 text-[#E8C966] hover:bg-[#D4AF37] hover:text-[#08090D] text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        Reklam Fiyatları
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTab('placements')}
+                        className="px-4 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold whitespace-nowrap cursor-pointer"
+                      >
+                        Reklam Ürünlerini Yönet
+                      </button>
+                    </div>
                   </div>
                 </div>
 

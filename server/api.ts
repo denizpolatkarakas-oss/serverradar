@@ -1852,8 +1852,16 @@ export function createApiApp(
     const priceTl =
       body.price_tl !== undefined
         ? (() => {
+            if (
+              body.price_tl === null ||
+              body.price_tl === '' ||
+              typeof body.price_tl === 'boolean' ||
+              (typeof body.price_tl === 'string' && body.price_tl.trim() === '')
+            ) {
+              return NaN;
+            }
             const n = Number(body.price_tl);
-            return Number.isFinite(n) && n >= 0 ? n : NaN;
+            return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : NaN;
           })()
         : undefined;
     if (priceTl !== undefined && Number.isNaN(priceTl)) {
