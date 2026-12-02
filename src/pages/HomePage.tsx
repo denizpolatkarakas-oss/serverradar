@@ -25,6 +25,18 @@ interface HomeData {
   announcements: Announcement[];
 }
 
+function sortTierListDeterministically(items: ServerItem[]): ServerItem[] {
+  return [...items].sort((a, b) => {
+    const stdA = a.has_standard_package ? 1 : 0;
+    const stdB = b.has_standard_package ? 1 : 0;
+    if (stdB !== stdA) return stdB - stdA;
+    if (b.votes !== a.votes) return b.votes - a.votes;
+    const ct = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+    if (ct !== 0) return ct;
+    return Number(a.id) - Number(b.id);
+  });
+}
+
 export function HomePage({
   mobileInlinePlacement,
   leftPlacement,
@@ -80,15 +92,21 @@ export function HomePage({
 
   const activeBanner = data?.banners?.[0] ?? null;
 
+  // Enforce strict package priority & deduplication across homepage tiers:
+  // 1. Premium -> 2. Öne Çıkan -> 3. Standart -> 4. Ücretsiz / Reklamsız
   const premiumServers = data?.premium ?? [];
-  const featuredServers = data?.featured ?? [];
-  const tierServerIds = new Set(
-    [...premiumServers, ...featuredServers].map((s) => String(s.id))
-  );
+  const premiumIds = new Set(premiumServers.map((s) => String(s.id)));
+  const featuredServers = (data?.featured ?? []).filter((s) => !premiumIds.has(String(s.id)));
+  const tierServerIds = new Set([
+    ...premiumServers.map((s) => String(s.id)),
+    ...featuredServers.map((s) => String(s.id)),
+  ]);
   const filterOutTiered = (items: ServerItem[] = []) =>
     items.filter((s) => !tierServerIds.has(String(s.id)));
 
-  const normalServers = filterOutTiered(data?.normal ?? data?.recent ?? []);
+  const normalServers = sortTierListDeterministically(
+    filterOutTiered(data?.normal ?? data?.recent ?? [])
+  );
   const recentServers = filterOutTiered(data?.recent ?? []);
   const popularServers = filterOutTiered(data?.popular ?? []);
   const upcomingServers = filterOutTiered(data?.upcoming ?? []);
@@ -146,21 +164,21 @@ export function HomePage({
         </div>
       </section>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-12 space-y-12">
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-10">
         {error && (
           <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-5 text-sm text-rose-300">
             {error}
           </div>
         )}
 
-        {/* 1. BÖLÜM: PREMIUM SUNUCULAR */}
+        {/* 1. BÖLÜM: PREMIUM SUNUCULAR (En Üst Sıra) */}
         <section
           aria-label="Premium Sunucular"
-          className="rounded-2xl border border-[#D4AF37]/35 bg-gradient-to-b from-[#17140D]/75 via-[#101218]/90 to-[#0B0D13] p-5 sm:p-7 shadow-[0_12px_40px_rgba(212,175,55,0.08)]"
+          className="rounded-2xl border border-[#D4AF37]/30 bg-gradient-to-b from-[#15120B]/70 via-[#101218]/90 to-[#0B0D13] p-4 sm:p-6 shadow-[0_10px_34px_rgba(212,175,55,0.06)]"
         >
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-7">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-5">
             <div>
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#F4E3A1] mb-1.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#E8C966] mb-1">
                 <Crown className="w-4 h-4 text-[#D4AF37]" />
                 <span>En Üst Seviye Vitrin</span>
               </div>
@@ -168,7 +186,7 @@ export function HomePage({
                 Premium Sunucular
               </h2>
               <p className="mt-1 text-sm text-[#B8B2A6]">
-                Platformun en prestijli ve en yüksek görünürlüğe sahip seçkin sunucuları.
+                Platformun en prestijli ve en yüksek öncelikli seçkin sunucuları.
               </p>
             </div>
             <button
@@ -182,18 +200,18 @@ export function HomePage({
           </div>
 
           {loading ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {[1, 2, 3].map((n) => (
+            <div className="flex flex-col gap-4">
+              {[1, 2].map((n) => (
                 <div
                   key={n}
-                  className="h-80 rounded-xl bg-[#101218] border border-[#D4AF37]/20 animate-pulse"
+                  className="h-44 rounded-xl bg-[#101218] border border-[#D4AF37]/20 animate-pulse"
                 />
               ))}
             </div>
           ) : premiumServers.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            <div className="flex flex-col gap-4">
               {premiumServers.map((srv) => (
-                <ServerCard key={srv.id} server={srv} />
+                <ServerCard key={srv.id} server={srv} layout="strip" />
               ))}
             </div>
           ) : (
@@ -203,14 +221,14 @@ export function HomePage({
           )}
         </section>
 
-        {/* 2. BÖLÜM: ÖNE ÇIKAN SUNUCULAR */}
+        {/* 2. BÖLÜM: ÖNE ÇIKAN SUNUCULAR (Premium Hemen Altı) */}
         <section
           aria-label="Öne Çıkan Sunucular"
-          className="rounded-2xl border border-amber-500/20 bg-[#0D1017] p-5 sm:p-7"
+          className="rounded-2xl border border-amber-500/20 bg-[#0D1017] p-4 sm:p-6"
         >
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-7">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-5">
             <div>
-              <div className="flex items-center gap-2 text-xs font-medium text-amber-300 mb-1.5">
+              <div className="flex items-center gap-2 text-xs font-medium text-amber-300 mb-1">
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>Öncelikli Listeleme</span>
               </div>
@@ -232,23 +250,104 @@ export function HomePage({
           </div>
 
           {loading ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {[1, 2, 3].map((n) => (
+            <div className="flex flex-col gap-4">
+              {[1, 2].map((n) => (
                 <div
                   key={n}
-                  className="h-80 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
+                  className="h-44 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
                 />
               ))}
             </div>
           ) : featuredServers.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            <div className="flex flex-col gap-4">
               {featuredServers.map((srv) => (
-                <ServerCard key={srv.id} server={srv} />
+                <ServerCard key={srv.id} server={srv} layout="strip" />
               ))}
             </div>
           ) : (
             <div className="rounded-xl border border-white/[0.08] bg-[#101218] p-8 text-center text-sm text-[#9A958C]">
               Şu anda öne çıkan sunucu kaydı bulunmuyor.
+            </div>
+          )}
+        </section>
+
+        {/* 3. BÖLÜM: STANDART & ÜCRETSİZ SUNUCULAR (Diğer Sunucular) */}
+        <section
+          aria-label="Standart ve Ücretsiz Sunucular"
+          className="rounded-2xl border border-white/[0.08] bg-[#0B0D13]/90 p-4 sm:p-6"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
+            <div>
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
+                Diğer Sunucular
+              </h2>
+              <p className="mt-1 text-sm text-[#9A958C]">
+                {listTab === 'all'
+                  ? 'Standart ve ücretsiz listelemede yer alan aktif sunucular.'
+                  : listTab === 'recent'
+                    ? 'Platforma en yeni eklenen ve onaylanan sunucular.'
+                    : 'Oyuncu ilgisi ve oy sayısına göre yükselen sunucular.'}
+              </p>
+            </div>
+
+            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#101218] border border-white/[0.08] self-start overflow-x-auto max-w-full">
+              <button
+                type="button"
+                onClick={() => setListTab('all')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  listTab === 'all'
+                    ? 'bg-[#D4AF37] text-[#08090D]'
+                    : 'text-[#B8B2A6] hover:text-white'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Tümü</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setListTab('recent')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  listTab === 'recent'
+                    ? 'bg-[#D4AF37] text-[#08090D]'
+                    : 'text-[#B8B2A6] hover:text-white'
+                }`}
+              >
+                <Flame className="w-3.5 h-3.5" />
+                <span>Son Eklenenler</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setListTab('popular')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  listTab === 'popular'
+                    ? 'bg-[#D4AF37] text-[#08090D]'
+                    : 'text-[#B8B2A6] hover:text-white'
+                }`}
+              >
+                <TrendingUp className="w-3.5 h-3.5" />
+                <span>Popüler Sunucular</span>
+              </button>
+            </div>
+          </div>
+
+          {loading ? (
+            <div className="flex flex-col gap-4">
+              {[1, 2].map((n) => (
+                <div
+                  key={n}
+                  className="h-44 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : otherServers.length > 0 ? (
+            <div className="flex flex-col gap-4">
+              {otherServers.map((srv) => (
+                <ServerCard key={srv.id} server={srv} layout="strip" />
+              ))}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-white/[0.08] bg-[#101218] p-8 text-center text-sm text-[#9A958C]">
+              Bu kategoride henüz normal sunucu kaydı bulunmuyor.
             </div>
           )}
         </section>
@@ -265,7 +364,7 @@ export function HomePage({
 
         {/* Server Categories */}
         <section>
-          <div className="mb-7">
+          <div className="mb-6">
             <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
               Oyun Tarzına Göre Kategoriler
             </h2>
@@ -302,10 +401,10 @@ export function HomePage({
         </section>
 
         {/* Upcoming Launches */}
-        <section>
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-7">
+        <section aria-label="Yaklaşan Sunucu Açılışları">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-5">
             <div>
-              <div className="flex items-center gap-2 text-xs font-medium text-[#E8C966] mb-1.5">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#E8C966] mb-1">
                 <Calendar className="w-3.5 h-3.5" />
                 <span>Açılış Takvimi</span>
               </div>
@@ -324,83 +423,14 @@ export function HomePage({
           </div>
 
           {upcomingServers.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            <div className="flex flex-col gap-4">
               {upcomingServers.map((srv) => (
-                <ServerCard key={srv.id} server={srv} />
+                <ServerCard key={srv.id} server={srv} layout="strip" />
               ))}
             </div>
           ) : (
             <div className="rounded-xl border border-white/[0.08] bg-[#101218] p-8 text-center text-sm text-[#9A958C]">
               Yaklaşan açılış takviminde henüz normal sunucu bulunmuyor.
-            </div>
-          )}
-        </section>
-
-        {/* 3. BÖLÜM: DİĞER SUNUCULAR (Normal sunucular) */}
-        <section aria-label="Diğer Sunucular">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-7">
-            <div>
-              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
-                Diğer Sunucular
-              </h2>
-              <p className="mt-1 text-sm text-[#9A958C]">
-                {listTab === 'all'
-                  ? 'Aktif normal listelemede yer alan sunucular.'
-                  : listTab === 'recent'
-                    ? 'Platforma en yeni eklenen ve onaylanan normal sunucular.'
-                    : 'Oyuncu ilgisi ve oy sayısına göre yükselen normal sunucular.'}
-              </p>
-            </div>
-
-            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#101218] border border-white/[0.08] self-start">
-              <button
-                type="button"
-                onClick={() => setListTab('all')}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  listTab === 'all'
-                    ? 'bg-[#D4AF37] text-[#08090D]'
-                    : 'text-[#B8B2A6] hover:text-white'
-                }`}
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span>Tümü</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setListTab('recent')}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  listTab === 'recent'
-                    ? 'bg-[#D4AF37] text-[#08090D]'
-                    : 'text-[#B8B2A6] hover:text-white'
-                }`}
-              >
-                <Flame className="w-3.5 h-3.5" />
-                <span>Son Eklenenler</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setListTab('popular')}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  listTab === 'popular'
-                    ? 'bg-[#D4AF37] text-[#08090D]'
-                    : 'text-[#B8B2A6] hover:text-white'
-                }`}
-              >
-                <TrendingUp className="w-3.5 h-3.5" />
-                <span>Popüler Sunucular</span>
-              </button>
-            </div>
-          </div>
-
-          {otherServers.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {otherServers.map((srv) => (
-                <ServerCard key={srv.id} server={srv} />
-              ))}
-            </div>
-          ) : (
-            <div className="rounded-xl border border-white/[0.08] bg-[#101218] p-8 text-center text-sm text-[#9A958C]">
-              Bu kategoride henüz normal sunucu kaydı bulunmuyor.
             </div>
           )}
         </section>

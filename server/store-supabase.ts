@@ -999,12 +999,13 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         .from('servers')
         .select('*')
         .order('votes', { ascending: false })
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true });
       if (allServersRes.error) {
         throw new Error(formatPgError(allServersRes.error, 'home:servers', allServersRes.status));
       }
 
-      const [categoriesRows, bannersRows, announcementsRows] = await Promise.all([
+      const [categoriesRows, bannersRows, announcementsRows, standartCampsRows] = await Promise.all([
         supabase
           .from('categories')
           .select('*')
@@ -1024,6 +1025,13 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .eq('is_active', true)
           .order('published_at', { ascending: false })
           .limit(4),
+        supabase
+          .from('advertising_campaigns')
+          .select('server_id')
+          .eq('status', 'active')
+          .eq('placement', 'listing_highlight')
+          .not('server_id', 'is', null)
+          .or(`ends_at.is.null,ends_at.gt.${nowIso}`),
       ]);
 
       let resolvedBannersRows = bannersRows;
@@ -1037,14 +1045,34 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .order('created_at', { ascending: false });
       }
 
-      const allServers = (allServersRes.data || []).map((r) =>
-        formatServerRow(r as Record<string, unknown>)
+      const standartServerIds = new Set(
+        (standartCampsRows.data || [])
+          .map((r) => Number((r as Record<string, unknown>).server_id))
+          .filter((id) => Number.isFinite(id) && id > 0)
       );
+
+      const allServers = (allServersRes.data || []).map((r) => {
+        const srv = formatServerRow(r as Record<string, unknown>);
+        return {
+          ...srv,
+          has_standard_package: srv.package_tier === 'none' && standartServerIds.has(Number(srv.id)),
+        };
+      });
 
       const premium = allServers.filter((s) => s.package_tier === 'premium').slice(0, 24);
       const featured = allServers.filter((s) => s.package_tier === 'featured').slice(0, 24);
       const normalPool = allServers.filter((s) => s.package_tier === 'none');
-      const normal = normalPool.slice(0, 24);
+      const normal = [...normalPool]
+        .sort((a, b) => {
+          const sa = a.has_standard_package ? 1 : 0;
+          const sb = b.has_standard_package ? 1 : 0;
+          if (sb !== sa) return sb - sa;
+          if (b.votes !== a.votes) return b.votes - a.votes;
+          const ct = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+          if (ct !== 0) return ct;
+          return Number(a.id) - Number(b.id);
+        })
+        .slice(0, 24);
       const recent = [...normalPool]
         .sort((a, b) => {
           const dt = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
@@ -1053,14 +1081,18 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         .slice(0, 6);
       const upcoming = [...normalPool]
         .filter((s) => s.status === 'upcoming')
-        .sort((a, b) => new Date(a.opening_date).getTime() - new Date(b.opening_date).getTime())
+        .sort((a, b) => {
+          const dt = new Date(a.opening_date).getTime() - new Date(b.opening_date).getTime();
+          return dt !== 0 ? dt : Number(a.id) - Number(b.id);
+        })
         .slice(0, 6);
       const popular = [...normalPool]
         .sort((a, b) => {
           const scoreA = a.detail_views + a.votes * 3;
           const scoreB = b.detail_views + b.votes * 3;
           if (scoreB !== scoreA) return scoreB - scoreA;
-          return b.votes - a.votes;
+          if (b.votes !== a.votes) return b.votes - a.votes;
+          return Number(a.id) - Number(b.id);
         })
         .slice(0, 6);
 

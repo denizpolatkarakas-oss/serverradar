@@ -644,48 +644,76 @@ export function createSqliteStore(): DataStore {
 
     async getHomeData() {
       expireEndedSqliteAds();
+      const nowIso = new Date().toISOString();
+
+      const activeStandartRows = db
+        .prepare(
+          `SELECT DISTINCT server_id
+           FROM advertising_campaigns
+           WHERE status = 'active'
+             AND placement = 'listing_highlight'
+             AND server_id IS NOT NULL
+             AND (ends_at IS NULL OR datetime(ends_at) > datetime(?))`
+        )
+        .all(nowIso) as Array<{ server_id: number }>;
+      const standartServerIds = new Set(activeStandartRows.map((r) => Number(r.server_id)));
+
+      const attachStandard = (srv: ReturnType<typeof formatServerRow>) => ({
+        ...srv,
+        has_standard_package: srv.package_tier === 'none' && standartServerIds.has(Number(srv.id)),
+      });
 
       const premium = db
         .prepare(
-          "SELECT * FROM servers WHERE package_tier = 'premium' ORDER BY votes DESC, created_at DESC LIMIT 24"
+          "SELECT * FROM servers WHERE package_tier = 'premium' ORDER BY votes DESC, created_at DESC, id ASC LIMIT 24"
         )
         .all()
-        .map((r) => formatServerRow(r as Record<string, unknown>));
+        .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
       const featured = db
         .prepare(
-          "SELECT * FROM servers WHERE package_tier = 'featured' ORDER BY votes DESC, created_at DESC LIMIT 24"
+          "SELECT * FROM servers WHERE package_tier = 'featured' ORDER BY votes DESC, created_at DESC, id ASC LIMIT 24"
         )
         .all()
-        .map((r) => formatServerRow(r as Record<string, unknown>));
+        .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
-      const normal = db
-        .prepare("SELECT * FROM servers WHERE package_tier = 'none' ORDER BY votes DESC, created_at DESC LIMIT 24")
+      const normalAll = db
+        .prepare("SELECT * FROM servers WHERE package_tier = 'none' ORDER BY votes DESC, created_at DESC, id ASC")
         .all()
-        .map((r) => formatServerRow(r as Record<string, unknown>));
+        .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
+
+      const normal = [...normalAll]
+        .sort((a, b) => {
+          const sa = a.has_standard_package ? 1 : 0;
+          const sb = b.has_standard_package ? 1 : 0;
+          if (sb !== sa) return sb - sa;
+          if (b.votes !== a.votes) return b.votes - a.votes;
+          const ct = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+          if (ct !== 0) return ct;
+          return Number(a.id) - Number(b.id);
+        })
+        .slice(0, 24);
 
       const recent = db
         .prepare("SELECT * FROM servers WHERE package_tier = 'none' ORDER BY created_at DESC, id DESC LIMIT 6")
         .all()
-        .map((r) => formatServerRow(r as Record<string, unknown>));
+        .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
       const upcoming = db
         .prepare(
-          "SELECT * FROM servers WHERE package_tier = 'none' AND status = 'upcoming' ORDER BY opening_date ASC LIMIT 6"
+          "SELECT * FROM servers WHERE package_tier = 'none' AND status = 'upcoming' ORDER BY opening_date ASC, id ASC LIMIT 6"
         )
         .all()
-        .map((r) => formatServerRow(r as Record<string, unknown>));
+        .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
       const popular = db
         .prepare(
-          "SELECT * FROM servers WHERE package_tier = 'none' ORDER BY (detail_views + votes * 3) DESC, votes DESC, created_at DESC LIMIT 6"
+          "SELECT * FROM servers WHERE package_tier = 'none' ORDER BY (detail_views + votes * 3) DESC, votes DESC, created_at DESC, id ASC LIMIT 6"
         )
         .all()
-        .map((r) => formatServerRow(r as Record<string, unknown>));
+        .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
       const categories = await this.listCategories();
-
-      const nowIso = new Date().toISOString();
       const banners = db
         .prepare(
           `SELECT c.*, COALESCE(c.package_name_snapshot, p.name) as package_name

@@ -67,6 +67,7 @@ export interface ServerItem {
   votes: number;
   detail_views: number;
   is_demo: boolean;
+  has_standard_package?: boolean;
   created_at: string;
 }
 
