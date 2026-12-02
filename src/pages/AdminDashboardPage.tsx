@@ -166,6 +166,12 @@ export function AdminDashboardPage() {
     title: string;
     reason: string;
   } | null>(null);
+  const [deleteOrderModal, setDeleteOrderModal] = useState<{
+    id: number;
+    order_code: string;
+    server_name: string;
+  } | null>(null);
+  const [deletingOrderId, setDeletingOrderId] = useState<number | null>(null);
 
   // Bank & IBAN form state
   const [bankForm, setBankForm] = useState<Pick<
@@ -734,6 +740,26 @@ export function AdminDashboardPage() {
       notify('err', err instanceof Error ? err.message : 'Alan reklamı güncellenemedi.');
     } finally {
       setOrderSavingId(null);
+    }
+  };
+
+  const handleConfirmDeleteAdOrder = async () => {
+    if (!deleteOrderModal) return;
+    const target = deleteOrderModal;
+    setDeletingOrderId(target.id);
+    try {
+      const res = await apiRequest<{ ok: boolean; deletedId: number; message?: string }>(
+        `/api/admin/ad-orders/${target.id}`,
+        { method: 'DELETE' }
+      );
+      setDeleteOrderModal(null);
+      setAdOrders((prev) => prev.filter((o) => o.id !== target.id));
+      notify('ok', res.message || 'Reddedilmiş reklam siparişi kalıcı olarak silindi.');
+      await loadAllAdminData();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Reddedilmiş reklam siparişi silinemedi.');
+    } finally {
+      setDeletingOrderId(null);
     }
   };
 
@@ -2890,6 +2916,24 @@ export function AdminDashboardPage() {
                                     </button>
                                   </div>
                                 )}
+
+                                {order.order_status === 'rejected' && (
+                                  <button
+                                    type="button"
+                                    disabled={busy || deletingOrderId === order.id}
+                                    onClick={() =>
+                                      setDeleteOrderModal({
+                                        id: order.id,
+                                        order_code: order.order_code,
+                                        server_name: order.server_name,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Sil</span>
+                                  </button>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -4363,6 +4407,60 @@ export function AdminDashboardPage() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* In-App Delete Rejected Ad Order Confirmation Modal */}
+      {deleteOrderModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="max-w-md w-full rounded-xl bg-[#101218] border border-rose-500/25 p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-rose-400">
+                <Trash2 className="w-4 h-4" />
+                <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                  Reddedilen Siparişi Sil
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={deletingOrderId === deleteOrderModal.id}
+                onClick={() => setDeleteOrderModal(null)}
+                className="text-[#9A958C] hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <p className="text-sm text-[#E8E6E1]">
+                Bu reddedilmiş reklam siparişini kalıcı olarak silmek istediğinize emin misiniz?
+              </p>
+              <div className="rounded-lg bg-[#08090D] border border-white/[0.08] px-3 py-2 text-xs text-[#9A958C]">
+                <span className="font-mono-tabular text-[#E8C966] font-semibold">
+                  {deleteOrderModal.order_code}
+                </span>{' '}
+                — {deleteOrderModal.server_name}
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingOrderId === deleteOrderModal.id}
+                onClick={() => setDeleteOrderModal(null)}
+                className="px-4 py-2 rounded-lg bg-[#161A24] border border-white/[0.08] text-xs text-[#D1CCC2] hover:border-white/25 cursor-pointer disabled:opacity-50"
+              >
+                İptal
+              </button>
+              <button
+                type="button"
+                disabled={deletingOrderId === deleteOrderModal.id}
+                onClick={handleConfirmDeleteAdOrder}
+                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{deletingOrderId === deleteOrderModal.id ? 'Siliniyor...' : 'Sil'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

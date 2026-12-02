@@ -6638,5 +6638,145 @@ export function createSupabaseStore(
         ),
       };
     },
+
+    async deleteAdminRejectedAdOrder(orderId) {
+      const idNum = toPositiveInt(orderId);
+      if (!idNum) {
+        return { ok: false, code: 'INVALID', error: 'Geçersiz sipariş kimliği.' };
+      }
+
+      const supabase = client();
+      const res = await supabase
+        .from('ad_orders')
+        .select('id, order_status')
+        .eq('id', idNum)
+        .maybeSingle();
+
+      if (res.error) {
+        if (isSchemaNotMigratedError(res.error)) {
+          return { ok: false, code: 'NOT_FOUND', error: 'Reklam sipariş tabloları henüz güncellenmedi.' };
+        }
+        throw new Error(formatPgError(res.error, 'deleteAdminRejectedAdOrder:get', res.status));
+      }
+
+      const existing = res.data as { id?: number; order_status?: string } | null;
+      if (!existing) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam siparişi bulunamadı.' };
+      }
+
+      if (String(existing.order_status) !== 'rejected') {
+        return {
+          ok: false,
+          code: 'CONFLICT',
+          error: 'Yalnızca reddedilmiş durumdaki reklam siparişleri silinebilir.',
+        };
+      }
+
+      const itemsRes = await supabase
+        .from('ad_order_items')
+        .select('id, item_status')
+        .eq('order_id', idNum);
+      if (itemsRes.error && !isSchemaNotMigratedError(itemsRes.error)) {
+        throw new Error(formatPgError(itemsRes.error, 'deleteAdminRejectedAdOrder:items', itemsRes.status));
+      }
+      const itemRows = (itemsRes.data || []) as Array<{ id: number; item_status?: string }>;
+      if (itemRows.some((item) => String(item.item_status) === 'active')) {
+        return {
+          ok: false,
+          code: 'CONFLICT',
+          error: 'Bu siparişe bağlı aktif reklam kalemi bulunduğu için silinemez.',
+        };
+      }
+      const itemIds = itemRows
+        .map((item) => Number(item.id))
+        .filter((val) => Number.isInteger(val) && val > 0);
+
+      const activePlaceByOrder = await supabase
+        .from('ad_placements')
+        .select('id, is_active, status')
+        .eq('order_id', idNum);
+      if (activePlaceByOrder.error && !isSchemaNotMigratedError(activePlaceByOrder.error)) {
+        throw new Error(
+          formatPgError(activePlaceByOrder.error, 'deleteAdminRejectedAdOrder:placementsByOrder', activePlaceByOrder.status)
+        );
+      }
+      if (
+        (activePlaceByOrder.data || []).some(
+          (p: { is_active?: boolean; status?: string }) =>
+            Boolean(p.is_active) || String(p.status) === 'active'
+        )
+      ) {
+        return {
+          ok: false,
+          code: 'CONFLICT',
+          error: 'Bu siparişe bağlı aktif reklam yayını bulunduğu için silinemez.',
+        };
+      }
+
+      if (itemIds.length > 0) {
+        const activePlaceByItems = await supabase
+          .from('ad_placements')
+          .select('id, is_active, status')
+          .in('order_item_id', itemIds);
+        if (activePlaceByItems.error && !isSchemaNotMigratedError(activePlaceByItems.error)) {
+          throw new Error(
+            formatPgError(activePlaceByItems.error, 'deleteAdminRejectedAdOrder:placementsByItems', activePlaceByItems.status)
+          );
+        }
+        if (
+          (activePlaceByItems.data || []).some(
+            (p: { is_active?: boolean; status?: string }) =>
+              Boolean(p.is_active) || String(p.status) === 'active'
+          )
+        ) {
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Bu siparişe bağlı aktif reklam yayını bulunduğu için silinemez.',
+          };
+        }
+
+        await supabase
+          .from('ad_placements')
+          .update({ order_id: null, order_item_id: null })
+          .in('order_item_id', itemIds)
+          .eq('is_active', false);
+
+        await supabase
+          .from('advertisement_events')
+          .delete()
+          .in('order_item_id', itemIds);
+      }
+
+      await supabase
+        .from('ad_placements')
+        .update({ order_id: null, order_item_id: null })
+        .eq('order_id', idNum)
+        .eq('is_active', false);
+
+      await supabase.from('advertisement_events').delete().eq('order_id', idNum);
+      await supabase.from('ad_slot_reservations').delete().eq('order_id', idNum);
+      await supabase.from('ad_order_items').delete().eq('order_id', idNum);
+
+      const delRes = await supabase
+        .from('ad_orders')
+        .delete()
+        .eq('id', idNum)
+        .eq('order_status', 'rejected')
+        .select('id');
+
+      if (delRes.error) {
+        throw new Error(formatPgError(delRes.error, 'deleteAdminRejectedAdOrder:delete', delRes.status));
+      }
+      if (!delRes.data || delRes.data.length === 0) {
+        return {
+          ok: false,
+          code: 'CONFLICT',
+          error: 'Sipariş durumu değiştiği için silme işlemi gerçekleştirilemedi.',
+        };
+      }
+
+      return { ok: true, deletedId: idNum };
+    },
   };
 }

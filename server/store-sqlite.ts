@@ -4800,6 +4800,123 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
       };
     },
 
+    async deleteAdminRejectedAdOrder(orderId) {
+      const idNum = toPositiveIntOrNull(orderId);
+      if (!idNum) {
+        return { ok: false, code: 'INVALID', error: 'Geçersiz sipariş kimliği.' };
+      }
+
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        const existing = db
+          .prepare('SELECT id, order_status FROM ad_orders WHERE id = ?')
+          .get(idNum) as { id: number; order_status: string } | undefined;
+
+        if (!existing) {
+          db.exec('ROLLBACK;');
+          return { ok: false, code: 'NOT_FOUND', error: 'Reklam siparişi bulunamadı.' };
+        }
+
+        if (String(existing.order_status) !== 'rejected') {
+          db.exec('ROLLBACK;');
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Yalnızca reddedilmiş durumdaki reklam siparişleri silinebilir.',
+          };
+        }
+
+        const activeItemRow = db
+          .prepare("SELECT COUNT(*) as c FROM ad_order_items WHERE order_id = ? AND item_status = 'active'")
+          .get(idNum) as { c: number };
+        if (Number(activeItemRow?.c || 0) > 0) {
+          db.exec('ROLLBACK;');
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Bu siparişe bağlı aktif reklam kalemi bulunduğu için silinemez.',
+          };
+        }
+
+        const itemRows = db
+          .prepare('SELECT id FROM ad_order_items WHERE order_id = ?')
+          .all(idNum) as Array<{ id: number }>;
+        const itemIds = itemRows
+          .map((row) => Number(row.id))
+          .filter((val) => Number.isInteger(val) && val > 0);
+
+        const activePlacementByOrder = db
+          .prepare(
+            "SELECT COUNT(*) as c FROM ad_placements WHERE order_id = ? AND (is_active = 1 OR status = 'active')"
+          )
+          .get(idNum) as { c: number };
+        if (Number(activePlacementByOrder?.c || 0) > 0) {
+          db.exec('ROLLBACK;');
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Bu siparişe bağlı aktif reklam yayını bulunduğu için silinemez.',
+          };
+        }
+
+        if (itemIds.length > 0) {
+          const placeholders = itemIds.map(() => '?').join(', ');
+          const activePlacementByItems = db
+            .prepare(
+              `SELECT COUNT(*) as c FROM ad_placements WHERE order_item_id IN (${placeholders}) AND (is_active = 1 OR status = 'active')`
+            )
+            .get(...itemIds) as { c: number };
+          if (Number(activePlacementByItems?.c || 0) > 0) {
+            db.exec('ROLLBACK;');
+            return {
+              ok: false,
+              code: 'CONFLICT',
+              error: 'Bu siparişe bağlı aktif reklam yayını bulunduğu için silinemez.',
+            };
+          }
+
+          // Clear stale foreign-key links on inactive placement slots without deleting slot records
+          db.prepare(
+            `UPDATE ad_placements SET order_id = NULL, order_item_id = NULL WHERE order_item_id IN (${placeholders}) AND is_active = 0 AND status != 'active'`
+          ).run(...itemIds);
+
+          db.prepare(
+            `DELETE FROM advertisement_events WHERE order_item_id IN (${placeholders})`
+          ).run(...itemIds);
+        }
+
+        db.prepare(
+          "UPDATE ad_placements SET order_id = NULL, order_item_id = NULL WHERE order_id = ? AND is_active = 0 AND status != 'active'"
+        ).run(idNum);
+
+        db.prepare('DELETE FROM advertisement_events WHERE order_id = ?').run(idNum);
+        db.prepare('DELETE FROM ad_slot_reservations WHERE order_id = ?').run(idNum);
+        db.prepare('DELETE FROM ad_order_items WHERE order_id = ?').run(idNum);
+
+        const delRes = db
+          .prepare("DELETE FROM ad_orders WHERE id = ? AND order_status = 'rejected'")
+          .run(idNum);
+        if (Number(delRes.changes || 0) !== 1) {
+          db.exec('ROLLBACK;');
+          return {
+            ok: false,
+            code: 'CONFLICT',
+            error: 'Sipariş durumu değiştiği için silme işlemi gerçekleştirilemedi.',
+          };
+        }
+
+        db.exec('COMMIT;');
+        return { ok: true, deletedId: idNum };
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    },
+
     async listUsers() {
       return db
         .prepare(

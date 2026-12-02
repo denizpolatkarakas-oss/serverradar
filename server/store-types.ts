@@ -657,6 +657,12 @@ export interface DataStore {
     | { ok: true; order: AdminAdOrderRecord }
     | { ok: false; code: 'NOT_FOUND' | 'PAYMENT_REQUIRED' | 'CONFLICT' | 'INVALID'; error: string }
   >;
+  deleteAdminRejectedAdOrder(
+    orderId: EntityId
+  ): Promise<
+    | { ok: true; deletedId: number }
+    | { ok: false; code: 'NOT_FOUND' | 'CONFLICT' | 'INVALID'; error: string }
+  >;
 
   // Ad Placements & Expiration
   expireEndedAds(): Promise<{ expiredCampaigns: number; expiredPlacements: number }>;

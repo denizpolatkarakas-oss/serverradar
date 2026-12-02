@@ -2164,6 +2164,31 @@ export function createApiApp(
     return c.json({ ok: true, order: result.order, message: msg });
   });
 
+  app.delete('/api/admin/ad-orders/:id', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz sipariş kimliği.' }, 400);
+    }
+
+    const result = await getStoreOrThrow(c).deleteAdminRejectedAdOrder(id);
+    if (!result.ok) {
+      const status =
+        result.code === 'NOT_FOUND'
+          ? 404
+          : result.code === 'CONFLICT'
+            ? 409
+            : 400;
+      return c.json({ error: result.error }, status);
+    }
+
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      ok: true,
+      deletedId: result.deletedId,
+      message: 'Reddedilmiş reklam siparişi kalıcı olarak silindi.',
+    });
+  });
+
   // Admin Image Upload for Banners & Placements
   app.post('/api/admin/ad-uploads', requireStore, requireAuth, requireAdmin, async (c) => {
     return handleAdImageUpload(c, true);
