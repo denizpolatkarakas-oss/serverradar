@@ -1,4 +1,5 @@
 export type EntityId = number | string;
+export type ServerPackageTier = 'none' | 'featured' | 'premium';
 
 export interface AuthUserRecord {
   id: EntityId;
@@ -298,6 +299,7 @@ export interface DataStore {
     server: Record<string, unknown>;
     related: Array<Record<string, unknown>>;
   } | null>;
+  getServerById(id: EntityId): Promise<Record<string, unknown> | null>;
   voteServer(serverId: EntityId): Promise<{ votes: number } | null>;
   listActivePackages(): Promise<Array<Record<string, unknown>>>;
   createContactMessage(input: {
@@ -443,11 +445,25 @@ export interface DataStore {
   listAdminServers(): Promise<Array<Record<string, unknown>>>;
   createAdminServer(
     adminId: EntityId,
-    input: ServerSubmissionInput & { is_featured: boolean; is_sponsored: boolean }
+    input: ServerSubmissionInput & {
+      is_featured: boolean;
+      is_sponsored: boolean;
+      package_tier?: ServerPackageTier;
+      package_duration_days?: number | null;
+      package_ends_at?: string | null;
+    }
   ): Promise<Record<string, unknown>>;
   updateAdminServer(
     id: EntityId,
-    input: Partial<ServerSubmissionInput & { is_featured: boolean; is_sponsored: boolean }>
+    input: Partial<
+      ServerSubmissionInput & {
+        is_featured: boolean;
+        is_sponsored: boolean;
+        package_tier: ServerPackageTier;
+        package_duration_days: number | null;
+        package_ends_at: string | null;
+      }
+    >
   ): Promise<Record<string, unknown> | null>;
   deleteServer(id: EntityId): Promise<void>;
   clearDemoData(): Promise<void>;

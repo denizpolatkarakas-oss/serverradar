@@ -1,9 +1,11 @@
 import {
   ArrowLeft,
   Calendar,
+  Crown,
   ExternalLink,
   Eye,
   MessageSquare,
+  Sparkles,
   ThumbsUp,
   X,
 } from 'lucide-react';
@@ -153,7 +155,19 @@ export function ServerDetailPage({ slug }: { slug: string }) {
             <div className="flex items-end gap-4">
               <ServerEmblem variant={server.logo_variant} size="lg" />
               <div>
-                <div className="flex items-center gap-2 text-xs text-[#E8C966] mb-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#E8C966] mb-1">
+                  {server.package_tier === 'premium' && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#D4AF37] text-[#08090D] font-bold text-[11px]">
+                      <Crown className="w-3 h-3" />
+                      <span>Premium</span>
+                    </span>
+                  )}
+                  {server.package_tier === 'featured' && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-300 font-semibold text-[11px]">
+                      <Sparkles className="w-3 h-3" />
+                      <span>Öne Çıkan</span>
+                    </span>
+                  )}
                   <span>{server.server_type}</span>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">{server.level_range} Seviye</span>

@@ -225,7 +225,7 @@ export function DirectoryPage({
                 }}
                 className="w-full bg-[#08090D] border border-white/[0.1] rounded-lg px-3 py-2 text-sm text-[#E8E6E1] focus:outline-none focus:border-[#D4AF37]"
               >
-                <option value="featured">Öne Çıkanlar</option>
+                <option value="featured">Önerilen (Premium &amp; Öne Çıkan)</option>
                 <option value="newest">En Yeniler</option>
                 <option value="popular">Popülerlik</option>
                 <option value="opening_soon">En Yakın Açılış</option>

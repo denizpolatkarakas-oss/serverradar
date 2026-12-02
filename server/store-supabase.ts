@@ -22,6 +22,7 @@ import type {
   DataStore,
   EntityId,
   PublicAdProductRecord,
+  ServerPackageTier,
   ServerSubmissionInput,
   SupportConversationMode,
   SupportConversationRecord,
@@ -149,7 +150,52 @@ function formatUserRow(row: Record<string, unknown>): AuthUserRecord {
   };
 }
 
+function resolveServerPackageTier(row: Record<string, unknown>): {
+  tier: ServerPackageTier;
+  isFeatured: boolean;
+  isSponsored: boolean;
+  startsAt: string | null;
+  endsAt: string | null;
+} {
+  const rawTier = String(row.package_tier || '').trim();
+  let tier: ServerPackageTier =
+    rawTier === 'premium' || rawTier === 'featured' || rawTier === 'none'
+      ? rawTier
+      : Boolean(row.is_sponsored)
+        ? 'premium'
+        : Boolean(row.is_featured)
+          ? 'featured'
+          : 'none';
+
+  let startsAt = row.package_starts_at ? String(row.package_starts_at) : null;
+  let endsAt = row.package_ends_at ? String(row.package_ends_at) : null;
+
+  if (tier !== 'none' && endsAt) {
+    const endMs = parseTimestampUtcMs(endsAt);
+    if (endMs !== null && endMs <= Date.now()) {
+      tier = 'none';
+      startsAt = null;
+      endsAt = null;
+    }
+  }
+
+  return {
+    tier,
+    isFeatured: tier === 'premium' || tier === 'featured',
+    isSponsored: tier === 'premium',
+    startsAt,
+    endsAt,
+  };
+}
+
+function tierToFlags(tier: ServerPackageTier): { isFeatured: boolean; isSponsored: boolean } {
+  if (tier === 'premium') return { isFeatured: true, isSponsored: true };
+  if (tier === 'featured') return { isFeatured: true, isSponsored: false };
+  return { isFeatured: false, isSponsored: false };
+}
+
 function formatServerRow(row: Record<string, unknown>) {
+  const resolved = resolveServerPackageTier(row);
   return {
     id: Number(row.id),
     owner_id: row.owner_id != null ? String(row.owner_id) : null,
@@ -163,8 +209,12 @@ function formatServerRow(row: Record<string, unknown>) {
     rates: parseJsonSafe(row.rates, { exp: '%100', drop: '%100', yang: '%100' }),
     opening_date: String(row.opening_date),
     status: String(row.status),
-    is_featured: Boolean(row.is_featured),
-    is_sponsored: Boolean(row.is_sponsored),
+    is_featured: resolved.isFeatured,
+    is_sponsored: resolved.isSponsored,
+    package_tier: resolved.tier,
+    package_starts_at: resolved.startsAt,
+    package_ends_at: resolved.endsAt,
+    package_campaign_id: row.package_campaign_id != null ? Number(row.package_campaign_id) : null,
     cover_image: String(row.cover_image),
     logo_variant: String(row.logo_variant || 'dragon'),
     screenshots: parseJsonSafe<string[]>(row.screenshots, []),
@@ -217,7 +267,7 @@ function formatPackageRow(row: Record<string, unknown>) {
     ...row,
     id: Number(row.id),
     price_tl: Number(row.price_tl),
-    duration_days: FIXED_AD_DURATION_DAYS,
+    duration_days: Math.max(1, Number(row.duration_days || 7)),
     features: parseJsonSafe<string[]>(row.features, []),
     is_active: Boolean(row.is_active),
     sort_order: Number(row.sort_order || 0),
@@ -507,6 +557,61 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     return map;
   }
 
+  async function applyServerPackageFromCampaignSupabase(
+    campaign: { id: number; server_id: number | null; placement: string },
+    startsAt: string,
+    endsAt: string
+  ): Promise<void> {
+    if (!campaign.server_id) return;
+    const tier: ServerPackageTier =
+      campaign.placement === 'premium_spotlight' || campaign.placement === 'homepage_banner'
+        ? 'premium'
+        : campaign.placement === 'featured_grid'
+          ? 'featured'
+          : 'none';
+    if (tier === 'none') return;
+    const flags = tierToFlags(tier);
+    const supabase = client();
+    const res = await supabase
+      .from('servers')
+      .update({
+        package_tier: tier,
+        is_featured: flags.isFeatured,
+        is_sponsored: flags.isSponsored,
+        package_starts_at: startsAt,
+        package_ends_at: endsAt,
+        package_campaign_id: campaign.id,
+      })
+      .eq('id', Number(campaign.server_id));
+    if (isSchemaNotMigratedError(res.error)) {
+      await supabase
+        .from('servers')
+        .update({
+          is_featured: flags.isFeatured,
+          is_sponsored: flags.isSponsored,
+        })
+        .eq('id', Number(campaign.server_id));
+    }
+  }
+
+  async function clearServerPackageForCampaignSupabase(campaignId: number): Promise<void> {
+    const supabase = client();
+    const res = await supabase
+      .from('servers')
+      .update({
+        package_tier: 'none',
+        is_featured: false,
+        is_sponsored: false,
+        package_starts_at: null,
+        package_ends_at: null,
+        package_campaign_id: null,
+      })
+      .eq('package_campaign_id', campaignId);
+    if (isSchemaNotMigratedError(res.error)) {
+      return;
+    }
+  }
+
   async function expireEndedSupabaseAds(): Promise<{
     expiredCampaigns: number;
     expiredPlacements: number;
@@ -528,6 +633,24 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         .not('ends_at', 'is', null)
         .lte('ends_at', nowIso)
         .select('id');
+    }
+
+    // Auto-downgrade servers whose package duration ended
+    const srvExpRes = await supabase
+      .from('servers')
+      .update({
+        package_tier: 'none',
+        is_featured: false,
+        is_sponsored: false,
+        package_starts_at: null,
+        package_ends_at: null,
+        package_campaign_id: null,
+      })
+      .neq('package_tier', 'none')
+      .not('package_ends_at', 'is', null)
+      .lte('package_ends_at', nowIso);
+    if (isSchemaNotMigratedError(srvExpRes.error)) {
+      // Schema not migrated yet; formatServerRow still handles timestamps safely
     }
 
     let placeRes = await supabase
@@ -871,43 +994,27 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       await expireEndedSupabaseAds();
       const supabase = client();
       const nowIso = new Date().toISOString();
-      const [
-        featuredRows,
-        recentRows,
-        upcomingRows,
-        allStatsRows,
-        categoriesRows,
-        bannersRows,
-        announcementsRows,
-      ] = await Promise.all([
+
+      let allServersRes = await supabase
+        .from('servers')
+        .select('*')
+        .order('votes', { ascending: false })
+        .order('created_at', { ascending: false });
+      if (allServersRes.error) {
+        throw new Error(formatPgError(allServersRes.error, 'home:servers', allServersRes.status));
+      }
+
+      const [categoriesRows, bannersRows, announcementsRows] = await Promise.all([
         supabase
-          .from('servers')
+          .from('categories')
           .select('*')
-          .or('is_featured.eq.true,is_sponsored.eq.true')
-          .order('is_sponsored', { ascending: false })
-          .order('votes', { ascending: false })
-          .order('created_at', { ascending: false })
-          .limit(6),
-        supabase
-          .from('servers')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false })
-          .limit(6),
-        supabase
-          .from('servers')
-          .select('*')
-          .eq('status', 'upcoming')
-          .order('opening_date', { ascending: true })
-          .limit(6),
-        supabase
-          .from('servers')
-          .select('id, status, is_demo, server_type, detail_views, votes, is_featured'),
-        supabase.from('categories').select('*').order('sort_order', { ascending: true }).order('id', { ascending: true }),
+          .order('sort_order', { ascending: true })
+          .order('id', { ascending: true }),
         supabase
           .from('advertising_campaigns')
           .select('*, advertising_packages(name)')
           .eq('status', 'active')
+          .eq('placement', 'homepage_banner')
           .eq('image_approval_status', 'approved')
           .or(`ends_at.is.null,ends_at.gt.${nowIso}`)
           .order('created_at', { ascending: false }),
@@ -925,20 +1032,38 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .from('advertising_campaigns')
           .select('*, advertising_packages(name)')
           .eq('status', 'active')
+          .eq('placement', 'homepage_banner')
           .or(`ends_at.is.null,ends_at.gt.${nowIso}`)
           .order('created_at', { ascending: false });
       }
 
-      const featured = (assertOk(featuredRows, 'home:featured') || []).map((r) =>
+      const allServers = (allServersRes.data || []).map((r) =>
         formatServerRow(r as Record<string, unknown>)
       );
-      const recent = (assertOk(recentRows, 'home:recent') || []).map((r) =>
-        formatServerRow(r as Record<string, unknown>)
-      );
-      const upcoming = (assertOk(upcomingRows, 'home:upcoming') || []).map((r) =>
-        formatServerRow(r as Record<string, unknown>)
-      );
-      const statRows = assertOk(allStatsRows, 'home:stats') || [];
+
+      const premium = allServers.filter((s) => s.package_tier === 'premium').slice(0, 24);
+      const featured = allServers.filter((s) => s.package_tier === 'featured').slice(0, 24);
+      const normalPool = allServers.filter((s) => s.package_tier === 'none');
+      const normal = normalPool.slice(0, 24);
+      const recent = [...normalPool]
+        .sort((a, b) => {
+          const dt = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+          return dt !== 0 ? dt : Number(b.id) - Number(a.id);
+        })
+        .slice(0, 6);
+      const upcoming = [...normalPool]
+        .filter((s) => s.status === 'upcoming')
+        .sort((a, b) => new Date(a.opening_date).getTime() - new Date(b.opening_date).getTime())
+        .slice(0, 6);
+      const popular = [...normalPool]
+        .sort((a, b) => {
+          const scoreA = a.detail_views + a.votes * 3;
+          const scoreB = b.detail_views + b.votes * 3;
+          if (scoreB !== scoreA) return scoreB - scoreA;
+          return b.votes - a.votes;
+        })
+        .slice(0, 6);
+
       const rawCategories = assertOk(categoriesRows, 'home:categories') || [];
       const rawBanners = assertOk(resolvedBannersRows, 'home:banners') || [];
       const rawAnnouncements = assertOk(announcementsRows, 'home:announcements') || [];
@@ -949,37 +1074,12 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       let demoCount = 0;
       let realCount = 0;
 
-      for (const s of statRows) {
-        const sType = String(s.server_type);
-        typeCountMap.set(sType, (typeCountMap.get(sType) || 0) + 1);
+      for (const s of allServers) {
+        typeCountMap.set(s.server_type, (typeCountMap.get(s.server_type) || 0) + 1);
         if (s.status === 'online') activeServers += 1;
         if (s.status === 'upcoming') upcomingServers += 1;
         if (s.is_demo) demoCount += 1;
         else realCount += 1;
-      }
-
-      const topPopularIds = [...statRows]
-        .sort((a, b) => {
-          const scoreA = Number(a.detail_views || 0) + Number(a.votes || 0) * 3;
-          const scoreB = Number(b.detail_views || 0) + Number(b.votes || 0) * 3;
-          if (scoreB !== scoreA) return scoreB - scoreA;
-          return Number(Boolean(b.is_featured)) - Number(Boolean(a.is_featured));
-        })
-        .slice(0, 6)
-        .map((r) => Number(r.id));
-
-      let popular: ReturnType<typeof formatServerRow>[] = [];
-      if (topPopularIds.length > 0) {
-        const popData = assertOk(
-          await supabase.from('servers').select('*').in('id', topPopularIds),
-          'home:popular'
-        );
-        const byId = new Map(
-          (popData || []).map((r) => [Number(r.id), formatServerRow(r as Record<string, unknown>)])
-        );
-        popular = topPopularIds
-          .map((id) => byId.get(id))
-          .filter((item): item is ReturnType<typeof formatServerRow> => Boolean(item));
       }
 
       const categories = rawCategories.map((c) => ({
@@ -999,7 +1099,11 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           package_id: Number(rest.package_id),
           server_id: rest.server_id != null ? Number(rest.server_id) : null,
           user_id: rest.user_id != null ? String(rest.user_id) : null,
-          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
+          package_name: rest.package_name_snapshot
+            ? String(rest.package_name_snapshot)
+            : pkgRel?.name
+              ? String(pkgRel.name)
+              : undefined,
           is_demo: Boolean(rest.is_demo),
         };
       });
@@ -1011,7 +1115,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       }));
 
       return {
+        premium,
         featured,
+        normal,
         recent,
         upcoming,
         popular,
@@ -1019,7 +1125,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         banners,
         announcements,
         stats: {
-          totalServers: statRows.length,
+          totalServers: allServers.length,
           activeServers,
           upcomingServers,
           totalCategories: categories.length,
@@ -1057,6 +1163,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     },
 
     async listServers({ q, type, status, dateFilter, sort, page, limit }) {
+      await expireEndedSupabaseAds();
       const supabase = client();
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1097,7 +1204,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       if (sort === 'popular') {
         const lightRows = (assertOk(
           await applyFilters(
-            supabase.from('servers').select('id, detail_views, votes, is_featured')
+            supabase.from('servers').select('id, detail_views, votes, is_featured, is_sponsored')
           ),
           'listServers:popular'
         ) || []) as Array<Record<string, unknown>>;
@@ -1106,7 +1213,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           const scoreA = Number(a.detail_views || 0) + Number(a.votes || 0) * 3;
           const scoreB = Number(b.detail_views || 0) + Number(b.votes || 0) * 3;
           if (scoreB !== scoreA) return scoreB - scoreA;
-          return Number(Boolean(b.is_featured)) - Number(Boolean(a.is_featured));
+          const rankA = a.is_sponsored ? 2 : a.is_featured ? 1 : 0;
+          const rankB = b.is_sponsored ? 2 : b.is_featured ? 1 : 0;
+          return rankB - rankA;
         });
 
         const total = sorted.length;
@@ -1176,6 +1285,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     },
 
     async getServerBySlug(slug) {
+      await expireEndedSupabaseAds();
       const supabase = client();
       const row = assertOk(
         await supabase.from('servers').select('*').eq('slug', slug).maybeSingle(),
@@ -1191,6 +1301,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             .select('*')
             .neq('id', Number(server.id))
             .eq('server_type', server.server_type)
+            .order('is_sponsored', { ascending: false })
             .order('is_featured', { ascending: false })
             .order('votes', { ascending: false })
             .limit(3),
@@ -1201,6 +1312,18 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         server,
         related: relatedRows.map((r) => formatServerRow(r as Record<string, unknown>)),
       };
+    },
+
+    async getServerById(id) {
+      await expireEndedSupabaseAds();
+      const idNum = toPositiveInt(id);
+      if (!idNum) return null;
+      const supabase = client();
+      const row = assertOk(
+        await supabase.from('servers').select('*').eq('id', idNum).maybeSingle(),
+        'getServerById'
+      );
+      return row ? formatServerRow(row as Record<string, unknown>) : null;
     },
 
     async voteServer(serverId) {
@@ -1234,6 +1357,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             .from('advertising_packages')
             .select('*')
             .eq('is_active', true)
+            .in('slug', ['one-cikan', 'premium'])
             .order('sort_order', { ascending: true })
             .order('id', { ascending: true }),
           'listActivePackages'
@@ -1316,6 +1440,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     },
 
     async listUserSubmissions(userId) {
+      await expireEndedSupabaseAds();
       const supabase = client();
       const rows =
         assertOk(
@@ -1326,7 +1451,33 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             .order('created_at', { ascending: false }),
           'listUserSubmissions'
         ) || [];
-      return rows.map((r) => formatSubmissionRow(r as Record<string, unknown>));
+
+      const approvedIds = rows
+        .map((r) => (r.approved_server_id != null ? Number(r.approved_server_id) : null))
+        .filter((id): id is number => id !== null && id > 0);
+      const serversMap = new Map<number, ReturnType<typeof formatServerRow>>();
+      if (approvedIds.length > 0) {
+        const srvRows =
+          assertOk(
+            await supabase.from('servers').select('*').in('id', [...new Set(approvedIds)]),
+            'listUserSubmissions:servers'
+          ) || [];
+        for (const srv of srvRows) {
+          const formatted = formatServerRow(srv as Record<string, unknown>);
+          serversMap.set(Number(formatted.id), formatted);
+        }
+      }
+
+      return rows.map((r) => {
+        const base = formatSubmissionRow(r as Record<string, unknown>);
+        const srv = base.approved_server_id ? serversMap.get(Number(base.approved_server_id)) : undefined;
+        return {
+          ...base,
+          server_slug: srv?.slug ?? null,
+          server_package_tier: srv?.package_tier ?? 'none',
+          server_package_ends_at: srv?.package_ends_at ?? null,
+        };
+      });
     },
 
     async createUserSubmission(userId, input: ServerSubmissionInput) {
@@ -1583,8 +1734,19 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           user_id: rest.user_id != null ? String(rest.user_id) : null,
           package_id: Number(rest.package_id),
           server_id: rest.server_id != null ? Number(rest.server_id) : null,
-          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
-          price_tl: pkgRel?.price_tl != null ? Number(pkgRel.price_tl) : undefined,
+          package_name: rest.package_name_snapshot
+            ? String(rest.package_name_snapshot)
+            : pkgRel?.name
+              ? String(pkgRel.name)
+              : undefined,
+          price_tl:
+            rest.price_tl_snapshot != null
+              ? Number(rest.price_tl_snapshot)
+              : pkgRel?.price_tl != null
+                ? Number(pkgRel.price_tl)
+                : undefined,
+          duration_days:
+            rest.duration_days_snapshot != null ? Number(rest.duration_days_snapshot) : undefined,
           impressions,
           clicks,
           ctr: impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0,
@@ -1601,7 +1763,10 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       const payments = rawPayments.map((p) => {
         const row = p as Record<string, unknown>;
         const pkgRel = row.advertising_packages as { name?: string } | null | undefined;
-        const cmpRel = row.advertising_campaigns as { server_name?: string } | null | undefined;
+        const cmpRel = row.advertising_campaigns as
+          | { server_name?: string; package_name_snapshot?: string; duration_days_snapshot?: number }
+          | null
+          | undefined;
         const { advertising_packages: _p, advertising_campaigns: _c, ...rest } = row;
         return {
           ...rest,
@@ -1610,7 +1775,13 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           user_id: String(rest.user_id),
           package_id: Number(rest.package_id),
           amount_tl: Number(rest.amount_tl),
-          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
+          package_name: cmpRel?.package_name_snapshot
+            ? String(cmpRel.package_name_snapshot)
+            : pkgRel?.name
+              ? String(pkgRel.name)
+              : undefined,
+          duration_days:
+            cmpRel?.duration_days_snapshot != null ? Number(cmpRel.duration_days_snapshot) : undefined,
           server_name: cmpRel?.server_name ? String(cmpRel.server_name) : undefined,
         };
       });
@@ -1628,6 +1799,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .select('*')
           .eq('id', pkgId)
           .eq('is_active', true)
+          .in('slug', ['one-cikan', 'premium'])
           .maybeSingle(),
         'createUserCampaign:pkg'
       );
@@ -1638,32 +1810,52 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           ? input.device_target
           : 'all';
       const hasUploadedAsset = input.image_asset_id != null && Number(input.image_asset_id) > 0;
+      const isServerPackage =
+        String(pkg.placement) === 'featured_grid' || String(pkg.placement) === 'premium_spotlight';
+      const imageApprovalStatus = hasUploadedAsset ? 'pending' : isServerPackage ? 'approved' : 'pending';
+      const durationDays = Math.max(1, Math.round(Number(pkg.duration_days || 7)));
       const srvId = input.server_id != null ? toPositiveInt(input.server_id) : null;
 
-      const camp = assertSingle(
-        await supabase
+      const insertPayload: Record<string, unknown> = {
+        user_id: String(userId),
+        package_id: pkgId,
+        server_id: srvId,
+        server_name: input.server_name,
+        placement: String(pkg.placement),
+        banner_title: input.banner_title,
+        banner_subtitle: input.banner_subtitle,
+        banner_image: input.banner_image,
+        target_url: input.target_url,
+        status: 'pending_payment',
+        is_demo: false,
+        image_asset_id: hasUploadedAsset ? Number(input.image_asset_id) : null,
+        image_approval_status: imageApprovalStatus,
+        device_target: safeDeviceTarget,
+        placement_slot: input.placement_slot ?? null,
+        package_name_snapshot: String(pkg.name),
+        price_tl_snapshot: Number(pkg.price_tl),
+        duration_days_snapshot: durationDays,
+      };
+
+      let campRes = await supabase
+        .from('advertising_campaigns')
+        .insert(insertPayload)
+        .select('id')
+        .single();
+      if (isSchemaNotMigratedError(campRes.error)) {
+        const {
+          package_name_snapshot: _pn,
+          price_tl_snapshot: _pt,
+          duration_days_snapshot: _dd,
+          ...fallbackPayload
+        } = insertPayload;
+        campRes = await supabase
           .from('advertising_campaigns')
-          .insert({
-            user_id: String(userId),
-            package_id: pkgId,
-            server_id: srvId,
-            server_name: input.server_name,
-            placement: String(pkg.placement),
-            banner_title: input.banner_title,
-            banner_subtitle: input.banner_subtitle,
-            banner_image: input.banner_image,
-            target_url: input.target_url,
-            status: 'pending_payment',
-            is_demo: false,
-            image_asset_id: hasUploadedAsset ? Number(input.image_asset_id) : null,
-            image_approval_status: 'pending',
-            device_target: safeDeviceTarget,
-            placement_slot: input.placement_slot ?? null,
-          })
+          .insert(fallbackPayload)
           .select('id')
-          .single(),
-        'createUserCampaign:camp'
-      );
+          .single();
+      }
+      const camp = assertSingle(campRes, 'createUserCampaign:camp');
 
       const campaignId = Number(camp.id);
       assertOk(
@@ -2531,6 +2723,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     },
 
     async listAdminServers() {
+      await expireEndedSupabaseAds();
       const supabase = client();
       const rows =
         assertOk(
@@ -2552,35 +2745,67 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       const slug = await getUniqueSlug(input.name, 'servers');
 
-      const created = assertOk(
-        await supabase
-          .from('servers')
-          .insert({
-            owner_id: String(adminId),
-            category_id: catRow ? Number(catRow.id) : null,
-            name: input.name,
-            slug,
-            short_description: input.short_description,
-            description: input.description,
-            server_type: input.server_type,
-            level_range: input.level_range,
-            rates: input.rates,
-            opening_date: input.opening_date,
-            status: input.status,
-            is_featured: Boolean(input.is_featured),
-            is_sponsored: Boolean(input.is_sponsored),
-            cover_image: input.cover_image,
-            logo_variant: input.logo_variant,
-            screenshots: input.screenshots,
-            website_url: input.website_url,
-            discord_url: input.discord_url,
-            social_links: input.social_links || {},
-            is_demo: false,
-          })
-          .select('*')
-          .single(),
-        'createAdminServer:insert'
-      );
+      const tier: ServerPackageTier =
+        input.package_tier === 'premium' || input.package_tier === 'featured' || input.package_tier === 'none'
+          ? input.package_tier
+          : input.is_sponsored
+            ? 'premium'
+            : input.is_featured
+              ? 'featured'
+              : 'none';
+      const flags = tierToFlags(tier);
+      const nowIso = new Date().toISOString();
+      const durationDays =
+        input.package_duration_days != null && Number(input.package_duration_days) > 0
+          ? Math.round(Number(input.package_duration_days))
+          : null;
+      const packageStartsAt = tier !== 'none' ? nowIso : null;
+      const packageEndsAt =
+        tier === 'none'
+          ? null
+          : input.package_ends_at !== undefined
+            ? input.package_ends_at
+            : durationDays
+              ? new Date(Date.now() + durationDays * 86400000).toISOString()
+              : null;
+
+      const insertPayload: Record<string, unknown> = {
+        owner_id: String(adminId),
+        category_id: catRow ? Number(catRow.id) : null,
+        name: input.name,
+        slug,
+        short_description: input.short_description,
+        description: input.description,
+        server_type: input.server_type,
+        level_range: input.level_range,
+        rates: input.rates,
+        opening_date: input.opening_date,
+        status: input.status,
+        is_featured: flags.isFeatured,
+        is_sponsored: flags.isSponsored,
+        package_tier: tier,
+        package_starts_at: packageStartsAt,
+        package_ends_at: packageEndsAt,
+        cover_image: input.cover_image,
+        logo_variant: input.logo_variant,
+        screenshots: input.screenshots,
+        website_url: input.website_url,
+        discord_url: input.discord_url,
+        social_links: input.social_links || {},
+        is_demo: false,
+      };
+
+      let insRes = await supabase.from('servers').insert(insertPayload).select('*').single();
+      if (isSchemaNotMigratedError(insRes.error)) {
+        const {
+          package_tier: _pt,
+          package_starts_at: _ps,
+          package_ends_at: _pe,
+          ...fallbackPayload
+        } = insertPayload;
+        insRes = await supabase.from('servers').insert(fallbackPayload).select('*').single();
+      }
+      const created = assertOk(insRes, 'createAdminServer:insert');
       return formatServerRow(created as Record<string, unknown>);
     },
 
@@ -2594,33 +2819,82 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       if (!existing) return null;
 
-      const updated = assertOk(
-        await supabase
+      const currentTier = resolveServerPackageTier(existing as Record<string, unknown>).tier;
+      let nextTier: ServerPackageTier = currentTier;
+      if (input.package_tier === 'premium' || input.package_tier === 'featured' || input.package_tier === 'none') {
+        nextTier = input.package_tier;
+      } else if (input.is_sponsored !== undefined || input.is_featured !== undefined) {
+        const nextSponsored =
+          input.is_sponsored !== undefined ? Boolean(input.is_sponsored) : currentTier === 'premium';
+        const nextFeatured =
+          input.is_featured !== undefined ? Boolean(input.is_featured) : currentTier !== 'none';
+        nextTier = nextSponsored ? 'premium' : nextFeatured ? 'featured' : 'none';
+      }
+
+      const flags = tierToFlags(nextTier);
+      const nowIso = new Date().toISOString();
+      let packageStartsAt = existing.package_starts_at ? String(existing.package_starts_at) : null;
+      let packageEndsAt = existing.package_ends_at ? String(existing.package_ends_at) : null;
+      let packageCampaignId =
+        existing.package_campaign_id != null ? Number(existing.package_campaign_id) : null;
+
+      if (nextTier === 'none') {
+        packageStartsAt = null;
+        packageEndsAt = null;
+        packageCampaignId = null;
+      } else if (input.package_duration_days != null && Number(input.package_duration_days) > 0) {
+        const days = Math.round(Number(input.package_duration_days));
+        packageStartsAt = nowIso;
+        packageEndsAt = new Date(Date.now() + days * 86400000).toISOString();
+      } else if (input.package_ends_at !== undefined) {
+        packageStartsAt = packageStartsAt || nowIso;
+        packageEndsAt = input.package_ends_at;
+      } else if (nextTier !== currentTier) {
+        packageStartsAt = nowIso;
+      }
+
+      const updatePayload: Record<string, unknown> = {
+        name: String(input.name ?? existing.name).trim(),
+        server_type: String(input.server_type ?? existing.server_type).trim(),
+        level_range: String(input.level_range ?? existing.level_range).trim(),
+        rates: input.rates ?? parseJsonSafe(existing.rates, { exp: '%100', drop: '%100', yang: '%100' }),
+        opening_date: String(input.opening_date ?? existing.opening_date).trim(),
+        status: String(input.status ?? existing.status),
+        short_description: String(input.short_description ?? existing.short_description).trim(),
+        description: String(input.description ?? existing.description).trim(),
+        is_featured: flags.isFeatured,
+        is_sponsored: flags.isSponsored,
+        package_tier: nextTier,
+        package_starts_at: packageStartsAt,
+        package_ends_at: packageEndsAt,
+        package_campaign_id: packageCampaignId,
+        cover_image: String(input.cover_image ?? existing.cover_image),
+        website_url: String(input.website_url ?? existing.website_url),
+        discord_url: String(input.discord_url ?? existing.discord_url),
+      };
+
+      let updRes = await supabase
+        .from('servers')
+        .update(updatePayload)
+        .eq('id', idNum)
+        .select('*')
+        .single();
+      if (isSchemaNotMigratedError(updRes.error)) {
+        const {
+          package_tier: _pt,
+          package_starts_at: _ps,
+          package_ends_at: _pe,
+          package_campaign_id: _pc,
+          ...fallbackUpdate
+        } = updatePayload;
+        updRes = await supabase
           .from('servers')
-          .update({
-            name: String(input.name ?? existing.name).trim(),
-            server_type: String(input.server_type ?? existing.server_type).trim(),
-            level_range: String(input.level_range ?? existing.level_range).trim(),
-            rates: input.rates ?? parseJsonSafe(existing.rates, { exp: '%100', drop: '%100', yang: '%100' }),
-            opening_date: String(input.opening_date ?? existing.opening_date).trim(),
-            status: String(input.status ?? existing.status),
-            short_description: String(input.short_description ?? existing.short_description).trim(),
-            description: String(input.description ?? existing.description).trim(),
-            is_featured:
-              input.is_featured !== undefined ? Boolean(input.is_featured) : Boolean(existing.is_featured),
-            is_sponsored:
-              input.is_sponsored !== undefined
-                ? Boolean(input.is_sponsored)
-                : Boolean(existing.is_sponsored),
-            cover_image: String(input.cover_image ?? existing.cover_image),
-            website_url: String(input.website_url ?? existing.website_url),
-            discord_url: String(input.discord_url ?? existing.discord_url),
-          })
+          .update(fallbackUpdate)
           .eq('id', idNum)
           .select('*')
-          .single(),
-        'updateAdminServer:update'
-      );
+          .single();
+      }
+      const updated = assertOk(updRes, 'updateAdminServer:update');
 
       return formatServerRow(updated as Record<string, unknown>);
     },
@@ -2694,6 +2968,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           await supabase
             .from('advertising_packages')
             .select('*')
+            .in('slug', ['one-cikan', 'premium'])
             .order('sort_order', { ascending: true })
             .order('id', { ascending: true }),
           'listAdminPackages'
@@ -2711,13 +2986,18 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       if (!existing) return null;
 
+      const durationDays =
+        input.duration_days !== undefined
+          ? Math.max(1, Math.min(3650, Math.round(Number(input.duration_days))))
+          : Math.max(1, Number(existing.duration_days || 7));
+
       const updated = assertOk(
         await supabase
           .from('advertising_packages')
           .update({
             name: String(input.name ?? existing.name).trim(),
             price_tl: Number(input.price_tl ?? existing.price_tl),
-            duration_days: FIXED_AD_DURATION_DAYS,
+            duration_days: durationDays,
             description: String(input.description ?? existing.description).trim(),
             features: Array.isArray(input.features)
               ? input.features
@@ -2739,7 +3019,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       const [campRes, eventsRes] = await Promise.all([
         supabase
           .from('advertising_campaigns')
-          .select('*, advertising_packages(name, price_tl)')
+          .select('*, advertising_packages(name, price_tl, duration_days)')
           .order('created_at', { ascending: false }),
         supabase.from('advertisement_events').select('campaign_id, event_type, device_type'),
       ]);
@@ -2785,7 +3065,10 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
 
       return rawCampaigns.map((c) => {
         const row = c as Record<string, unknown>;
-        const pkgRel = row.advertising_packages as { name?: string; price_tl?: number } | null | undefined;
+        const pkgRel = row.advertising_packages as
+          | { name?: string; price_tl?: number; duration_days?: number }
+          | null
+          | undefined;
         const { advertising_packages: _omit, ...rest } = row;
         const cid = Number(rest.id);
         const uid = rest.user_id != null ? String(rest.user_id) : null;
@@ -2802,8 +3085,23 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           username: uid ? userMap.get(uid)?.username : undefined,
           package_id: Number(rest.package_id),
           server_id: rest.server_id != null ? Number(rest.server_id) : null,
-          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
-          price_tl: pkgRel?.price_tl != null ? Number(pkgRel.price_tl) : undefined,
+          package_name: rest.package_name_snapshot
+            ? String(rest.package_name_snapshot)
+            : pkgRel?.name
+              ? String(pkgRel.name)
+              : undefined,
+          price_tl:
+            rest.price_tl_snapshot != null
+              ? Number(rest.price_tl_snapshot)
+              : pkgRel?.price_tl != null
+                ? Number(pkgRel.price_tl)
+                : undefined,
+          duration_days:
+            rest.duration_days_snapshot != null
+              ? Number(rest.duration_days_snapshot)
+              : pkgRel?.duration_days != null
+                ? Number(pkgRel.duration_days)
+                : undefined,
           impressions: counts.impressions,
           clicks: counts.clicks,
           desktop_impressions: counts.desktop_impressions,
@@ -2831,35 +3129,52 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         input.device_target === 'desktop' || input.device_target === 'mobile'
           ? input.device_target
           : 'all';
+      const durationDays = Math.max(1, Math.round(Number(pkg.duration_days || 7)));
       const startsAt = new Date();
-      const endsAt = new Date(startsAt.getTime() + FIXED_AD_DURATION_DAYS * 86400000);
+      const endsAt = new Date(startsAt.getTime() + durationDays * 86400000);
 
-      const created = assertSingle(
-        await supabase
+      const insertPayload: Record<string, unknown> = {
+        user_id: String(adminId),
+        package_id: pkgId,
+        server_id: null,
+        server_name: input.server_name,
+        placement: String(pkg.placement),
+        banner_title: input.banner_title,
+        banner_subtitle: input.banner_subtitle,
+        banner_image: input.banner_image,
+        target_url: input.target_url,
+        status: input.status,
+        starts_at: startsAt.toISOString(),
+        ends_at: endsAt.toISOString(),
+        is_demo: false,
+        image_asset_id: input.image_asset_id ?? null,
+        image_approval_status: 'approved',
+        device_target: safeDeviceTarget,
+        placement_slot: input.placement_slot ?? null,
+        package_name_snapshot: String(pkg.name),
+        price_tl_snapshot: Number(pkg.price_tl),
+        duration_days_snapshot: durationDays,
+      };
+
+      let insRes = await supabase
+        .from('advertising_campaigns')
+        .insert(insertPayload)
+        .select('id')
+        .single();
+      if (isSchemaNotMigratedError(insRes.error)) {
+        const {
+          package_name_snapshot: _pn,
+          price_tl_snapshot: _pt,
+          duration_days_snapshot: _dd,
+          ...fallbackPayload
+        } = insertPayload;
+        insRes = await supabase
           .from('advertising_campaigns')
-          .insert({
-            user_id: String(adminId),
-            package_id: pkgId,
-            server_id: null,
-            server_name: input.server_name,
-            placement: String(pkg.placement),
-            banner_title: input.banner_title,
-            banner_subtitle: input.banner_subtitle,
-            banner_image: input.banner_image,
-            target_url: input.target_url,
-            status: input.status,
-            starts_at: startsAt.toISOString(),
-            ends_at: endsAt.toISOString(),
-            is_demo: false,
-            image_asset_id: input.image_asset_id ?? null,
-            image_approval_status: 'approved',
-            device_target: safeDeviceTarget,
-            placement_slot: input.placement_slot ?? null,
-          })
+          .insert(fallbackPayload)
           .select('id')
-          .single(),
-        'createAdminCampaign:insert'
-      );
+          .single();
+      }
+      const created = assertSingle(insRes, 'createAdminCampaign:insert');
       return { id: Number(created.id) };
     },
 
@@ -2927,8 +3242,21 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       );
       if (!camp) return { ok: false, error: 'Kampanya bulunamadı.' };
 
+      const pkg = assertOk(
+        await supabase
+          .from('advertising_packages')
+          .select('duration_days')
+          .eq('id', Number(camp.package_id))
+          .maybeSingle(),
+        'reviewAdminCampaign:pkg'
+      );
+      const durationDays = Math.max(
+        1,
+        Math.round(Number(camp.duration_days_snapshot ?? pkg?.duration_days ?? 7))
+      );
+
       const nowIso = new Date().toISOString();
-      const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+      const endsIso = new Date(Date.now() + durationDays * 86400000).toISOString();
 
       if (action === 'approve' || action === 'activate') {
         const payRow = assertOk(
@@ -2949,8 +3277,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         }
 
         const startsAt = camp.starts_at ? String(camp.starts_at) : nowIso;
+        const existingEndMs = parseTimestampUtcMs(camp.ends_at ? String(camp.ends_at) : null);
         const endsAt =
-          camp.ends_at && new Date(String(camp.ends_at)).getTime() > Date.now()
+          existingEndMs !== null && existingEndMs > Date.now()
             ? String(camp.ends_at)
             : endsIso;
 
@@ -2979,6 +3308,16 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             'reviewAdminCampaign:approveAsset'
           );
         }
+
+        await applyServerPackageFromCampaignSupabase(
+          {
+            id: idNum,
+            server_id: camp.server_id != null ? Number(camp.server_id) : null,
+            placement: String(camp.placement || ''),
+          },
+          startsAt,
+          endsAt
+        );
         return { ok: true };
       }
 
@@ -2990,6 +3329,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             .eq('id', idNum),
           'reviewAdminCampaign:pause'
         );
+        await clearServerPackageForCampaignSupabase(idNum);
         return { ok: true };
       }
 
@@ -3007,6 +3347,8 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .eq('id', idNum),
         'reviewAdminCampaign:reject'
       );
+
+      await clearServerPackageForCampaignSupabase(idNum);
 
       if (camp.image_asset_id != null) {
         assertOk(
@@ -3027,13 +3369,13 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       } = await supabase
         .from('payments')
         .select(
-          '*, advertising_packages(name), advertising_campaigns(server_name, banner_image, image_approval_status, status)'
+          '*, advertising_packages(name, duration_days), advertising_campaigns(server_name, banner_image, image_approval_status, status, package_name_snapshot, duration_days_snapshot)'
         )
         .order('created_at', { ascending: false });
       if (isSchemaNotMigratedError(res.error)) {
         res = await supabase
           .from('payments')
-          .select('*, advertising_packages(name), advertising_campaigns(server_name, banner_image, status)')
+          .select('*, advertising_packages(name, duration_days), advertising_campaigns(server_name, banner_image, status)')
           .order('created_at', { ascending: false });
       }
       const rows = assertOk(res, 'listAdminPayments') || [];
@@ -3042,13 +3384,18 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
 
       const mapped = rows.map((p) => {
         const row = p as Record<string, unknown>;
-        const pkgRel = row.advertising_packages as { name?: string } | null | undefined;
+        const pkgRel = row.advertising_packages as
+          | { name?: string; duration_days?: number }
+          | null
+          | undefined;
         const cmpRel = row.advertising_campaigns as
           | {
               server_name?: string;
               banner_image?: string;
               image_approval_status?: string;
               status?: string;
+              package_name_snapshot?: string;
+              duration_days_snapshot?: number;
             }
           | null
           | undefined;
@@ -3065,7 +3412,17 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           package_id: Number(rest.package_id),
           amount_tl: Number(rest.amount_tl),
           status: String(rest.status || 'pending'),
-          package_name: pkgRel?.name ? String(pkgRel.name) : undefined,
+          package_name: cmpRel?.package_name_snapshot
+            ? String(cmpRel.package_name_snapshot)
+            : pkgRel?.name
+              ? String(pkgRel.name)
+              : undefined,
+          duration_days:
+            cmpRel?.duration_days_snapshot != null
+              ? Number(cmpRel.duration_days_snapshot)
+              : pkgRel?.duration_days != null
+                ? Number(pkgRel.duration_days)
+                : undefined,
           server_name: cmpRel?.server_name ? String(cmpRel.server_name) : undefined,
           banner_image: cmpRel?.banner_image ? String(cmpRel.banner_image) : undefined,
           image_approval_status: cmpRel?.image_approval_status
@@ -3095,7 +3452,27 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       const nowIso = new Date().toISOString();
 
       if (action === 'approve') {
-        const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+        const camp = assertOk(
+          await supabase
+            .from('advertising_campaigns')
+            .select('*')
+            .eq('id', Number(pay.campaign_id))
+            .maybeSingle(),
+          'verifyPayment:getCamp'
+        );
+        const pkg = assertOk(
+          await supabase
+            .from('advertising_packages')
+            .select('duration_days')
+            .eq('id', Number(camp?.package_id ?? pay.package_id))
+            .maybeSingle(),
+          'verifyPayment:getPkg'
+        );
+        const durationDays = Math.max(
+          1,
+          Math.round(Number(camp?.duration_days_snapshot ?? pkg?.duration_days ?? 7))
+        );
+        const endsIso = new Date(Date.now() + durationDays * 86400000).toISOString();
 
         assertOk(
           await supabase
@@ -3109,15 +3486,6 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             })
             .eq('id', idNum),
           'verifyPayment:approvePay'
-        );
-
-        const camp = assertOk(
-          await supabase
-            .from('advertising_campaigns')
-            .select('id, image_asset_id')
-            .eq('id', Number(pay.campaign_id))
-            .maybeSingle(),
-          'verifyPayment:getCamp'
         );
 
         assertOk(
@@ -3143,6 +3511,18 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
               .update({ approval_status: 'approved' })
               .eq('id', Number(camp.image_asset_id)),
             'verifyPayment:approveAsset'
+          );
+        }
+
+        if (camp) {
+          await applyServerPackageFromCampaignSupabase(
+            {
+              id: Number(camp.id),
+              server_id: camp.server_id != null ? Number(camp.server_id) : null,
+              placement: String(camp.placement || ''),
+            },
+            nowIso,
+            endsIso
           );
         }
 
@@ -3172,6 +3552,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             .eq('id', Number(pay.campaign_id)),
           'verifyPayment:cancelCamp'
         );
+        await clearServerPackageForCampaignSupabase(Number(pay.campaign_id));
         return { ok: true };
       }
 
@@ -3197,6 +3578,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           .eq('id', Number(pay.campaign_id)),
         'verifyPayment:rejectCamp'
       );
+      await clearServerPackageForCampaignSupabase(Number(pay.campaign_id));
 
       return { ok: true };
     },

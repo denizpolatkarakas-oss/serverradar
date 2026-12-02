@@ -1,7 +1,11 @@
 import {
   Ban,
+  Check,
   Clock,
+  Copy,
+  Crown,
   Edit3,
+  ExternalLink,
   LogOut,
   Megaphone,
   Monitor,
@@ -10,9 +14,10 @@ import {
   Shield,
   ShoppingBag,
   Smartphone,
+  Sparkles,
   User,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ResilientImage } from '../components/ResilientImage.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
@@ -29,6 +34,8 @@ import {
 } from '../lib/api.ts';
 import type {
   AdvertisingCampaign,
+  AdvertisingPackage,
+  BankSettings,
   Category,
   EntityId,
   PaymentRecord,
@@ -37,32 +44,65 @@ import type {
   UserProfile,
 } from '../types/index.ts';
 
-type UserTab = 'submissions' | 'submit' | 'campaigns' | 'profile';
+type UserTab = 'submissions' | 'submit' | 'packages' | 'campaigns' | 'profile';
 
 export function UserDashboardPage() {
   const { user, loading: authLoading, logout, updateLocalUser } = useAuth();
   const { search, navigate, setSeoMeta } = useRouter();
-  const initialTab = (new URLSearchParams(search).get('tab') as UserTab) || 'submissions';
+  const initialParams = new URLSearchParams(search);
+  const initialTabParam = initialParams.get('tab') as UserTab | null;
+  const initialTab: UserTab =
+    initialTabParam === 'submissions' ||
+    initialTabParam === 'submit' ||
+    initialTabParam === 'packages' ||
+    initialTabParam === 'campaigns' ||
+    initialTabParam === 'profile'
+      ? initialTabParam
+      : 'submissions';
 
   const [tab, setTab] = useState<UserTab>(initialTab);
+  const pkgCheckoutRef = useRef<HTMLFormElement | null>(null);
 
   useEffect(() => {
-    const nextTab = new URLSearchParams(search).get('tab');
+    const p = new URLSearchParams(search);
+    const nextTab = p.get('tab');
     if (
       nextTab === 'submissions' ||
       nextTab === 'submit' ||
+      nextTab === 'packages' ||
       nextTab === 'campaigns' ||
       nextTab === 'profile'
     ) {
       setTab(nextTab);
     }
+    const pkgParam = p.get('package');
+    if (pkgParam) {
+      setSelectedPkgId(pkgParam);
+    }
+    const srvParam = p.get('server');
+    if (srvParam) {
+      setSelectedServerId(srvParam);
+    }
   }, [search]);
   const [submissions, setSubmissions] = useState<ServerSubmission[]>([]);
+  const [serverPackages, setServerPackages] = useState<AdvertisingPackage[]>([]);
+  const [bankSettings, setBankSettings] = useState<BankSettings | null>(null);
   const [adOrders, setAdOrders] = useState<UserAdOrder[]>([]);
   const [campaigns, setCampaigns] = useState<AdvertisingCampaign[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Server package purchase state
+  const [selectedPkgId, setSelectedPkgId] = useState<EntityId | null>(() => initialParams.get('package'));
+  const [selectedServerId, setSelectedServerId] = useState<EntityId | null>(() => initialParams.get('server'));
+  const [pkgPaymentMethod, setPkgPaymentMethod] = useState<'bank_transfer' | 'eft'>('bank_transfer');
+  const [pkgSenderName, setPkgSenderName] = useState(user?.full_name || '');
+  const [pkgRefCode, setPkgRefCode] = useState('');
+  const [pkgNote, setPkgNote] = useState('');
+  const [pkgSubmitting, setPkgSubmitting] = useState(false);
+  const [pkgMsg, setPkgMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [copiedIban, setCopiedIban] = useState(false);
 
   // Submit / Edit server form state
   const [editingId, setEditingId] = useState<EntityId | null>(null);
@@ -106,6 +146,7 @@ export function UserDashboardPage() {
     } else if (user) {
       setProfName(user.full_name);
       setProfDiscord(user.discord_tag || '');
+      setPkgSenderName((prev) => prev || user.full_name);
     }
   }, [authLoading, user, navigate]);
 
@@ -113,21 +154,44 @@ export function UserDashboardPage() {
     if (!user) return;
     setLoading(true);
     try {
-      const [subRes, orderRes, campRes, catRes] = await Promise.all([
-        apiRequest<{ submissions: ServerSubmission[] }>('/api/user/submissions'),
+      const [subRes, orderRes, campRes, catRes, pkgRes, bankRes] = await Promise.all([
+        apiRequest<{ submissions: ServerSubmission[] }>('/api/user/submissions', { cache: 'no-store' }),
         apiRequest<{ orders: UserAdOrder[] }>('/api/user/ad-orders', { cache: 'no-store' }),
         apiRequest<{ campaigns: AdvertisingCampaign[]; payments: PaymentRecord[] }>(
-          '/api/user/campaigns'
+          '/api/user/campaigns',
+          { cache: 'no-store' }
         ),
         apiRequest<{ categories: Category[] }>('/api/categories'),
+        apiRequest<{ packages: AdvertisingPackage[] }>('/api/packages', { cache: 'no-store' }),
+        apiRequest<{ settings: BankSettings | null }>('/api/bank-settings').catch(() => ({
+          settings: null,
+        })),
       ]);
       setSubmissions(subRes.submissions);
       setAdOrders(orderRes.orders || []);
       setCampaigns(campRes.campaigns);
       setPayments(campRes.payments);
       setCategories(catRes.categories);
+      setServerPackages(pkgRes.packages || []);
+      setBankSettings(bankRes.settings);
+
       if (catRes.categories.length > 0) {
         setSrvType((prev) => prev || catRes.categories[0].name);
+      }
+      const firstApproved = (subRes.submissions || []).find(
+        (s) => s.approval_status === 'approved' && s.approved_server_id
+      );
+      if (firstApproved?.approved_server_id) {
+        setSelectedServerId((prev) => prev ?? firstApproved.approved_server_id ?? null);
+      }
+      if ((pkgRes.packages || []).length > 0) {
+        setSelectedPkgId((prev) => {
+          if (prev && pkgRes.packages.some((p) => String(p.id) === String(prev))) {
+            return prev;
+          }
+          const premiumPkg = pkgRes.packages.find((p) => p.slug === 'premium');
+          return (premiumPkg ?? pkgRes.packages[0]).id;
+        });
       }
     } catch (err) {
       setSrvMsg({
@@ -299,6 +363,56 @@ export function UserDashboardPage() {
     }
   };
 
+  const handlePurchasePackage = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedPkg) {
+      setPkgMsg({ type: 'err', text: 'Lütfen satın almak istediğiniz paketi seçin.' });
+      return;
+    }
+    if (!selectedServerId) {
+      setPkgMsg({ type: 'err', text: 'Lütfen paket uygulanacak onaylı sunucunuzu seçin.' });
+      return;
+    }
+    setPkgSubmitting(true);
+    setPkgMsg(null);
+    try {
+      const res = await apiRequest<{ message: string }>('/api/user/campaigns', {
+        method: 'POST',
+        body: JSON.stringify({
+          package_id: selectedPkg.id,
+          server_id: Number(selectedServerId),
+          payment_method: pkgPaymentMethod,
+          sender_name: pkgSenderName.trim(),
+          reference_code: pkgRefCode.trim(),
+          banner_title: pkgNote.trim() || undefined,
+        }),
+      });
+      setPkgRefCode('');
+      setPkgNote('');
+      setCampMsg({ type: 'ok', text: res.message });
+      await loadDashboardData();
+      setTab('campaigns');
+    } catch (err) {
+      setPkgMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Paket siparişi oluşturulamadı.',
+      });
+    } finally {
+      setPkgSubmitting(false);
+    }
+  };
+
+  const approvedSubmissions = submissions.filter(
+    (s) => s.approval_status === 'approved' && s.approved_server_id != null
+  );
+  const visiblePackages = serverPackages.filter(
+    (p) => p.slug === 'one-cikan' || p.slug === 'premium'
+  );
+  const selectedPkg =
+    visiblePackages.find((p) => String(p.id) === String(selectedPkgId)) ||
+    visiblePackages[0] ||
+    null;
+
   const approvalBadge = (status: string) => {
     if (status === 'approved') return <span className="text-emerald-400 font-medium">Onaylandı</span>;
     if (status === 'rejected') return <span className="text-rose-400 font-medium">Reddedildi</span>;
@@ -352,7 +466,8 @@ export function UserDashboardPage() {
               label: editingId ? 'Sunucuyu Düzenle' : 'Yeni Sunucu Ekle',
               icon: PlusCircle,
             },
-            { id: 'campaigns', label: 'Reklam Siparişlerim', icon: Megaphone },
+            { id: 'packages', label: 'Sunucu Paketleri', icon: Crown },
+            { id: 'campaigns', label: 'Paket & Reklam Siparişlerim', icon: Megaphone },
             { id: 'profile', label: 'Profil Ayarları', icon: User },
           ].map((item) => {
             const Icon = item.icon;
@@ -436,6 +551,23 @@ export function UserDashboardPage() {
                         <span className="text-[#9A958C]">{sub.server_type}</span>
                         <span aria-hidden="true">·</span>
                         <span className="text-[#9A958C]">{getStatusLabel(sub.status)}</span>
+                        {sub.approval_status === 'approved' && sub.approved_server_id && (
+                          sub.server_package_tier === 'premium' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#D4AF37] text-[#08090D] font-bold text-[11px]">
+                              <Crown className="w-3 h-3" />
+                              <span>Premium Paket</span>
+                            </span>
+                          ) : sub.server_package_tier === 'featured' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 font-semibold text-[11px]">
+                              <Sparkles className="w-3 h-3" />
+                              <span>Öne Çıkan Paket</span>
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-white/[0.06] text-[#9A958C] text-[11px]">
+                              Normal Listeleme
+                            </span>
+                          )
+                        )}
                       </div>
                       <p className="text-xs text-[#A8A298] line-clamp-1">{sub.short_description}</p>
                       <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -443,6 +575,12 @@ export function UserDashboardPage() {
                         <span className="text-[#7D786F] tabular-nums">
                           Açılış: {formatDateTr(sub.opening_date)}
                         </span>
+                        {sub.server_package_ends_at &&
+                          (sub.server_package_tier === 'premium' || sub.server_package_tier === 'featured') && (
+                            <span className="text-[#E8C966] font-mono-tabular">
+                              Paket Bitiş: {formatDateTimeTr(sub.server_package_ends_at)}
+                            </span>
+                          )}
                       </div>
                       {sub.admin_note && (
                         <p className="text-xs text-[#D1CCC2] pt-1">
@@ -451,7 +589,35 @@ export function UserDashboardPage() {
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {sub.approval_status === 'approved' && sub.approved_server_id && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedServerId(sub.approved_server_id!);
+                            setPkgMsg(null);
+                            setTab('packages');
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-xs font-semibold text-[#E8C966] hover:bg-[#D4AF37] hover:text-[#08090D] transition-colors cursor-pointer"
+                        >
+                          <Crown className="w-3.5 h-3.5" />
+                          <span>
+                            {sub.server_package_tier === 'premium' || sub.server_package_tier === 'featured'
+                              ? 'Paketi Yükselt / Uzat'
+                              : 'Paket Satın Al'}
+                          </span>
+                        </button>
+                      )}
+                      {sub.server_slug && (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/sunucular/${sub.server_slug}`)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs font-medium text-[#D1CCC2] hover:border-white/30 cursor-pointer"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Sayfayı Gör</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => startEditSubmission(sub)}
@@ -732,16 +898,358 @@ export function UserDashboardPage() {
           </div>
         )}
 
-        {/* Tab 3: My Ad Orders & Legacy Advertising Campaigns */}
+        {/* Tab: Sunucu Paketleri Satın Alma (Öne Çıkan & Premium) */}
+        {tab === 'packages' && (
+          <div className="space-y-8">
+            <div>
+              <h2 className="font-display text-2xl font-bold text-[#F5F2EB]">
+                Sunucu Listeleme Paketleri
+              </h2>
+              <p className="text-sm text-[#9A958C] mt-1">
+                Sunucunuzu ana sayfa vitrinine ve rehber sıralamasının üstüne taşımak için{' '}
+                <strong className="text-[#F5F2EB]">Öne Çıkan</strong> veya{' '}
+                <strong className="text-[#E8C966]">Premium</strong> paketlerinden birini seçin.
+              </p>
+            </div>
+
+            {visiblePackages.length === 0 ? (
+              <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-10 text-center text-sm text-[#9A958C]">
+                Şu anda satışa açık sunucu paketi bulunmuyor.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
+                {visiblePackages.map((pkg) => {
+                  const isPremium = pkg.slug === 'premium';
+                  const isSelected = selectedPkg && String(selectedPkg.id) === String(pkg.id);
+                  return (
+                    <article
+                      key={pkg.id}
+                      className={`rounded-2xl p-6 sm:p-7 flex flex-col justify-between border transition-all ${
+                        isPremium
+                          ? isSelected
+                            ? 'border-[#D4AF37] bg-gradient-to-b from-[#1A160D] to-[#101218] shadow-[0_12px_36px_rgba(212,175,55,0.16)]'
+                            : 'border-[#D4AF37]/50 bg-gradient-to-b from-[#16130C] to-[#101218] hover:border-[#D4AF37]'
+                          : isSelected
+                            ? 'border-amber-400 bg-[#121621]'
+                            : 'border-white/[0.1] bg-[#101218] hover:border-amber-400/50'
+                      }`}
+                    >
+                      <div className="space-y-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-bold ${
+                              isPremium
+                                ? 'bg-[#D4AF37] text-[#08090D]'
+                                : 'bg-amber-500/15 border border-amber-400/40 text-amber-300'
+                            }`}
+                          >
+                            {isPremium ? <Crown className="w-3.5 h-3.5" /> : <Sparkles className="w-3.5 h-3.5" />}
+                            <span>{isPremium ? 'En Üst Seviye Paket' : 'Öncelikli Paket'}</span>
+                          </span>
+                          <span className="font-mono-tabular text-xs font-semibold text-[#D1CCC2]">
+                            {pkg.duration_days} Gün Yayın
+                          </span>
+                        </div>
+
+                        <div>
+                          <h3 className="font-display text-2xl font-bold text-[#F5F2EB]">
+                            {pkg.name}
+                          </h3>
+                          <div
+                            className={`font-mono-tabular text-3xl font-bold mt-2 ${
+                              isPremium ? 'text-[#F4E3A1]' : 'text-amber-300'
+                            }`}
+                          >
+                            {formatTL(pkg.price_tl)}
+                          </div>
+                        </div>
+
+                        <p className="text-xs sm:text-sm text-[#A8A298] leading-relaxed">
+                          {pkg.description}
+                        </p>
+
+                        <ul className="space-y-2 pt-3 border-t border-white/[0.06] text-xs sm:text-sm text-[#D1CCC2]">
+                          {(pkg.features || []).map((feat, idx) => (
+                            <li key={idx} className="flex items-start gap-2">
+                              <Check
+                                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                  isPremium ? 'text-[#D4AF37]' : 'text-amber-400'
+                                }`}
+                              />
+                              <span>{feat}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <div className="pt-6 mt-6 border-t border-white/[0.06]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedPkgId(pkg.id);
+                            setPkgMsg(null);
+                            pkgCheckoutRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                          }}
+                          className={`w-full py-3 px-4 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                            isPremium
+                              ? 'bg-gradient-to-r from-[#D4AF37] to-[#E8C966] text-[#08090D] hover:brightness-105'
+                              : isSelected
+                                ? 'bg-amber-400 text-[#08090D]'
+                                : 'bg-[#161A24] border border-amber-400/50 text-amber-300 hover:bg-amber-400 hover:text-[#08090D]'
+                          }`}
+                        >
+                          {isSelected ? `Seçili: ${pkg.name}` : 'Satın Al'}
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Package Checkout Panel */}
+            {visiblePackages.length > 0 && (
+              approvedSubmissions.length === 0 ? (
+                <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
+                      Önce Onaylı Bir Sunucunuz Olmalı
+                    </h3>
+                    <p className="text-xs sm:text-sm text-[#9A958C] mt-1">
+                      Paket satın alabilmek için en az bir onaylanmış sunucu kaydınız bulunmalıdır.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetServerForm();
+                      setTab('submit');
+                    }}
+                    className="px-5 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    Yeni Sunucu Ekle
+                  </button>
+                </div>
+              ) : selectedPkg && (
+                <form
+                  ref={pkgCheckoutRef}
+                  onSubmit={handlePurchasePackage}
+                  className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start"
+                >
+                  <div className="lg:col-span-2 rounded-xl bg-[#101218] border border-white/[0.08] p-6 space-y-5">
+                    <div>
+                      <h3 className="font-display text-xl font-bold text-[#F5F2EB]">
+                        Paket Siparişi ve Ödeme Bildirimi
+                      </h3>
+                      <p className="text-xs text-[#9A958C] mt-1">
+                        Ödemeniz yönetici tarafından onaylandığında seçtiğiniz sunucuya{' '}
+                        <strong className="text-[#F5F2EB]">{selectedPkg.name}</strong> paketi (
+                        {selectedPkg.duration_days} gün) otomatik olarak tanımlanır.
+                      </p>
+                    </div>
+
+                    {pkgMsg && (
+                      <div
+                        className={`rounded-lg px-4 py-3 text-sm border ${
+                          pkgMsg.type === 'ok'
+                            ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-300'
+                            : 'bg-rose-950/30 border-rose-500/30 text-rose-300'
+                        }`}
+                      >
+                        {pkgMsg.text}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
+                          Sunucu Seçin *
+                        </label>
+                        <select
+                          value={selectedServerId ?? ''}
+                          onChange={(e) => setSelectedServerId(e.target.value)}
+                          required
+                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB] focus:outline-none focus:border-[#D4AF37]"
+                        >
+                          {approvedSubmissions.map((s) => (
+                            <option key={s.id} value={String(s.approved_server_id)}>
+                              {s.name} ({s.server_package_tier === 'premium' ? 'Premium' : s.server_package_tier === 'featured' ? 'Öne Çıkan' : 'Normal'})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
+                          Seçilen Paket *
+                        </label>
+                        <select
+                          value={String(selectedPkg.id)}
+                          onChange={(e) => setSelectedPkgId(e.target.value)}
+                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB] focus:outline-none focus:border-[#D4AF37]"
+                        >
+                          {visiblePackages.map((p) => (
+                            <option key={p.id} value={String(p.id)}>
+                              {p.name} — {formatTL(p.price_tl)} ({p.duration_days} Gün)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
+                          Ödeme Yöntemi
+                        </label>
+                        <select
+                          value={pkgPaymentMethod}
+                          onChange={(e) =>
+                            setPkgPaymentMethod(e.target.value === 'eft' ? 'eft' : 'bank_transfer')
+                          }
+                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB]"
+                        >
+                          <option value="bank_transfer">Banka Havalesi</option>
+                          <option value="eft">FAST / EFT</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
+                          Ödemeyi Yapan Ad Soyad *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={2}
+                          value={pkgSenderName}
+                          onChange={(e) => setPkgSenderName(e.target.value)}
+                          placeholder="Banka hesabındaki gönderici adı"
+                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
+                          Dekont / Referans Kodu (Opsiyonel)
+                        </label>
+                        <input
+                          type="text"
+                          value={pkgRefCode}
+                          onChange={(e) => setPkgRefCode(e.target.value)}
+                          placeholder="Örn: EFT-202612"
+                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
+                          Sipariş Başlığı / Notu (Opsiyonel)
+                        </label>
+                        <input
+                          type="text"
+                          value={pkgNote}
+                          onChange={(e) => setPkgNote(e.target.value)}
+                          placeholder="Örn: Sezon Açılışı Paket Talebi"
+                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB]"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={pkgSubmitting}
+                      className="px-6 py-3 rounded-lg bg-[#D4AF37] text-[#08090D] text-sm font-semibold hover:bg-[#E8C966] cursor-pointer disabled:opacity-50"
+                    >
+                      {pkgSubmitting
+                        ? 'Sipariş Oluşturuluyor...'
+                        : 'Paket Siparişini Oluştur ve Ödeme Bildirimi Gönder'}
+                    </button>
+                  </div>
+
+                  <aside className="rounded-xl bg-[#101218] border border-[#D4AF37]/30 p-6 space-y-4">
+                    <div className="text-sm font-semibold text-[#E8C966]">Sipariş &amp; Banka Özeti</div>
+                    <div className="space-y-2 text-xs pb-3 border-b border-white/[0.06]">
+                      <div className="flex justify-between">
+                        <span className="text-[#9A958C]">Paket</span>
+                        <span className="font-semibold text-[#F5F2EB]">{selectedPkg.name}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#9A958C]">Yayın Süresi</span>
+                        <span className="font-mono-tabular text-[#F5F2EB]">
+                          {selectedPkg.duration_days} Gün
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center pt-1">
+                        <span className="text-[#9A958C]">Ödenecek Tutar</span>
+                        <span className="font-mono-tabular text-lg font-bold text-[#E8C966]">
+                          {formatTL(selectedPkg.price_tl)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {bankSettings?.iban ? (
+                      <div className="space-y-2.5 text-xs">
+                        <div>
+                          <div className="text-[#9A958C]">Banka</div>
+                          <div className="font-semibold text-[#F5F2EB]">{bankSettings.bank_name}</div>
+                        </div>
+                        <div>
+                          <div className="text-[#9A958C]">Hesap Sahibi</div>
+                          <div className="font-semibold text-[#F5F2EB]">
+                            {bankSettings.account_holder}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#08090D] border border-white/[0.08] p-2.5">
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-[#9A958C]">IBAN</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(bankSettings.iban).catch(() => {});
+                                setCopiedIban(true);
+                                setTimeout(() => setCopiedIban(false), 2000);
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] text-[#E8C966] cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                              <span>{copiedIban ? 'Kopyalandı' : 'Kopyala'}</span>
+                            </button>
+                          </div>
+                          <div className="font-mono-tabular font-semibold text-[#F5F2EB] break-all">
+                            {bankSettings.iban}
+                          </div>
+                        </div>
+                        {bankSettings.payment_description && (
+                          <div className="text-[11px] text-[#E8C966]">
+                            Açıklama: {bankSettings.payment_description}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-[#9A958C]">
+                        Banka bilgisi için canlı destek ile iletişime geçebilirsiniz.
+                      </div>
+                    )}
+                  </aside>
+                </form>
+              )
+            )}
+          </div>
+        )}
+
+        {/* Tab 3: My Ad Orders & Package Campaigns */}
         {tab === 'campaigns' && (
           <div className="space-y-8">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="font-display text-xl font-bold text-[#F5F2EB]">
-                  Reklam Siparişlerim
+                  Paket ve Reklam Siparişlerim
                 </h2>
                 <p className="text-xs text-[#9A958C] mt-0.5">
-                  Satın aldığınız reklam alanlarının ödeme, rezervasyon ve 7 günlük yayın durumlarını buradan takip edin.
+                  Satın aldığınız sunucu paketlerinin ve reklam alanlarının ödeme ve yayın durumlarını buradan takip edin.
                 </p>
               </div>
               <div className="flex items-center gap-3">
@@ -756,7 +1264,7 @@ export function UserDashboardPage() {
                           : 'text-[#9A958C] hover:text-white'
                       }`}
                     >
-                      Günlük (7 Gün)
+                      Günlük
                     </button>
                     <button
                       type="button"
@@ -992,7 +1500,7 @@ export function UserDashboardPage() {
                         : camp.status === 'paused'
                           ? 'Duraklatıldı'
                           : camp.status === 'expired'
-                            ? 'Süresi Doldu (7 Gün)'
+                            ? 'Süresi Doldu'
                             : 'Reddedildi';
 
                   const rejectionMsg =
@@ -1024,7 +1532,7 @@ export function UserDashboardPage() {
                                 {camp.server_name}
                               </h3>
                               <p className="text-xs text-[#9A958C]">
-                                {camp.package_name} · {formatTL(camp.price_tl ?? pay?.amount_tl ?? 0)} · 7 Gün Sabit
+                                {camp.package_name} · {formatTL(camp.price_tl ?? pay?.amount_tl ?? 0)} · {camp.duration_days ?? 7} Gün
                               </p>
                             </div>
 

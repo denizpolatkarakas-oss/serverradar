@@ -5,6 +5,7 @@ export type ServerStatus = 'online' | 'upcoming' | 'closed';
 export type SubmissionApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type CampaignStatus = 'pending_payment' | 'active' | 'paused' | 'rejected' | 'expired';
 export type PaymentStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+export type ServerPackageTier = 'none' | 'featured' | 'premium';
 
 export interface UserProfile {
   id: EntityId;
@@ -53,6 +54,10 @@ export interface ServerItem {
   status: ServerStatus;
   is_featured: boolean;
   is_sponsored: boolean;
+  package_tier: ServerPackageTier;
+  package_starts_at: string | null;
+  package_ends_at: string | null;
+  package_campaign_id?: EntityId | null;
   cover_image: string;
   logo_variant: string;
   screenshots: string[];
@@ -92,6 +97,9 @@ export interface ServerSubmission {
   reviewed_at: string | null;
   created_at: string;
   updated_at: string;
+  server_slug?: string | null;
+  server_package_tier?: ServerPackageTier;
+  server_package_ends_at?: string | null;
 }
 
 export interface AdvertisingPackage {
@@ -114,6 +122,7 @@ export interface AdvertisingCampaign {
   package_id: EntityId;
   package_name?: string;
   price_tl?: number;
+  duration_days?: number;
   server_id: EntityId | null;
   server_name: string;
   placement: string;

@@ -1,4 +1,4 @@
-import { ArrowRight, Calendar, ChevronRight, Flame, Search, Sparkles, TrendingUp } from 'lucide-react';
+import { ArrowRight, Calendar, ChevronRight, Crown, Flame, Layers, Search, Sparkles, TrendingUp } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { AdBanner } from '../components/AdBanner.tsx';
 import { HomeAdSlider, MobileInlineAd } from '../components/AdPlacements.tsx';
@@ -14,7 +14,9 @@ import type {
 } from '../types/index.ts';
 
 interface HomeData {
+  premium: ServerItem[];
   featured: ServerItem[];
+  normal?: ServerItem[];
   recent: ServerItem[];
   upcoming: ServerItem[];
   popular: ServerItem[];
@@ -41,7 +43,7 @@ export function HomePage({
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchType, setSearchType] = useState('Tümü');
-  const [listTab, setListTab] = useState<'recent' | 'popular'>('recent');
+  const [listTab, setListTab] = useState<'all' | 'recent' | 'popular'>('all');
 
   useEffect(() => {
     setSeoMeta(
@@ -77,6 +79,22 @@ export function HomePage({
   };
 
   const activeBanner = data?.banners?.[0] ?? null;
+
+  const premiumServers = data?.premium ?? [];
+  const featuredServers = data?.featured ?? [];
+  const tierServerIds = new Set(
+    [...premiumServers, ...featuredServers].map((s) => String(s.id))
+  );
+  const filterOutTiered = (items: ServerItem[] = []) =>
+    items.filter((s) => !tierServerIds.has(String(s.id)));
+
+  const normalServers = filterOutTiered(data?.normal ?? data?.recent ?? []);
+  const recentServers = filterOutTiered(data?.recent ?? []);
+  const popularServers = filterOutTiered(data?.popular ?? []);
+  const upcomingServers = filterOutTiered(data?.upcoming ?? []);
+
+  const otherServers =
+    listTab === 'all' ? normalServers : listTab === 'recent' ? recentServers : popularServers;
 
   return (
     <div className="min-h-screen bg-[#08090D]">
@@ -128,24 +146,30 @@ export function HomePage({
         </div>
       </section>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-12 space-y-14">
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 sm:py-12 space-y-12">
         {error && (
           <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-5 text-sm text-rose-300">
             {error}
           </div>
         )}
 
-        {/* Featured & Sponsored Servers */}
-        <section>
+        {/* 1. BÖLÜM: PREMIUM SUNUCULAR */}
+        <section
+          aria-label="Premium Sunucular"
+          className="rounded-2xl border border-[#D4AF37]/35 bg-gradient-to-b from-[#17140D]/75 via-[#101218]/90 to-[#0B0D13] p-5 sm:p-7 shadow-[0_12px_40px_rgba(212,175,55,0.08)]"
+        >
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-7">
             <div>
-              <div className="flex items-center gap-2 text-xs font-medium text-[#E8C966] mb-1.5">
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Vitrin</span>
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#F4E3A1] mb-1.5">
+                <Crown className="w-4 h-4 text-[#D4AF37]" />
+                <span>En Üst Seviye Vitrin</span>
               </div>
-              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
-                Öne Çıkan ve Sponsorlu Sunucular
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F8F3E3]">
+                Premium Sunucular
               </h2>
+              <p className="mt-1 text-sm text-[#B8B2A6]">
+                Platformun en prestijli ve en yüksek görünürlüğe sahip seçkin sunucuları.
+              </p>
             </div>
             <button
               type="button"
@@ -162,14 +186,64 @@ export function HomePage({
               {[1, 2, 3].map((n) => (
                 <div
                   key={n}
+                  className="h-80 rounded-xl bg-[#101218] border border-[#D4AF37]/20 animate-pulse"
+                />
+              ))}
+            </div>
+          ) : premiumServers.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {premiumServers.map((srv) => (
+                <ServerCard key={srv.id} server={srv} />
+              ))}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-[#D4AF37]/20 bg-[#0B0D13]/70 p-8 text-center text-sm text-[#9A958C]">
+              Şu anda aktif Premium sunucu kaydı bulunmuyor.
+            </div>
+          )}
+        </section>
+
+        {/* 2. BÖLÜM: ÖNE ÇIKAN SUNUCULAR */}
+        <section
+          aria-label="Öne Çıkan Sunucular"
+          className="rounded-2xl border border-amber-500/20 bg-[#0D1017] p-5 sm:p-7"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-7">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-medium text-amber-300 mb-1.5">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Öncelikli Listeleme</span>
+              </div>
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
+                Öne Çıkan Sunucular
+              </h2>
+              <p className="mt-1 text-sm text-[#9A958C]">
+                Öne Çıkan paketine sahip, normal listelemenin üzerinde yer alan sunucular.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/reklam')}
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-amber-300 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Paketleri İncele</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
+
+          {loading ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {[1, 2, 3].map((n) => (
+                <div
+                  key={n}
                   className="h-80 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
                 />
               ))}
             </div>
-          ) : data && data.featured.length > 0 ? (
+          ) : featuredServers.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {data.featured.map((srv) => (
-                <ServerCard key={srv.id} server={srv} highlightMode />
+              {featuredServers.map((srv) => (
+                <ServerCard key={srv.id} server={srv} />
               ))}
             </div>
           ) : (
@@ -249,34 +323,48 @@ export function HomePage({
             </button>
           </div>
 
-          {data && data.upcoming.length > 0 ? (
+          {upcomingServers.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {data.upcoming.map((srv) => (
+              {upcomingServers.map((srv) => (
                 <ServerCard key={srv.id} server={srv} />
               ))}
             </div>
           ) : (
             <div className="rounded-xl border border-white/[0.08] bg-[#101218] p-8 text-center text-sm text-[#9A958C]">
-              Yaklaşan açılış takviminde henüz sunucu bulunmuyor.
+              Yaklaşan açılış takviminde henüz normal sunucu bulunmuyor.
             </div>
           )}
         </section>
 
-        {/* Recently Added & Popular Servers */}
-        <section>
+        {/* 3. BÖLÜM: DİĞER SUNUCULAR (Normal sunucular) */}
+        <section aria-label="Diğer Sunucular">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-7">
             <div>
               <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
-                {listTab === 'recent' ? 'Son Eklenen Sunucular' : 'Popüler Sunucular'}
+                Diğer Sunucular
               </h2>
               <p className="mt-1 text-sm text-[#9A958C]">
-                {listTab === 'recent'
-                  ? 'Platforma en yeni eklenen ve onaylanan sunucu projeleri.'
-                  : 'Oyuncu ilgisi, oy sayısı ve detay incelemelerine göre öne çıkan sunucular.'}
+                {listTab === 'all'
+                  ? 'Aktif normal listelemede yer alan sunucular.'
+                  : listTab === 'recent'
+                    ? 'Platforma en yeni eklenen ve onaylanan normal sunucular.'
+                    : 'Oyuncu ilgisi ve oy sayısına göre yükselen normal sunucular.'}
               </p>
             </div>
 
             <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#101218] border border-white/[0.08] self-start">
+              <button
+                type="button"
+                onClick={() => setListTab('all')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  listTab === 'all'
+                    ? 'bg-[#D4AF37] text-[#08090D]'
+                    : 'text-[#B8B2A6] hover:text-white'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Tümü</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setListTab('recent')}
@@ -304,11 +392,17 @@ export function HomePage({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {(listTab === 'recent' ? data?.recent ?? [] : data?.popular ?? []).map((srv) => (
-              <ServerCard key={srv.id} server={srv} />
-            ))}
-          </div>
+          {otherServers.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {otherServers.map((srv) => (
+                <ServerCard key={srv.id} server={srv} />
+              ))}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-white/[0.08] bg-[#101218] p-8 text-center text-sm text-[#9A958C]">
+              Bu kategoride henüz normal sunucu kaydı bulunmuyor.
+            </div>
+          )}
         </section>
 
         {/* Latest Announcements */}

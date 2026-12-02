@@ -23,6 +23,7 @@ import type {
   DataStore,
   EntityId,
   PublicAdProductRecord,
+  ServerPackageTier,
   ServerSubmissionInput,
   SupportConversationMode,
   SupportConversationRecord,
@@ -105,6 +106,20 @@ function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: 
          )
        )`
   ).run(nowIso, nowIso);
+
+  // Auto-downgrade servers whose timed package expired
+  db.prepare(
+    `UPDATE servers
+     SET package_tier = 'none',
+         is_featured = 0,
+         is_sponsored = 0,
+         package_starts_at = NULL,
+         package_ends_at = NULL,
+         package_campaign_id = NULL
+     WHERE package_tier != 'none'
+       AND package_ends_at IS NOT NULL
+       AND datetime(package_ends_at) <= datetime(?)`
+  ).run(nowIso);
 
   return {
     expiredCampaigns: Number(campRes.changes || 0),
@@ -359,7 +374,95 @@ function formatSupportMessageRowSqlite(row: Record<string, unknown>): SupportMes
   };
 }
 
+function resolveServerPackageTier(row: Record<string, unknown>): {
+  tier: ServerPackageTier;
+  isFeatured: boolean;
+  isSponsored: boolean;
+  startsAt: string | null;
+  endsAt: string | null;
+} {
+  const rawTier = String(row.package_tier || '').trim();
+  let tier: ServerPackageTier =
+    rawTier === 'premium' || rawTier === 'featured' || rawTier === 'none'
+      ? rawTier
+      : Boolean(row.is_sponsored)
+        ? 'premium'
+        : Boolean(row.is_featured)
+          ? 'featured'
+          : 'none';
+
+  let startsAt = row.package_starts_at ? String(row.package_starts_at) : null;
+  let endsAt = row.package_ends_at ? String(row.package_ends_at) : null;
+
+  if (tier !== 'none' && endsAt) {
+    const endMs = parseTimestampUtcMs(endsAt);
+    if (endMs !== null && endMs <= Date.now()) {
+      tier = 'none';
+      startsAt = null;
+      endsAt = null;
+    }
+  }
+
+  return {
+    tier,
+    isFeatured: tier === 'premium' || tier === 'featured',
+    isSponsored: tier === 'premium',
+    startsAt,
+    endsAt,
+  };
+}
+
+function tierToFlags(tier: ServerPackageTier): { isFeatured: number; isSponsored: number } {
+  if (tier === 'premium') return { isFeatured: 1, isSponsored: 1 };
+  if (tier === 'featured') return { isFeatured: 1, isSponsored: 0 };
+  return { isFeatured: 0, isSponsored: 0 };
+}
+
+function applyServerPackageFromCampaignSqlite(
+  campaign: {
+    id: number;
+    server_id: number | null;
+    placement: string;
+  },
+  startsAt: string,
+  endsAt: string
+): void {
+  if (!campaign.server_id) return;
+  const tier: ServerPackageTier =
+    campaign.placement === 'premium_spotlight' || campaign.placement === 'homepage_banner'
+      ? 'premium'
+      : campaign.placement === 'featured_grid'
+        ? 'featured'
+        : 'none';
+  if (tier === 'none') return;
+  const flags = tierToFlags(tier);
+  db.prepare(`
+    UPDATE servers
+    SET package_tier = ?,
+        is_featured = ?,
+        is_sponsored = ?,
+        package_starts_at = ?,
+        package_ends_at = ?,
+        package_campaign_id = ?
+    WHERE id = ?
+  `).run(tier, flags.isFeatured, flags.isSponsored, startsAt, endsAt, campaign.id, Number(campaign.server_id));
+}
+
+function clearServerPackageForCampaignSqlite(campaignId: number): void {
+  db.prepare(`
+    UPDATE servers
+    SET package_tier = 'none',
+        is_featured = 0,
+        is_sponsored = 0,
+        package_starts_at = NULL,
+        package_ends_at = NULL,
+        package_campaign_id = NULL
+    WHERE package_campaign_id = ?
+  `).run(campaignId);
+}
+
 function formatServerRow(row: Record<string, unknown>) {
+  const resolved = resolveServerPackageTier(row);
   return {
     id: Number(row.id),
     owner_id: row.owner_id != null ? Number(row.owner_id) : null,
@@ -373,8 +476,12 @@ function formatServerRow(row: Record<string, unknown>) {
     rates: parseJsonSafe(row.rates, { exp: '%100', drop: '%100', yang: '%100' }),
     opening_date: String(row.opening_date),
     status: String(row.status),
-    is_featured: Boolean(row.is_featured),
-    is_sponsored: Boolean(row.is_sponsored),
+    is_featured: resolved.isFeatured,
+    is_sponsored: resolved.isSponsored,
+    package_tier: resolved.tier,
+    package_starts_at: resolved.startsAt,
+    package_ends_at: resolved.endsAt,
+    package_campaign_id: row.package_campaign_id != null ? Number(row.package_campaign_id) : null,
     cover_image: String(row.cover_image),
     logo_variant: String(row.logo_variant || 'dragon'),
     screenshots: parseJsonSafe<string[]>(row.screenshots, []),
@@ -538,26 +645,40 @@ export function createSqliteStore(): DataStore {
     async getHomeData() {
       expireEndedSqliteAds();
 
-      const featured = db
+      const premium = db
         .prepare(
-          'SELECT * FROM servers WHERE is_featured = 1 OR is_sponsored = 1 ORDER BY is_sponsored DESC, votes DESC, created_at DESC LIMIT 6'
+          "SELECT * FROM servers WHERE package_tier = 'premium' ORDER BY votes DESC, created_at DESC LIMIT 24"
         )
         .all()
         .map((r) => formatServerRow(r as Record<string, unknown>));
 
+      const featured = db
+        .prepare(
+          "SELECT * FROM servers WHERE package_tier = 'featured' ORDER BY votes DESC, created_at DESC LIMIT 24"
+        )
+        .all()
+        .map((r) => formatServerRow(r as Record<string, unknown>));
+
+      const normal = db
+        .prepare("SELECT * FROM servers WHERE package_tier = 'none' ORDER BY votes DESC, created_at DESC LIMIT 24")
+        .all()
+        .map((r) => formatServerRow(r as Record<string, unknown>));
+
       const recent = db
-        .prepare('SELECT * FROM servers ORDER BY created_at DESC, id DESC LIMIT 6')
+        .prepare("SELECT * FROM servers WHERE package_tier = 'none' ORDER BY created_at DESC, id DESC LIMIT 6")
         .all()
         .map((r) => formatServerRow(r as Record<string, unknown>));
 
       const upcoming = db
-        .prepare("SELECT * FROM servers WHERE status = 'upcoming' ORDER BY opening_date ASC LIMIT 6")
+        .prepare(
+          "SELECT * FROM servers WHERE package_tier = 'none' AND status = 'upcoming' ORDER BY opening_date ASC LIMIT 6"
+        )
         .all()
         .map((r) => formatServerRow(r as Record<string, unknown>));
 
       const popular = db
         .prepare(
-          'SELECT * FROM servers ORDER BY (detail_views + votes * 3) DESC, is_featured DESC LIMIT 6'
+          "SELECT * FROM servers WHERE package_tier = 'none' ORDER BY (detail_views + votes * 3) DESC, votes DESC, created_at DESC LIMIT 6"
         )
         .all()
         .map((r) => formatServerRow(r as Record<string, unknown>));
@@ -567,10 +688,11 @@ export function createSqliteStore(): DataStore {
       const nowIso = new Date().toISOString();
       const banners = db
         .prepare(
-          `SELECT c.*, p.name as package_name
+          `SELECT c.*, COALESCE(c.package_name_snapshot, p.name) as package_name
            FROM advertising_campaigns c
            JOIN advertising_packages p ON p.id = c.package_id
            WHERE c.status = 'active'
+             AND c.placement = 'homepage_banner'
              AND COALESCE(c.image_approval_status, 'approved') = 'approved'
              AND (c.ends_at IS NULL OR datetime(c.ends_at) > datetime(?))
            ORDER BY c.created_at DESC`
@@ -602,7 +724,9 @@ export function createSqliteStore(): DataStore {
         .get() as Record<string, number>;
 
       return {
+        premium,
         featured,
+        normal,
         recent,
         upcoming,
         popular,
@@ -635,6 +759,7 @@ export function createSqliteStore(): DataStore {
     },
 
     async listServers({ q, type, status, dateFilter, sort, page, limit }) {
+      expireEndedSqliteAds();
       const where: string[] = ['1=1'];
       const params: (string | number)[] = [];
 
@@ -665,9 +790,10 @@ export function createSqliteStore(): DataStore {
         where.push("datetime(opening_date) > datetime('now')");
       }
 
-      let orderBy = 'is_sponsored DESC, is_featured DESC, votes DESC, created_at DESC';
+      const tierRankSql = "CASE package_tier WHEN 'premium' THEN 2 WHEN 'featured' THEN 1 ELSE 0 END";
+      let orderBy = `${tierRankSql} DESC, votes DESC, created_at DESC`;
       if (sort === 'newest') orderBy = 'created_at DESC, id DESC';
-      else if (sort === 'popular') orderBy = '(detail_views + votes * 3) DESC, is_featured DESC';
+      else if (sort === 'popular') orderBy = `(detail_views + votes * 3) DESC, ${tierRankSql} DESC, votes DESC`;
       else if (sort === 'opening_soon') orderBy = 'opening_date ASC';
 
       const whereClause = where.join(' AND ');
@@ -691,6 +817,7 @@ export function createSqliteStore(): DataStore {
     },
 
     async getServerBySlug(slug) {
+      expireEndedSqliteAds();
       const row = db.prepare('SELECT * FROM servers WHERE slug = ?').get(slug) as
         | Record<string, unknown>
         | undefined;
@@ -699,11 +826,24 @@ export function createSqliteStore(): DataStore {
       const server = formatServerRow(row);
       const related = db
         .prepare(
-          'SELECT * FROM servers WHERE id != ? AND server_type = ? ORDER BY is_featured DESC, votes DESC LIMIT 3'
+          `SELECT * FROM servers
+           WHERE id != ? AND server_type = ?
+           ORDER BY CASE package_tier WHEN 'premium' THEN 2 WHEN 'featured' THEN 1 ELSE 0 END DESC, votes DESC
+           LIMIT 3`
         )
         .all(server.id, server.server_type)
         .map((r) => formatServerRow(r as Record<string, unknown>));
       return { server, related };
+    },
+
+    async getServerById(id) {
+      expireEndedSqliteAds();
+      const idNum = Number(id);
+      if (!Number.isInteger(idNum) || idNum <= 0) return null;
+      const row = db.prepare('SELECT * FROM servers WHERE id = ?').get(idNum) as
+        | Record<string, unknown>
+        | undefined;
+      return row ? formatServerRow(row) : null;
     },
 
     async voteServer(serverId) {
@@ -720,14 +860,16 @@ export function createSqliteStore(): DataStore {
 
     async listActivePackages() {
       return db
-        .prepare('SELECT * FROM advertising_packages WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')
+        .prepare(
+          "SELECT * FROM advertising_packages WHERE is_active = 1 AND slug IN ('one-cikan', 'premium') ORDER BY sort_order ASC, id ASC"
+        )
         .all()
         .map((p) => {
           const row = p as Record<string, unknown>;
           return {
             ...row,
             price_tl: Number(row.price_tl),
-            duration_days: FIXED_AD_DURATION_DAYS,
+            duration_days: Math.max(1, Number(row.duration_days || 7)),
             features: parseJsonSafe<string[]>(row.features, []),
             is_active: Boolean(row.is_active),
           };
@@ -766,10 +908,28 @@ export function createSqliteStore(): DataStore {
     },
 
     async listUserSubmissions(userId) {
-      return db
-        .prepare('SELECT * FROM server_submissions WHERE user_id = ? ORDER BY created_at DESC')
-        .all(Number(userId))
-        .map((r) => formatSubmissionRow(r as Record<string, unknown>));
+      expireEndedSqliteAds();
+      const rows = db
+        .prepare(
+          `SELECT sub.*, srv.slug as server_slug, srv.package_tier as server_package_tier, srv.package_ends_at as server_package_ends_at
+           FROM server_submissions sub
+           LEFT JOIN servers srv ON srv.id = sub.approved_server_id
+           WHERE sub.user_id = ?
+           ORDER BY sub.created_at DESC`
+        )
+        .all(Number(userId)) as Array<Record<string, unknown>>;
+
+      return rows.map((r) => ({
+        ...formatSubmissionRow(r),
+        server_slug: r.server_slug ? String(r.server_slug) : null,
+        server_package_tier:
+          r.server_package_tier === 'premium' ||
+          r.server_package_tier === 'featured' ||
+          r.server_package_tier === 'none'
+            ? r.server_package_tier
+            : 'none',
+        server_package_ends_at: r.server_package_ends_at ? String(r.server_package_ends_at) : null,
+      }));
     },
 
     async createUserSubmission(userId, input: ServerSubmissionInput) {
@@ -889,7 +1049,10 @@ export function createSqliteStore(): DataStore {
       const uid = Number(userId);
       const rawCampaigns = db
         .prepare(
-          `SELECT c.*, p.name as package_name, p.price_tl
+          `SELECT c.*,
+                  COALESCE(c.package_name_snapshot, p.name) as package_name,
+                  COALESCE(c.price_tl_snapshot, p.price_tl) as price_tl,
+                  COALESCE(c.duration_days_snapshot, p.duration_days) as duration_days
            FROM advertising_campaigns c
            JOIN advertising_packages p ON p.id = c.package_id
            WHERE c.user_id = ?
@@ -999,6 +1162,8 @@ export function createSqliteStore(): DataStore {
 
         return {
           ...row,
+          price_tl: row.price_tl != null ? Number(row.price_tl) : undefined,
+          duration_days: row.duration_days != null ? Number(row.duration_days) : undefined,
           is_demo: Boolean(row.is_demo),
           impressions,
           clicks,
@@ -1014,7 +1179,7 @@ export function createSqliteStore(): DataStore {
 
       const payments = db
         .prepare(
-          `SELECT pay.*, pkg.name as package_name, cmp.server_name
+          `SELECT pay.*, COALESCE(cmp.package_name_snapshot, pkg.name) as package_name, cmp.server_name
            FROM payments pay
            JOIN advertising_packages pkg ON pkg.id = pay.package_id
            JOIN advertising_campaigns cmp ON cmp.id = pay.campaign_id
@@ -1028,7 +1193,9 @@ export function createSqliteStore(): DataStore {
 
     async createUserCampaignAndPayment(userId, input) {
       const pkg = db
-        .prepare('SELECT * FROM advertising_packages WHERE id = ? AND is_active = 1')
+        .prepare(
+          "SELECT * FROM advertising_packages WHERE id = ? AND is_active = 1 AND slug IN ('one-cikan', 'premium')"
+        )
         .get(Number(input.package_id)) as Record<string, unknown> | undefined;
       if (!pkg) return null;
 
@@ -1037,15 +1204,19 @@ export function createSqliteStore(): DataStore {
           ? input.device_target
           : 'all';
       const hasUploadedAsset = input.image_asset_id != null && Number(input.image_asset_id) > 0;
-      const imageApprovalStatus = hasUploadedAsset ? 'pending' : 'pending';
+      const isServerPackage =
+        String(pkg.placement) === 'featured_grid' || String(pkg.placement) === 'premium_spotlight';
+      const imageApprovalStatus = hasUploadedAsset ? 'pending' : isServerPackage ? 'approved' : 'pending';
+      const durationDays = Math.max(1, Math.round(Number(pkg.duration_days || 7)));
 
       const campInfo = db
         .prepare(`
           INSERT INTO advertising_campaigns (
             user_id, package_id, server_id, server_name, placement, banner_title,
             banner_subtitle, banner_image, target_url, status, is_demo,
-            image_asset_id, image_approval_status, device_target, placement_slot
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', 0, ?, ?, ?, ?)
+            image_asset_id, image_approval_status, device_target, placement_slot,
+            package_name_snapshot, price_tl_snapshot, duration_days_snapshot
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', 0, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           Number(userId),
@@ -1060,7 +1231,10 @@ export function createSqliteStore(): DataStore {
           hasUploadedAsset ? Number(input.image_asset_id) : null,
           imageApprovalStatus,
           safeDeviceTarget,
-          input.placement_slot ?? null
+          input.placement_slot ?? null,
+          String(pkg.name),
+          Number(pkg.price_tl),
+          durationDays
         );
 
       const campaignId = Number(campInfo.lastInsertRowid);
@@ -1774,6 +1948,7 @@ export function createSqliteStore(): DataStore {
     },
 
     async listAdminServers() {
+      expireEndedSqliteAds();
       return db
         .prepare('SELECT * FROM servers ORDER BY is_demo ASC, created_at DESC')
         .all()
@@ -1786,13 +1961,38 @@ export function createSqliteStore(): DataStore {
         .get(input.server_type) as { id: number } | undefined;
       const slug = getUniqueSlug(input.name, 'servers');
 
+      const tier: ServerPackageTier =
+        input.package_tier === 'premium' || input.package_tier === 'featured' || input.package_tier === 'none'
+          ? input.package_tier
+          : input.is_sponsored
+            ? 'premium'
+            : input.is_featured
+              ? 'featured'
+              : 'none';
+      const flags = tierToFlags(tier);
+      const nowIso = new Date().toISOString();
+      const durationDays =
+        input.package_duration_days != null && Number(input.package_duration_days) > 0
+          ? Math.round(Number(input.package_duration_days))
+          : null;
+      const packageStartsAt = tier !== 'none' ? nowIso : null;
+      const packageEndsAt =
+        tier === 'none'
+          ? null
+          : input.package_ends_at !== undefined
+            ? input.package_ends_at
+            : durationDays
+              ? new Date(Date.now() + durationDays * 86400000).toISOString()
+              : null;
+
       const info = db
         .prepare(`
           INSERT INTO servers (
             owner_id, category_id, name, slug, short_description, description, server_type,
             level_range, rates, opening_date, status, is_featured, is_sponsored,
+            package_tier, package_starts_at, package_ends_at,
             cover_image, logo_variant, screenshots, website_url, discord_url, social_links, is_demo
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0)
         `)
         .run(
           Number(adminId),
@@ -1806,8 +2006,11 @@ export function createSqliteStore(): DataStore {
           JSON.stringify(input.rates),
           input.opening_date,
           input.status,
-          input.is_featured ? 1 : 0,
-          input.is_sponsored ? 1 : 0,
+          flags.isFeatured,
+          flags.isSponsored,
+          tier,
+          packageStartsAt,
+          packageEndsAt,
           input.cover_image,
           input.logo_variant,
           JSON.stringify(input.screenshots),
@@ -1835,10 +2038,40 @@ export function createSqliteStore(): DataStore {
       const status = String(input.status ?? existing.status);
       const shortDesc = String(input.short_description ?? existing.short_description).trim();
       const desc = String(input.description ?? existing.description).trim();
-      const isFeatured =
-        input.is_featured !== undefined ? (input.is_featured ? 1 : 0) : Number(existing.is_featured);
-      const isSponsored =
-        input.is_sponsored !== undefined ? (input.is_sponsored ? 1 : 0) : Number(existing.is_sponsored);
+
+      const currentTier = resolveServerPackageTier(existing).tier;
+      let nextTier: ServerPackageTier = currentTier;
+      if (input.package_tier === 'premium' || input.package_tier === 'featured' || input.package_tier === 'none') {
+        nextTier = input.package_tier;
+      } else if (input.is_sponsored !== undefined || input.is_featured !== undefined) {
+        const nextSponsored =
+          input.is_sponsored !== undefined ? Boolean(input.is_sponsored) : currentTier === 'premium';
+        const nextFeatured =
+          input.is_featured !== undefined ? Boolean(input.is_featured) : currentTier !== 'none';
+        nextTier = nextSponsored ? 'premium' : nextFeatured ? 'featured' : 'none';
+      }
+
+      const flags = tierToFlags(nextTier);
+      const nowIso = new Date().toISOString();
+      let packageStartsAt = existing.package_starts_at ? String(existing.package_starts_at) : null;
+      let packageEndsAt = existing.package_ends_at ? String(existing.package_ends_at) : null;
+      let packageCampaignId = existing.package_campaign_id != null ? Number(existing.package_campaign_id) : null;
+
+      if (nextTier === 'none') {
+        packageStartsAt = null;
+        packageEndsAt = null;
+        packageCampaignId = null;
+      } else if (input.package_duration_days != null && Number(input.package_duration_days) > 0) {
+        const days = Math.round(Number(input.package_duration_days));
+        packageStartsAt = nowIso;
+        packageEndsAt = new Date(Date.now() + days * 86400000).toISOString();
+      } else if (input.package_ends_at !== undefined) {
+        packageStartsAt = packageStartsAt || nowIso;
+        packageEndsAt = input.package_ends_at;
+      } else if (nextTier !== currentTier) {
+        packageStartsAt = nowIso;
+      }
+
       const coverImage = String(input.cover_image ?? existing.cover_image);
       const websiteUrl = String(input.website_url ?? existing.website_url);
       const discordUrl = String(input.discord_url ?? existing.discord_url);
@@ -1848,6 +2081,7 @@ export function createSqliteStore(): DataStore {
         UPDATE servers
         SET name = ?, server_type = ?, level_range = ?, rates = ?, opening_date = ?, status = ?,
             short_description = ?, description = ?, is_featured = ?, is_sponsored = ?,
+            package_tier = ?, package_starts_at = ?, package_ends_at = ?, package_campaign_id = ?,
             cover_image = ?, website_url = ?, discord_url = ?
         WHERE id = ?
       `).run(
@@ -1859,8 +2093,12 @@ export function createSqliteStore(): DataStore {
         status,
         shortDesc,
         desc,
-        isFeatured,
-        isSponsored,
+        flags.isFeatured,
+        flags.isSponsored,
+        nextTier,
+        packageStartsAt,
+        packageEndsAt,
+        packageCampaignId,
         coverImage,
         websiteUrl,
         discordUrl,
@@ -1913,14 +2151,16 @@ export function createSqliteStore(): DataStore {
 
     async listAdminPackages() {
       return db
-        .prepare('SELECT * FROM advertising_packages ORDER BY sort_order ASC, id ASC')
+        .prepare(
+          "SELECT * FROM advertising_packages WHERE slug IN ('one-cikan', 'premium') ORDER BY sort_order ASC, id ASC"
+        )
         .all()
         .map((p) => {
           const row = p as Record<string, unknown>;
           return {
             ...row,
             price_tl: Number(row.price_tl),
-            duration_days: FIXED_AD_DURATION_DAYS,
+            duration_days: Math.max(1, Number(row.duration_days || 7)),
             features: parseJsonSafe<string[]>(row.features, []),
             is_active: Boolean(row.is_active),
           };
@@ -1936,7 +2176,10 @@ export function createSqliteStore(): DataStore {
 
       const name = String(input.name ?? existing.name).trim();
       const priceTl = Number(input.price_tl ?? existing.price_tl);
-      const durationDays = FIXED_AD_DURATION_DAYS;
+      const durationDays =
+        input.duration_days !== undefined
+          ? Math.max(1, Math.min(3650, Math.round(Number(input.duration_days))))
+          : Math.max(1, Number(existing.duration_days || 7));
       const description = String(input.description ?? existing.description).trim();
       const isActive =
         input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active);
@@ -1956,7 +2199,7 @@ export function createSqliteStore(): DataStore {
       return {
         ...updated,
         price_tl: Number(updated.price_tl),
-        duration_days: FIXED_AD_DURATION_DAYS,
+        duration_days: Math.max(1, Number(updated.duration_days || 7)),
         features: parseJsonSafe<string[]>(updated.features, []),
         is_active: Boolean(updated.is_active),
       };
@@ -1966,7 +2209,11 @@ export function createSqliteStore(): DataStore {
       expireEndedSqliteAds();
       return db
         .prepare(
-          `SELECT c.*, p.name as package_name, p.price_tl, u.username,
+          `SELECT c.*,
+                  COALESCE(c.package_name_snapshot, p.name) as package_name,
+                  COALESCE(c.price_tl_snapshot, p.price_tl) as price_tl,
+                  COALESCE(c.duration_days_snapshot, p.duration_days) as duration_days,
+                  u.username,
                   (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'impression') as impressions,
                   (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'click') as clicks,
                   (SELECT COUNT(*) FROM advertisement_events e WHERE e.campaign_id = c.id AND e.event_type = 'impression' AND COALESCE(e.device_type, 'desktop') = 'desktop') as desktop_impressions,
@@ -1983,6 +2230,8 @@ export function createSqliteStore(): DataStore {
           const clicks = Number(row.clicks || 0);
           return {
             ...row,
+            price_tl: row.price_tl != null ? Number(row.price_tl) : undefined,
+            duration_days: row.duration_days != null ? Number(row.duration_days) : undefined,
             impressions: imps,
             clicks,
             desktop_impressions: Number(row.desktop_impressions || 0),
@@ -2003,16 +2252,18 @@ export function createSqliteStore(): DataStore {
         input.device_target === 'desktop' || input.device_target === 'mobile'
           ? input.device_target
           : 'all';
+      const durationDays = Math.max(1, Math.round(Number(pkg.duration_days || 7)));
       const nowIso = new Date().toISOString();
-      const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+      const endsIso = new Date(Date.now() + durationDays * 86400000).toISOString();
 
       const info = db
         .prepare(`
           INSERT INTO advertising_campaigns (
             user_id, package_id, server_id, server_name, placement, banner_title,
             banner_subtitle, banner_image, target_url, status, starts_at, ends_at, is_demo,
-            image_asset_id, image_approval_status, device_target, placement_slot
-          ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'approved', ?, ?)
+            image_asset_id, image_approval_status, device_target, placement_slot,
+            package_name_snapshot, price_tl_snapshot, duration_days_snapshot
+          ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'approved', ?, ?, ?, ?, ?)
         `)
         .run(
           Number(adminId),
@@ -2028,7 +2279,10 @@ export function createSqliteStore(): DataStore {
           endsIso,
           input.image_asset_id ?? null,
           safeDeviceTarget,
-          input.placement_slot ?? null
+          input.placement_slot ?? null,
+          String(pkg.name),
+          Number(pkg.price_tl),
+          durationDays
         );
 
       return { id: Number(info.lastInsertRowid) };
@@ -2084,8 +2338,15 @@ export function createSqliteStore(): DataStore {
         .get(idNum) as Record<string, unknown> | undefined;
       if (!camp) return { ok: false, error: 'Kampanya bulunamadı.' };
 
+      const pkg = db
+        .prepare('SELECT duration_days FROM advertising_packages WHERE id = ?')
+        .get(Number(camp.package_id)) as { duration_days?: number } | undefined;
+      const durationDays = Math.max(
+        1,
+        Math.round(Number(camp.duration_days_snapshot ?? pkg?.duration_days ?? 7))
+      );
       const nowIso = new Date().toISOString();
-      const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+      const endsIso = new Date(Date.now() + durationDays * 86400000).toISOString();
 
       if (action === 'approve' || action === 'activate') {
         const payRow = db
@@ -2099,9 +2360,11 @@ export function createSqliteStore(): DataStore {
         }
 
         const startsAt = camp.starts_at ? String(camp.starts_at) : nowIso;
-        const endsAt = camp.ends_at && new Date(String(camp.ends_at)).getTime() > Date.now()
-          ? String(camp.ends_at)
-          : endsIso;
+        const existingEndMs = parseTimestampUtcMs(camp.ends_at ? String(camp.ends_at) : null);
+        const endsAt =
+          existingEndMs !== null && existingEndMs > Date.now()
+            ? String(camp.ends_at)
+            : endsIso;
 
         db.prepare(`
           UPDATE advertising_campaigns
@@ -2120,6 +2383,16 @@ export function createSqliteStore(): DataStore {
             Number(camp.image_asset_id)
           );
         }
+
+        applyServerPackageFromCampaignSqlite(
+          {
+            id: idNum,
+            server_id: camp.server_id != null ? Number(camp.server_id) : null,
+            placement: String(camp.placement || ''),
+          },
+          startsAt,
+          endsAt
+        );
         return { ok: true };
       }
 
@@ -2127,6 +2400,7 @@ export function createSqliteStore(): DataStore {
         db.prepare(
           "UPDATE advertising_campaigns SET status = 'paused', updated_at = ? WHERE id = ?"
         ).run(nowIso, idNum);
+        clearServerPackageForCampaignSqlite(idNum);
         return { ok: true };
       }
 
@@ -2142,6 +2416,8 @@ export function createSqliteStore(): DataStore {
         WHERE id = ?
       `).run(cleanReason, cleanReason, nowIso, idNum);
 
+      clearServerPackageForCampaignSqlite(idNum);
+
       if (camp.image_asset_id != null) {
         db.prepare("UPDATE ad_media_assets SET approval_status = 'rejected' WHERE id = ?").run(
           Number(camp.image_asset_id)
@@ -2153,7 +2429,9 @@ export function createSqliteStore(): DataStore {
     async listAdminPayments() {
       return db
         .prepare(`
-          SELECT pay.*, u.username, u.email as user_email, pkg.name as package_name,
+          SELECT pay.*, u.username, u.email as user_email,
+                 COALESCE(cmp.package_name_snapshot, pkg.name) as package_name,
+                 COALESCE(cmp.duration_days_snapshot, pkg.duration_days) as duration_days,
                  cmp.server_name, cmp.banner_image, cmp.image_approval_status, cmp.status as campaign_status
           FROM payments pay
           JOIN users u ON u.id = pay.user_id
@@ -2172,18 +2450,32 @@ export function createSqliteStore(): DataStore {
       if (!pay) return { ok: false };
 
       if (action === 'approve') {
+        const camp = db
+          .prepare('SELECT id, server_id, placement, image_asset_id, duration_days_snapshot, package_id FROM advertising_campaigns WHERE id = ?')
+          .get(Number(pay.campaign_id)) as {
+            id: number;
+            server_id: number | null;
+            placement: string;
+            image_asset_id: number | null;
+            duration_days_snapshot: number | null;
+            package_id: number;
+          } | undefined;
+        const pkg = db
+          .prepare('SELECT duration_days FROM advertising_packages WHERE id = ?')
+          .get(Number(camp?.package_id ?? pay.package_id)) as { duration_days?: number } | undefined;
+
+        const durationDays = Math.max(
+          1,
+          Math.round(Number(camp?.duration_days_snapshot ?? pkg?.duration_days ?? 7))
+        );
         const nowIso = new Date().toISOString();
-        const endsIso = new Date(Date.now() + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+        const endsIso = new Date(Date.now() + durationDays * 86400000).toISOString();
 
         db.prepare(`
           UPDATE payments
           SET status = 'approved', admin_note = ?, rejection_reason = NULL, verified_by = ?, verified_at = ?
           WHERE id = ?
         `).run(adminNote || 'Havale/EFT onaylandı', Number(adminId), nowIso, idNum);
-
-        const camp = db
-          .prepare('SELECT id, image_asset_id FROM advertising_campaigns WHERE id = ?')
-          .get(Number(pay.campaign_id)) as { id: number; image_asset_id: number | null } | undefined;
 
         db.prepare(`
           UPDATE advertising_campaigns
@@ -2203,6 +2495,10 @@ export function createSqliteStore(): DataStore {
           );
         }
 
+        if (camp) {
+          applyServerPackageFromCampaignSqlite(camp, nowIso, endsIso);
+        }
+
         return { ok: true };
       }
 
@@ -2217,6 +2513,7 @@ export function createSqliteStore(): DataStore {
         db.prepare(
           "UPDATE advertising_campaigns SET status = 'rejected', rejection_reason = ?, updated_at = datetime('now') WHERE id = ?"
         ).run(cleanNote, Number(pay.campaign_id));
+        clearServerPackageForCampaignSqlite(Number(pay.campaign_id));
         return { ok: true };
       }
 
@@ -2230,6 +2527,7 @@ export function createSqliteStore(): DataStore {
       db.prepare(
         "UPDATE advertising_campaigns SET status = 'rejected', rejection_reason = ?, updated_at = datetime('now') WHERE id = ?"
       ).run(rejectReason, Number(pay.campaign_id));
+      clearServerPackageForCampaignSqlite(Number(pay.campaign_id));
       return { ok: true };
     },
 

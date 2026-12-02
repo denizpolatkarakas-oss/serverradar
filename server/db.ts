@@ -50,6 +50,10 @@ export function initializeDatabase(): void {
       status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('online', 'upcoming', 'closed')),
       is_featured INTEGER NOT NULL DEFAULT 0,
       is_sponsored INTEGER NOT NULL DEFAULT 0,
+      package_tier TEXT NOT NULL DEFAULT 'none' CHECK (package_tier IN ('none', 'featured', 'premium')),
+      package_starts_at TEXT,
+      package_ends_at TEXT,
+      package_campaign_id INTEGER,
       cover_image TEXT NOT NULL,
       logo_variant TEXT NOT NULL DEFAULT 'dragon',
       screenshots TEXT NOT NULL DEFAULT '[]',
@@ -136,6 +140,9 @@ export function initializeDatabase(): void {
       device_target TEXT NOT NULL DEFAULT 'all' CHECK (device_target IN ('all', 'desktop', 'mobile')),
       placement_slot TEXT,
       rejection_reason TEXT,
+      package_name_snapshot TEXT,
+      price_tl_snapshot REAL,
+      duration_days_snapshot INTEGER,
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -412,6 +419,7 @@ export function initializeDatabase(): void {
   migrateSqliteDiscoveryV2Columns();
   migrateSqliteAdsV2Schema();
   migrateSqliteAdOrdersSchema();
+  migrateSqliteServerPackagesV3();
   seedInitialData();
 }
 
@@ -515,14 +523,275 @@ function migrateSqliteAdsV2Schema(): void {
       db.exec('ALTER TABLE payments ADD COLUMN rejection_reason TEXT;');
     }
   }
+}
 
-  // 4. Enforce 7-day duration across all packages (preserve existing custom prices/names)
-  db.exec('UPDATE advertising_packages SET duration_days = 7 WHERE duration_days != 7;');
-  db.exec(`
-    UPDATE advertising_packages
-    SET features = REPLACE(REPLACE(REPLACE(features, '14 gün', '7 gün'), '21 gün', '7 gün'), '30 gün', '7 gün')
-    WHERE features LIKE '%14 gün%' OR features LIKE '%21 gün%' OR features LIKE '%30 gün%';
+export function migrateSqliteServerPackagesV3(targetDb: DatabaseSync = db): void {
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      key TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
+
+  const srvCols = targetDb.prepare('PRAGMA table_info(servers)').all() as Array<{ name: string }>;
+  const srvSet = new Set(srvCols.map((c) => c.name));
+  const srvAdditions: Array<[string, string]> = [
+    ['package_tier', "TEXT NOT NULL DEFAULT 'none'"],
+    ['package_starts_at', 'TEXT'],
+    ['package_ends_at', 'TEXT'],
+    ['package_campaign_id', 'INTEGER'],
+  ];
+  for (const [colName, colDef] of srvAdditions) {
+    if (!srvSet.has(colName)) {
+      targetDb.exec(`ALTER TABLE servers ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+  targetDb.exec('CREATE INDEX IF NOT EXISTS idx_servers_package_tier ON servers(package_tier, package_ends_at);');
+
+  const campCols = targetDb
+    .prepare('PRAGMA table_info(advertising_campaigns)')
+    .all() as Array<{ name: string }>;
+  const campSet = new Set(campCols.map((c) => c.name));
+  const campAdditions: Array<[string, string]> = [
+    ['package_name_snapshot', 'TEXT'],
+    ['price_tl_snapshot', 'REAL'],
+    ['duration_days_snapshot', 'INTEGER'],
+  ];
+  for (const [colName, colDef] of campAdditions) {
+    if (!campSet.has(colName)) {
+      targetDb.exec(`ALTER TABLE advertising_campaigns ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+
+  const pkgCols = targetDb
+    .prepare('PRAGMA table_info(advertising_packages)')
+    .all() as Array<{ name: string }>;
+  const pkgSet = new Set(pkgCols.map((c) => c.name));
+  if (!pkgSet.has('sort_order')) {
+    targetDb.exec('ALTER TABLE advertising_packages ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;');
+  }
+
+  const alreadyApplied = targetDb
+    .prepare("SELECT key FROM schema_migrations WHERE key = 'server_packages_v3_4_to_2'")
+    .get() as { key: string } | undefined;
+  if (alreadyApplied) return;
+
+  targetDb.exec('BEGIN;');
+  try {
+    // 1. Retire legacy packages (Standart & Ana Sayfa) from active sales while preserving rows for FK history
+    targetDb.exec(`
+      UPDATE advertising_packages
+      SET is_active = 0
+      WHERE slug IN ('standart', 'ana-sayfa', 'ana-sayfa-sponsorlugu')
+         OR placement IN ('listing_highlight', 'homepage_banner');
+    `);
+
+    // 2. Ensure the 2 active packages exist with proper sort order
+    const featuredPkg = targetDb
+      .prepare("SELECT id FROM advertising_packages WHERE slug = 'one-cikan' OR placement = 'featured_grid' LIMIT 1")
+      .get() as { id: number } | undefined;
+    if (!featuredPkg) {
+      targetDb
+        .prepare(`
+          INSERT INTO advertising_packages (name, slug, price_tl, duration_days, placement, description, features, is_active, sort_order)
+          VALUES (?, 'one-cikan', 500, 7, 'featured_grid', ?, ?, 1, 1)
+        `)
+        .run(
+          'Öne Çıkan',
+          'Ana sayfa Öne Çıkan Sunucular vitrininde görünürlük, rehberde öncelikli sıralama ve belirgin kart tasarımı.',
+          JSON.stringify([
+            'Ana sayfa Öne Çıkan Sunucular bölümünde yayın',
+            'Normal sunucuların üzerinde öncelikli sıralama',
+            'Özel Öne Çıkan rozeti ve vurgulu kart çerçevesi',
+          ])
+        );
+    } else {
+      targetDb
+        .prepare('UPDATE advertising_packages SET sort_order = 1 WHERE id = ?')
+        .run(featuredPkg.id);
+    }
+
+    const premiumPkg = targetDb
+      .prepare("SELECT id FROM advertising_packages WHERE slug = 'premium' OR placement = 'premium_spotlight' LIMIT 1")
+      .get() as { id: number } | undefined;
+    if (!premiumPkg) {
+      targetDb
+        .prepare(`
+          INSERT INTO advertising_packages (name, slug, price_tl, duration_days, placement, description, features, is_active, sort_order)
+          VALUES (?, 'premium', 1000, 7, 'premium_spotlight', ?, ?, 1, 2)
+        `)
+        .run(
+          'Premium',
+          'Ana sayfanın en üstündeki Premium Sunucular alanında en yüksek prestijli görünüm ve maksimum erişim.',
+          JSON.stringify([
+            'Ana sayfanın en üstünde Premium Sunucular vitrini',
+            'Tüm sunucuların ve Öne Çıkanların üzerinde zirve sıralama',
+            'Altın çerçeveli prestijli Premium kart tasarımı ve rozet',
+          ])
+        );
+    } else {
+      targetDb
+        .prepare('UPDATE advertising_packages SET sort_order = 2 WHERE id = ?')
+        .run(premiumPkg.id);
+    }
+
+    // 3. Backfill historical campaign snapshots without altering payments.amount_tl
+    const camps = targetDb
+      .prepare(`
+        SELECT c.id, c.package_id, c.starts_at, c.ends_at,
+               c.package_name_snapshot, c.price_tl_snapshot, c.duration_days_snapshot,
+               p.name as pkg_name, p.price_tl as pkg_price_tl, p.duration_days as pkg_duration_days,
+               (SELECT pay.amount_tl FROM payments pay WHERE pay.campaign_id = c.id ORDER BY pay.id DESC LIMIT 1) as paid_amount_tl
+        FROM advertising_campaigns c
+        LEFT JOIN advertising_packages p ON p.id = c.package_id
+      `)
+      .all() as Array<Record<string, unknown>>;
+
+    const updateSnap = targetDb.prepare(`
+      UPDATE advertising_campaigns
+      SET package_name_snapshot = ?, price_tl_snapshot = ?, duration_days_snapshot = ?
+      WHERE id = ?
+    `);
+
+    for (const c of camps) {
+      const snapName: string | null =
+        c.package_name_snapshot != null
+          ? String(c.package_name_snapshot)
+          : c.pkg_name != null
+            ? String(c.pkg_name)
+            : null;
+      const snapPrice =
+        c.price_tl_snapshot != null
+          ? Number(c.price_tl_snapshot)
+          : c.paid_amount_tl != null
+            ? Number(c.paid_amount_tl)
+            : c.pkg_price_tl != null
+              ? Number(c.pkg_price_tl)
+              : null;
+      let snapDuration =
+        c.duration_days_snapshot != null
+          ? Number(c.duration_days_snapshot)
+          : c.pkg_duration_days != null
+            ? Number(c.pkg_duration_days)
+            : 7;
+      if (c.duration_days_snapshot == null && c.starts_at && c.ends_at) {
+        const startMs = Date.parse(String(c.starts_at));
+        const endMs = Date.parse(String(c.ends_at));
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+          const diffDays = Math.round((endMs - startMs) / 86400000);
+          if (diffDays >= 1) snapDuration = diffDays;
+        }
+      }
+      updateSnap.run(snapName, snapPrice, snapDuration, Number(c.id));
+    }
+
+    // 4. Migrate active campaigns & legacy server flags to package_tier preserving existing deadlines
+    const activeCamps = targetDb
+      .prepare(`
+        SELECT id, server_id, placement, starts_at, ends_at
+        FROM advertising_campaigns
+        WHERE status = 'active'
+          AND server_id IS NOT NULL
+          AND (ends_at IS NULL OR datetime(ends_at) > datetime('now'))
+        ORDER BY
+          CASE placement
+            WHEN 'premium_spotlight' THEN 3
+            WHEN 'homepage_banner' THEN 2
+            WHEN 'featured_grid' THEN 1
+            ELSE 0
+          END DESC,
+          id DESC
+      `)
+      .all() as Array<{
+      id: number;
+      server_id: number;
+      placement: string;
+      starts_at: string | null;
+      ends_at: string | null;
+    }>;
+
+    const migratedServerIds = new Set<number>();
+    const updateSrvFromCamp = targetDb.prepare(`
+      UPDATE servers
+      SET package_tier = ?,
+          is_featured = ?,
+          is_sponsored = ?,
+          package_starts_at = ?,
+          package_ends_at = ?,
+          package_campaign_id = ?
+      WHERE id = ?
+    `);
+
+    for (const c of activeCamps) {
+      const sid = Number(c.server_id);
+      if (!sid || migratedServerIds.has(sid)) continue;
+      if (c.placement === 'premium_spotlight' || c.placement === 'homepage_banner') {
+        // Legacy Premium and active Ana Sayfa Sponsorluğu rights both map to top-tier Premium, preserving starts_at/ends_at
+        updateSrvFromCamp.run('premium', 1, 1, c.starts_at, c.ends_at, Number(c.id), sid);
+        migratedServerIds.add(sid);
+      } else if (c.placement === 'featured_grid') {
+        updateSrvFromCamp.run('featured', 1, 0, c.starts_at, c.ends_at, Number(c.id), sid);
+        migratedServerIds.add(sid);
+      }
+    }
+
+    const allServers = targetDb
+      .prepare('SELECT id, is_featured, is_sponsored, is_demo, package_starts_at, package_ends_at FROM servers')
+      .all() as Array<{
+      id: number;
+      is_featured: number;
+      is_sponsored: number;
+      is_demo: number;
+      package_starts_at: string | null;
+      package_ends_at: string | null;
+    }>;
+
+    const updateSrvFallback = targetDb.prepare(`
+      UPDATE servers
+      SET package_tier = ?,
+          is_featured = ?,
+          is_sponsored = ?,
+          package_starts_at = ?,
+          package_ends_at = ?
+      WHERE id = ?
+    `);
+
+    for (const srv of allServers) {
+      const sid = Number(srv.id);
+      if (migratedServerIds.has(sid)) continue;
+      const nowIso = new Date().toISOString();
+      const plus7Iso = new Date(Date.now() + 7 * 86400000).toISOString();
+      if (Number(srv.is_sponsored) === 1) {
+        updateSrvFallback.run(
+          'premium',
+          1,
+          1,
+          srv.package_starts_at ?? (srv.is_demo ? nowIso : null),
+          srv.package_ends_at ?? (srv.is_demo ? plus7Iso : null),
+          sid
+        );
+      } else if (Number(srv.is_featured) === 1) {
+        updateSrvFallback.run(
+          'featured',
+          1,
+          0,
+          srv.package_starts_at ?? (srv.is_demo ? nowIso : null),
+          srv.package_ends_at ?? (srv.is_demo ? plus7Iso : null),
+          sid
+        );
+      } else {
+        updateSrvFallback.run('none', 0, 0, null, null, sid);
+      }
+    }
+
+    targetDb
+      .prepare("INSERT INTO schema_migrations (key) VALUES ('server_packages_v3_4_to_2')")
+      .run();
+    targetDb.exec('COMMIT;');
+  } catch (err) {
+    targetDb.exec('ROLLBACK;');
+    throw err;
+  }
 }
 
 function migrateSqliteAdOrdersSchema(): void {
@@ -629,24 +898,18 @@ function seedInitialData(): void {
     `);
     const packages = [
       [
-        'Standart',
-        'standart',
-        250,
-        7,
-        'listing_highlight',
-        'Sunucu rehberinde belirgin çerçeve ve öncelikli listeleme sırası.',
-        JSON.stringify(['7 gün liste vurgusu', 'Doğrulanmış sunucu işareti', 'Masaüstü ve mobil gösterim raporu']),
-        1,
-      ],
-      [
         'Öne Çıkan',
         'one-cikan',
         500,
         7,
         'featured_grid',
-        'Ana sayfa öne çıkanlar bölümünde görünürlük ve kategori üst sırası.',
-        JSON.stringify(['7 gün ana sayfa vitrini', 'Kategori filtrelerinde üst sıra', 'Açılış takvimi vurgusu']),
-        2,
+        'Ana sayfa Öne Çıkan Sunucular vitrininde görünürlük, rehberde öncelikli sıralama ve belirgin kart tasarımı.',
+        JSON.stringify([
+          'Ana sayfa Öne Çıkan Sunucular bölümünde yayın',
+          'Normal sunucuların üzerinde öncelikli sıralama',
+          'Özel Öne Çıkan rozeti ve vurgulu kart çerçevesi',
+        ]),
+        1,
       ],
       [
         'Premium',
@@ -654,19 +917,13 @@ function seedInitialData(): void {
         1000,
         7,
         'premium_spotlight',
-        'Sponsorlu rozet, geniş kart sunumu ve hafta boyunca maksimum erişim.',
-        JSON.stringify(['7 gün sponsorlu vitrin', 'Detaylı günlük ve haftalık CTR raporu', 'Masaüstü + mobil öncelikli görünüm']),
-        3,
-      ],
-      [
-        'Ana Sayfa Sponsorluğu',
-        'ana-sayfa-sponsorlugu',
-        1500,
-        7,
-        'homepage_banner',
-        'Ana sayfa özel geniş afiş alanı ve en yüksek tıklama dönüşümü.',
-        JSON.stringify(['7 gün geniş afiş alanı', 'En yüksek öncelikli yerleşim', 'Gerçek zamanlı gösterim ve cihaz bazlı CTR']),
-        4,
+        'Ana sayfanın en üstündeki Premium Sunucular alanında en yüksek prestijli görünüm ve maksimum erişim.',
+        JSON.stringify([
+          'Ana sayfanın en üstünde Premium Sunucular vitrini',
+          'Tüm sunucuların ve Öne Çıkanların üzerinde zirve sıralama',
+          'Altın çerçeveli prestijli Premium kart tasarımı ve rozet',
+        ]),
+        2,
       ],
     ];
     for (const p of packages) {
@@ -753,9 +1010,10 @@ function seedInitialData(): void {
       INSERT INTO servers (
         owner_id, category_id, name, slug, short_description, description, server_type,
         level_range, rates, opening_date, status, is_featured, is_sponsored,
+        package_tier, package_starts_at, package_ends_at,
         cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
         votes, detail_views, is_demo
-      ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1)
+      ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1)
     `);
 
     const demoServers = [
@@ -891,6 +1149,9 @@ function seedInitialData(): void {
     ];
 
     for (const s of demoServers) {
+      const tier = s.sponsored ? 'premium' : s.featured ? 'featured' : 'none';
+      const startsAt = tier !== 'none' ? new Date(now).toISOString() : null;
+      const endsAt = tier !== 'none' ? new Date(now + 7 * 86400000).toISOString() : null;
       insertServer.run(
         getCatId(s.catSlug),
         s.name,
@@ -904,6 +1165,9 @@ function seedInitialData(): void {
         s.status,
         s.featured,
         s.sponsored,
+        tier,
+        startsAt,
+        endsAt,
         s.cover,
         s.logo,
         JSON.stringify(s.screens),
@@ -917,8 +1181,8 @@ function seedInitialData(): void {
   const campCount = (db.prepare('SELECT COUNT(*) as c FROM advertising_campaigns').get() as { c: number }).c;
   if (campCount === 0) {
     const bannerPkg = db
-      .prepare("SELECT id FROM advertising_packages WHERE slug = 'ana-sayfa-sponsorlugu'")
-      .get() as { id: number } | undefined;
+      .prepare("SELECT id, name, price_tl, duration_days FROM advertising_packages WHERE slug = 'premium' LIMIT 1")
+      .get() as { id: number; name: string; price_tl: number; duration_days: number } | undefined;
     const dragonSrv = db
       .prepare("SELECT id FROM servers WHERE slug = 'ejderha-kalesi'")
       .get() as { id: number } | undefined;
@@ -927,8 +1191,9 @@ function seedInitialData(): void {
       db.prepare(`
         INSERT INTO advertising_campaigns (
           user_id, package_id, server_id, server_name, placement, banner_title,
-          banner_subtitle, banner_image, target_url, status, starts_at, ends_at, is_demo, image_approval_status, device_target
-        ) VALUES (NULL, ?, ?, ?, 'homepage_banner', ?, ?, ?, ?, 'active', datetime('now'), datetime('now', '+7 days'), 1, 'approved', 'all')
+          banner_subtitle, banner_image, target_url, status, starts_at, ends_at, is_demo, image_approval_status, device_target,
+          package_name_snapshot, price_tl_snapshot, duration_days_snapshot
+        ) VALUES (NULL, ?, ?, ?, 'homepage_banner', ?, ?, ?, ?, 'active', datetime('now'), datetime('now', '+7 days'), 1, 'approved', 'all', ?, ?, ?)
       `).run(
         bannerPkg.id,
         dragonSrv?.id ?? null,
@@ -936,7 +1201,10 @@ function seedInitialData(): void {
         'Ejderha Kalesi – Büyük Sezon Açılışı Yaklaşıyor',
         '1-105 Orta Emek • 50.000 TL Lonca Turnuvası Ödül Havuzu • Kayıtlar Açıldı',
         '/src/assets/images/ad_banner_chronicle_1796015546126.jpg',
-        '/sunucular/ejderha-kalesi'
+        '/sunucular/ejderha-kalesi',
+        bannerPkg.name,
+        bannerPkg.price_tl,
+        bannerPkg.duration_days
       );
     }
   }

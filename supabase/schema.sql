@@ -49,6 +49,10 @@ CREATE TABLE IF NOT EXISTS public.servers (
   status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('online', 'upcoming', 'closed')),
   is_featured BOOLEAN NOT NULL DEFAULT false,
   is_sponsored BOOLEAN NOT NULL DEFAULT false,
+  package_tier TEXT NOT NULL DEFAULT 'none' CHECK (package_tier IN ('none', 'featured', 'premium')),
+  package_starts_at TIMESTAMPTZ,
+  package_ends_at TIMESTAMPTZ,
+  package_campaign_id BIGINT,
   cover_image TEXT NOT NULL,
   logo_variant TEXT NOT NULL DEFAULT 'dragon',
   screenshots JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -119,6 +123,9 @@ CREATE TABLE IF NOT EXISTS public.advertising_campaigns (
   status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'active', 'paused', 'rejected', 'expired')),
   starts_at TIMESTAMPTZ,
   ends_at TIMESTAMPTZ,
+  package_name_snapshot TEXT,
+  price_tl_snapshot NUMERIC(10, 2),
+  duration_days_snapshot INT,
   is_demo BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -299,48 +306,26 @@ ON CONFLICT (slug) DO NOTHING;
 
 INSERT INTO public.advertising_packages (name, slug, price_tl, duration_days, placement, description, features, is_active, sort_order) VALUES
   (
-    'Standart',
-    'standart',
-    250,
-    14,
-    'listing_highlight',
-    'Sunucu rehberinde belirgin çerçeve ve öncelikli listeleme sırası.',
-    '["14 gün liste vurgusu","Doğrulanmış sunucu işareti","Temel tıklama raporlaması"]'::jsonb,
-    true,
-    1
-  ),
-  (
     'Öne Çıkan',
     'one-cikan',
     500,
-    21,
+    7,
     'featured_grid',
-    'Ana sayfa öne çıkanlar bölümünde görünürlük ve kategori üst sırası.',
-    '["21 gün ana sayfa vitrini","Kategori filtrelerinde üst sıra","Açılış takvimi vurgusu"]'::jsonb,
+    'Ana sayfa Öne Çıkan Sunucular vitrininde görünürlük, rehberde öncelikli sıralama ve belirgin kart tasarımı.',
+    '["Ana sayfa Öne Çıkan Sunucular bölümünde yayın","Normal sunucuların üzerinde öncelikli sıralama","Özel Öne Çıkan rozeti ve vurgulu kart çerçevesi"]'::jsonb,
     true,
-    2
+    1
   ),
   (
     'Premium',
     'premium',
     1000,
-    30,
+    7,
     'premium_spotlight',
-    'Sponsorlu rozet, geniş kart sunumu ve tam ay boyunca maksimum erişim.',
-    '["30 gün sponsorlu vitrin","Detay sayfası galeri desteği","Haftalık performans özeti"]'::jsonb,
+    'Ana sayfanın en üstündeki Premium Sunucular alanında en yüksek prestijli görünüm ve maksimum erişim.',
+    '["Ana sayfanın en üstünde Premium Sunucular vitrini","Tüm sunucuların ve Öne Çıkanların üzerinde zirve sıralama","Altın çerçeveli prestijli Premium kart tasarımı ve rozet"]'::jsonb,
     true,
-    3
-  ),
-  (
-    'Ana Sayfa Sponsorluğu',
-    'ana-sayfa-sponsorlugu',
-    1500,
-    30,
-    'homepage_banner',
-    'Ana sayfa özel geniş afiş alanı ve en yüksek tıklama dönüşümü.',
-    '["30 gün geniş afiş alanı","En yüksek öncelikli yerleşim","Gerçek zamanlı gösterim ve CTR takibi"]'::jsonb,
-    true,
-    4
+    2
   )
 ON CONFLICT (slug) DO NOTHING;
 

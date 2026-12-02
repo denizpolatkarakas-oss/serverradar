@@ -1,7 +1,7 @@
-import { ArrowUpRight, Calendar, ExternalLink, MessageSquare } from 'lucide-react';
+import { ArrowUpRight, Calendar, Crown, ExternalLink, MessageSquare, Sparkles } from 'lucide-react';
 import { useRouter } from '../context/RouterContext.tsx';
 import { formatDateTr, getStatusLabel, safeExternalUrl } from '../lib/api.ts';
-import type { ServerItem } from '../types/index.ts';
+import type { ServerItem, ServerPackageTier } from '../types/index.ts';
 import { ResilientImage } from './ResilientImage.tsx';
 import { ServerEmblem } from './ServerEmblem.tsx';
 
@@ -15,6 +15,13 @@ export function ServerCard({ server, highlightMode = false }: ServerCardProps) {
   const safeWeb = safeExternalUrl(server.website_url);
   const safeDiscord = safeExternalUrl(server.discord_url);
 
+  const tier: ServerPackageTier =
+    server.package_tier ??
+    (server.is_sponsored ? 'premium' : server.is_featured ? 'featured' : 'none');
+
+  const isPremium = tier === 'premium';
+  const isFeatured = tier === 'featured' || (tier === 'none' && highlightMode);
+
   const statusColor =
     server.status === 'online'
       ? 'text-emerald-400'
@@ -22,14 +29,23 @@ export function ServerCard({ server, highlightMode = false }: ServerCardProps) {
         ? 'text-[#E8C966]'
         : 'text-rose-400';
 
+  const articleClass = isPremium
+    ? 'border-[#D4AF37]/80 bg-gradient-to-b from-[#17140D] to-[#101218] hover:border-[#F4E3A1] shadow-[0_8px_32px_rgba(212,175,55,0.14)]'
+    : isFeatured
+      ? 'border-amber-500/45 bg-[#12151E] hover:border-amber-400/75 shadow-[0_4px_20px_rgba(245,158,11,0.08)]'
+      : 'border-white/[0.08] bg-[#101218] hover:border-white/20';
+
   return (
     <article
-      className={`group relative flex flex-col bg-[#101218] rounded-xl overflow-hidden border transition-all duration-200 hover:-translate-y-0.5 ${
-        server.is_sponsored || highlightMode
-          ? 'border-[#D4AF37]/45 hover:border-[#D4AF37]/75'
-          : 'border-white/[0.08] hover:border-white/20'
-      }`}
+      className={`group relative flex flex-col rounded-xl overflow-hidden border transition-all duration-200 hover:-translate-y-0.5 ${articleClass}`}
     >
+      {isPremium && (
+        <div className="h-1 w-full bg-gradient-to-r from-[#B8860B] via-[#F4E3A1] to-[#D4AF37]" />
+      )}
+      {!isPremium && isFeatured && (
+        <div className="h-0.5 w-full bg-gradient-to-r from-amber-600/60 via-amber-400/80 to-amber-600/60" />
+      )}
+
       {/* 16:9 Cover */}
       <div
         className="relative aspect-video w-full overflow-hidden bg-[#0B0D13] cursor-pointer"
@@ -41,19 +57,35 @@ export function ServerCard({ server, highlightMode = false }: ServerCardProps) {
           fallbackTitle={server.name}
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#101218] via-[#101218]/35 to-transparent" />
+        <div
+          className={`absolute inset-0 bg-gradient-to-t ${
+            isPremium ? 'from-[#17140D] via-[#101218]/35' : 'from-[#101218] via-[#101218]/35'
+          } to-transparent`}
+        />
 
-        {/* Quiet top-right editorial marker only when sponsored or featured (no pill sandwiches) */}
-        {(server.is_sponsored || server.is_featured) && (
-          <div className="absolute top-3 right-3 px-2.5 py-1 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[11px] font-medium tracking-wide text-[#E8C966]">
-            {server.is_sponsored ? 'Sponsorlu' : 'Öne Çıkan'}
+        {isPremium && (
+          <div className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#D4AF37] text-[#08090D] text-[11px] font-bold tracking-wide shadow-md">
+            <Crown className="w-3 h-3" />
+            <span>Premium</span>
+          </div>
+        )}
+        {!isPremium && isFeatured && (
+          <div className="absolute top-3 right-3 inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#08090D]/90 border border-amber-400/50 text-[11px] font-semibold tracking-wide text-amber-300">
+            <Sparkles className="w-3 h-3" />
+            <span>Öne Çıkan</span>
           </div>
         )}
 
         <div className="absolute bottom-3 left-4 right-4 flex items-end gap-3">
           <ServerEmblem variant={server.logo_variant} size="md" />
           <div className="min-w-0 flex-1">
-            <h3 className="font-display text-lg font-bold text-[#F5F2EB] truncate group-hover:text-[#E8C966] transition-colors">
+            <h3
+              className={`font-display text-lg font-bold truncate transition-colors ${
+                isPremium
+                  ? 'text-[#F8F3E3] group-hover:text-[#F4E3A1]'
+                  : 'text-[#F5F2EB] group-hover:text-[#E8C966]'
+              }`}
+            >
               {server.name}
             </h3>
             <div className="flex items-center gap-2 text-xs text-[#B5AFA5] truncate">
@@ -88,7 +120,11 @@ export function ServerCard({ server, highlightMode = false }: ServerCardProps) {
           <button
             type="button"
             onClick={() => navigate(`/sunucular/${server.slug}`)}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] font-semibold text-xs hover:bg-[#E8C966] transition-colors cursor-pointer whitespace-nowrap"
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap ${
+              isPremium
+                ? 'bg-gradient-to-r from-[#D4AF37] to-[#E8C966] text-[#08090D] font-bold hover:brightness-105'
+                : 'bg-[#D4AF37] text-[#08090D] font-semibold hover:bg-[#E8C966]'
+            }`}
           >
             <span>Detayları İncele</span>
             <ArrowUpRight className="w-3.5 h-3.5" />

@@ -21,6 +21,7 @@ import type {
   AdminAdOrderReviewAction,
   AuthUserRecord,
   DataStore,
+  ServerPackageTier,
 } from './store-types.ts';
 import { registerSupportRoutes } from './support-routes.ts';
 import { parseIstanbulInputToUtcIso } from '../shared/timezone.ts';
@@ -944,10 +945,54 @@ export function createApiApp(
     const store = getStoreOrThrow(c);
     const body = await readBody(c);
     const packageId = Number(body.package_id);
-    const serverName = String(body.server_name || '').trim();
-    const bannerTitle = String(body.banner_title || '').trim();
-    const bannerSubtitle = String(body.banner_subtitle || '').trim();
-    const targetUrl = sanitizeSafeUrl(String(body.target_url || ''));
+
+    if (!Number.isInteger(packageId) || packageId <= 0) {
+      return c.json({ error: 'Seçilen sunucu paketi bulunamadı.' }, 400);
+    }
+
+    const serverId =
+      body.server_id != null &&
+      Number.isInteger(Number(body.server_id)) &&
+      Number(body.server_id) > 0
+        ? Number(body.server_id)
+        : null;
+
+    let linkedServer: Record<string, unknown> | null = null;
+    if (serverId !== null) {
+      linkedServer = await store.getServerById(serverId);
+      if (!linkedServer) {
+        return c.json({ error: 'Seçilen sunucu bulunamadı.' }, 404);
+      }
+      if (user.role !== 'admin') {
+        const ownsDirectly =
+          linkedServer.owner_id != null && String(linkedServer.owner_id) === String(user.id);
+        let ownsViaSubmission = false;
+        if (!ownsDirectly) {
+          const subs = await store.listUserSubmissions(user.id);
+          ownsViaSubmission = subs.some(
+            (s) =>
+              s.approval_status === 'approved' &&
+              s.approved_server_id != null &&
+              Number(s.approved_server_id) === serverId
+          );
+        }
+        if (!ownsDirectly && !ownsViaSubmission) {
+          return c.json({ error: 'Yalnızca kendi sunucunuz için paket satın alabilirsiniz.' }, 403);
+        }
+      }
+    }
+
+    const serverName = String(body.server_name || linkedServer?.name || '').trim();
+    const bannerTitle = String(
+      body.banner_title || (linkedServer ? `${String(linkedServer.name)} Vitrin Paketi` : '')
+    ).trim();
+    const bannerSubtitle = String(
+      body.banner_subtitle || linkedServer?.short_description || ''
+    ).trim();
+    const rawTarget = String(
+      body.target_url || (linkedServer?.slug ? `/sunucular/${String(linkedServer.slug)}` : '')
+    );
+    const targetUrl = sanitizeSafeTargetUrl(rawTarget);
     const senderName = String(body.sender_name || user.full_name).trim();
     const referenceCode = String(body.reference_code || '').trim();
     const paymentMethod = ['bank_transfer', 'eft'].includes(String(body.payment_method))
@@ -962,9 +1007,16 @@ export function createApiApp(
         : null;
 
     let imageAssetId: number | null = null;
-    let bannerImage = sanitizeSafeUrl(String(body.banner_image || ''), true);
+    let bannerImage = sanitizeSafeUrl(
+      String(body.banner_image || linkedServer?.cover_image || ''),
+      true
+    );
 
-    if (body.image_asset_id != null && Number.isInteger(Number(body.image_asset_id)) && Number(body.image_asset_id) > 0) {
+    if (
+      body.image_asset_id != null &&
+      Number.isInteger(Number(body.image_asset_id)) &&
+      Number(body.image_asset_id) > 0
+    ) {
       imageAssetId = Number(body.image_asset_id);
       const asset = await store.getAdMediaAssetById(imageAssetId);
       if (!asset) {
@@ -976,26 +1028,15 @@ export function createApiApp(
       bannerImage = `/api/ads/media/${asset.storage_key}`;
     }
 
-    if (!Number.isInteger(packageId) || packageId <= 0) {
-      return c.json({ error: 'Seçilen reklam paketi bulunamadı.' }, 400);
-    }
-
     if (serverName.length < 2 || bannerTitle.length < 4 || !targetUrl || !bannerImage || senderName.length < 2) {
       return c.json(
         {
           error:
-            'Sunucu adı, afiş başlığı, afiş görseli, geçerli hedef bağlantı (https://) ve gönderen adı zorunludur.',
+            'Sunucu seçimi/adı, başlık, görsel, geçerli hedef bağlantı ve gönderen adı zorunludur.',
         },
         400
       );
     }
-
-    const serverId =
-      body.server_id != null &&
-      Number.isInteger(Number(body.server_id)) &&
-      Number(body.server_id) > 0
-        ? Number(body.server_id)
-        : null;
 
     const created = await store.createUserCampaignAndPayment(user.id, {
       package_id: packageId,
@@ -1014,13 +1055,13 @@ export function createApiApp(
     });
 
     if (!created) {
-      return c.json({ error: 'Seçilen reklam paketi bulunamadı.' }, 400);
+      return c.json({ error: 'Seçilen sunucu paketi aktif değil veya bulunamadı.' }, 400);
     }
 
     return c.json(
       {
         message:
-          'Reklam talebiniz ve ödeme bildiriminiz kaydedildi. Yönetici onayının ardından 7 günlük kampanyanız yayına alınacaktır.',
+          'Paket talebiniz ve ödeme bildiriminiz kaydedildi. Yönetici onayının ardından seçilen paket süresi boyunca yayına alınacaktır.',
         campaignId: created.campaignId,
       },
       201
@@ -1234,6 +1275,18 @@ export function createApiApp(
       yang: String(rawRates.yang || '%100'),
     };
 
+    const packageTier =
+      body.package_tier === 'premium' || body.package_tier === 'featured' || body.package_tier === 'none'
+        ? (body.package_tier as ServerPackageTier)
+        : undefined;
+    const rawPkgDuration =
+      body.package_duration_days !== undefined && body.package_duration_days !== null && body.package_duration_days !== ''
+        ? Number(body.package_duration_days)
+        : null;
+    if (rawPkgDuration !== null && (!Number.isFinite(rawPkgDuration) || rawPkgDuration < 1 || rawPkgDuration > 3650)) {
+      return c.json({ error: 'Paket yayın süresi 1 ile 3650 gün arasında olmalıdır.' }, 400);
+    }
+
     const server = await getStoreOrThrow(c).createAdminServer(c.get('user')!.id, {
       name,
       server_type: serverType,
@@ -1251,6 +1304,14 @@ export function createApiApp(
       social_links: {},
       is_featured: Boolean(body.is_featured),
       is_sponsored: Boolean(body.is_sponsored),
+      package_tier: packageTier,
+      package_duration_days: rawPkgDuration !== null ? Math.round(rawPkgDuration) : undefined,
+      package_ends_at:
+        typeof body.package_ends_at === 'string' && body.package_ends_at.trim()
+          ? body.package_ends_at.trim()
+          : body.package_ends_at === null
+            ? null
+            : undefined,
     });
 
     return c.json({ server }, 201);
@@ -1291,6 +1352,24 @@ export function createApiApp(
         }
       : undefined;
 
+    const packageTier =
+      body.package_tier === 'premium' || body.package_tier === 'featured' || body.package_tier === 'none'
+        ? (body.package_tier as ServerPackageTier)
+        : undefined;
+    const rawPkgDuration =
+      body.package_duration_days !== undefined
+        ? body.package_duration_days === null || body.package_duration_days === ''
+          ? null
+          : Number(body.package_duration_days)
+        : undefined;
+    if (
+      rawPkgDuration !== undefined &&
+      rawPkgDuration !== null &&
+      (!Number.isFinite(rawPkgDuration) || rawPkgDuration < 1 || rawPkgDuration > 3650)
+    ) {
+      return c.json({ error: 'Paket yayın süresi 1 ile 3650 gün arasında olmalıdır.' }, 400);
+    }
+
     const updated = await getStoreOrThrow(c).updateAdminServer(id, {
       name: body.name !== undefined ? String(body.name).trim() : undefined,
       server_type: body.server_type !== undefined ? String(body.server_type).trim() : undefined,
@@ -1305,6 +1384,19 @@ export function createApiApp(
       description: body.description !== undefined ? String(body.description).trim() : undefined,
       is_featured: body.is_featured !== undefined ? Boolean(body.is_featured) : undefined,
       is_sponsored: body.is_sponsored !== undefined ? Boolean(body.is_sponsored) : undefined,
+      package_tier: packageTier,
+      package_duration_days:
+        rawPkgDuration === undefined
+          ? undefined
+          : rawPkgDuration === null
+            ? null
+            : Math.round(rawPkgDuration),
+      package_ends_at:
+        body.package_ends_at !== undefined
+          ? body.package_ends_at === null || body.package_ends_at === ''
+            ? null
+            : String(body.package_ends_at).trim()
+          : undefined,
       cover_image: coverImage,
       website_url: websiteUrl,
       discord_url: discordUrl,
@@ -1396,6 +1488,14 @@ export function createApiApp(
       return c.json({ error: 'Geçerli bir TL fiyatı giriniz.' }, 400);
     }
 
+    const durationDays = body.duration_days !== undefined ? Number(body.duration_days) : undefined;
+    if (
+      durationDays !== undefined &&
+      (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > 3650)
+    ) {
+      return c.json({ error: 'Geçerli bir yayın süresi (1-3650 gün arası tam sayı) giriniz.' }, 400);
+    }
+
     const features = Array.isArray(body.features)
       ? body.features.map((f: unknown) => String(f).trim()).filter(Boolean)
       : undefined;
@@ -1403,7 +1503,7 @@ export function createApiApp(
     const updated = await getStoreOrThrow(c).updatePackage(id, {
       name: body.name !== undefined ? String(body.name).trim() : undefined,
       price_tl: priceTl,
-      duration_days: 7,
+      duration_days: durationDays,
       description: body.description !== undefined ? String(body.description).trim() : undefined,
       features,
       is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
@@ -1679,7 +1779,7 @@ export function createApiApp(
     return c.json({
       message:
         action === 'approve'
-          ? 'Ödeme onaylandı ve 7 günlük reklam kampanyası yayına alındı.'
+          ? 'Ödeme onaylandı ve paket/kampanya yayına alındı.'
           : action === 'cancel'
             ? 'Ödeme kaydı iptal edildi.'
             : 'Ödeme kaydı reddedildi.',

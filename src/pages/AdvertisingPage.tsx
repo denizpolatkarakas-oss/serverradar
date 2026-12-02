@@ -5,11 +5,13 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Crown,
   ImagePlus,
   Info,
   Megaphone,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -17,6 +19,7 @@ import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, apiUploadFile, formatDateTimeTr, formatTL } from '../lib/api.ts';
 import type {
   AdProductKey,
+  AdvertisingPackage,
   BankSettings,
   PublicAdProduct,
   UserAdOrder,
@@ -113,6 +116,7 @@ export function AdvertisingPage() {
   const orderFormRef = useRef<HTMLDivElement | null>(null);
 
   const [products, setProducts] = useState<PublicAdProduct[]>([]);
+  const [serverPackages, setServerPackages] = useState<AdvertisingPackage[]>([]);
   const [bankSettings, setBankSettings] = useState<BankSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedKey, setSelectedKey] = useState<AdProductKey | null>(null);
@@ -139,13 +143,19 @@ export function AdvertisingPage() {
   const [createdOrder, setCreatedOrder] = useState<UserAdOrder | null>(null);
 
   const loadProductsAndBank = useCallback(async () => {
-    const [prodRes, bankRes] = await Promise.all([
+    const [prodRes, pkgRes, bankRes] = await Promise.all([
       apiRequest<{ products: PublicAdProduct[] }>('/api/ads/products', { cache: 'no-store' }),
+      apiRequest<{ packages: AdvertisingPackage[] }>('/api/packages', { cache: 'no-store' }).catch(
+        () => ({ packages: [] as AdvertisingPackage[] })
+      ),
       apiRequest<{ settings: BankSettings }>('/api/bank-settings').catch(() => ({
         settings: null,
       })),
     ]);
     setProducts(prodRes.products);
+    setServerPackages(
+      (pkgRes.packages || []).filter((p) => p.slug === 'one-cikan' || p.slug === 'premium')
+    );
     setBankSettings(bankRes.settings);
     return prodRes.products;
   }, []);
@@ -353,17 +363,128 @@ export function AdvertisingPage() {
   return (
     <div className="min-h-screen bg-[#08090D] py-12 sm:py-16">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
-        {/* Page Header */}
-        <div className="max-w-3xl">
+        {/* Sunucu Listeleme Paketleri (Öne Çıkan & Premium) */}
+        <section aria-label="Sunucu Listeleme Paketleri" className="space-y-6">
+          <div className="max-w-3xl">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#E8C966] mb-2">
+              <Crown className="w-4 h-4" />
+              <span>Sunucu Listeleme Paketleri</span>
+            </div>
+            <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#F5F2EB]">
+              Sunucunuzu Öne Çıkarın
+            </h1>
+            <p className="mt-2.5 text-sm sm:text-base text-[#A8A298] leading-relaxed">
+              Sunucunuzu ana sayfada ve rehberde üst sıralara taşımak için{' '}
+              <strong className="text-[#F5F2EB]">Öne Çıkan</strong> veya en üst seviye{' '}
+              <strong className="text-[#E8C966]">Premium</strong> paketlerinden birini satın
+              alabilirsiniz.
+            </p>
+          </div>
+
+          {!loading && serverPackages.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
+              {serverPackages.map((pkg) => {
+                const isPremium = pkg.slug === 'premium';
+                const targetPath = `/panel?tab=packages&package=${pkg.id}`;
+                return (
+                  <article
+                    key={pkg.id}
+                    className={`rounded-2xl p-6 sm:p-7 flex flex-col justify-between border transition-all ${
+                      isPremium
+                        ? 'border-[#D4AF37]/75 bg-gradient-to-b from-[#19150D] to-[#101218] shadow-[0_12px_40px_rgba(212,175,55,0.14)]'
+                        : 'border-amber-500/30 bg-[#101218] hover:border-amber-400/60'
+                    }`}
+                  >
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-bold ${
+                            isPremium
+                              ? 'bg-[#D4AF37] text-[#08090D]'
+                              : 'bg-amber-500/15 border border-amber-400/40 text-amber-300'
+                          }`}
+                        >
+                          {isPremium ? (
+                            <Crown className="w-3.5 h-3.5" />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isPremium ? 'En Üst Seviye Vitrin' : 'Öncelikli Paket'}</span>
+                        </span>
+                        <span className="font-mono-tabular text-xs font-semibold text-[#D1CCC2]">
+                          Yayın Süresi: {pkg.duration_days} Gün
+                        </span>
+                      </div>
+
+                      <div>
+                        <h2 className="font-display text-2xl font-bold text-[#F5F2EB]">
+                          {pkg.name}
+                        </h2>
+                        <div
+                          className={`font-mono-tabular text-3xl font-bold mt-2 ${
+                            isPremium ? 'text-[#F4E3A1]' : 'text-amber-300'
+                          }`}
+                        >
+                          {formatTL(pkg.price_tl)}
+                        </div>
+                      </div>
+
+                      <p className="text-xs sm:text-sm text-[#A8A298] leading-relaxed">
+                        {pkg.description}
+                      </p>
+
+                      <ul className="space-y-2 pt-3 border-t border-white/[0.06] text-xs sm:text-sm text-[#D1CCC2]">
+                        {(pkg.features || []).map((feat, idx) => (
+                          <li key={idx} className="flex items-start gap-2">
+                            <Check
+                              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                isPremium ? 'text-[#D4AF37]' : 'text-amber-400'
+                              }`}
+                            />
+                            <span>{feat}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="pt-6 mt-6 border-t border-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!user) {
+                            navigate(`/giris?redirect=${encodeURIComponent(targetPath)}`);
+                          } else {
+                            navigate(targetPath);
+                          }
+                        }}
+                        className={`w-full py-3 px-4 rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-2 cursor-pointer ${
+                          isPremium
+                            ? 'bg-gradient-to-r from-[#D4AF37] to-[#E8C966] text-[#08090D] hover:brightness-105'
+                            : 'bg-[#161A24] border border-amber-400/50 text-amber-300 hover:bg-amber-400 hover:text-[#08090D]'
+                        }`}
+                      >
+                        <span>Satın Al</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Page Header for Banner Ads */}
+        <div className="max-w-3xl pt-4 border-t border-white/[0.08]">
           <div className="flex items-center gap-2 text-xs font-medium text-[#E8C966] mb-2">
             <Megaphone className="w-4 h-4" />
-            <span>Reklam Ver · Sabit 7 Günlük Yayın</span>
+            <span>Görsel Reklam Alanları · Sabit 7 Günlük Yayın</span>
           </div>
-          <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#F5F2EB]">
-            ServerRadar Reklam Alanları ve Sipariş Sistemi
-          </h1>
+          <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
+            ServerRadar Banner ve Vitrin Reklam Alanları
+          </h2>
           <p className="mt-3 text-sm sm:text-base text-[#A8A298] leading-relaxed">
-            Sunucunuzu binlerce Metin2 oyuncusuna doğrudan ulaştırın. Tüm reklam ürünleri{' '}
+            Görsel reklam alanları{' '}
             <strong className="text-[#F5F2EB]">7 gün sabit yayın süresi</strong> ile sunulur;
             sipariş oluşturduğunuzda alan 24 saat boyunca sizin adınıza ayrılır ve ödemeniz yönetici
             tarafından doğrulandığında yayına alınır.

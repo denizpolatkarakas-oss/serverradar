@@ -8,6 +8,7 @@ import {
   Clock,
   Compass,
   CreditCard,
+  Crown,
   Database,
   FolderTree,
   Headset,
@@ -24,6 +25,7 @@ import {
   ShieldAlert,
   ShoppingBag,
   Smartphone,
+  Sparkles,
   Trash2,
   Users,
   X,
@@ -69,6 +71,7 @@ import type {
   PaymentRecord,
   PlatformStats,
   ServerItem,
+  ServerPackageTier,
   ServerSubmission,
   SupportOverviewStats,
   UserProfile,
@@ -122,7 +125,9 @@ export function AdminDashboardPage() {
   >([]);
 
   // Server editor modal state
-  const [editingServer, setEditingServer] = useState<Partial<ServerItem> | null>(null);
+  const [editingServer, setEditingServer] = useState<
+    (Partial<ServerItem> & { package_duration_days?: number | string }) | null
+  >(null);
 
   // Category form state
   const [catName, setCatName] = useState('');
@@ -404,18 +409,21 @@ export function AdminDashboardPage() {
     }
   };
 
-  const handleToggleServerFlag = async (
-    srv: ServerItem,
-    field: 'is_featured' | 'is_sponsored'
-  ) => {
+  const handleSetServerPackageTier = async (srv: ServerItem, tier: ServerPackageTier) => {
     try {
       await apiRequest(`/api/admin/servers/${srv.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ [field]: !srv[field] }),
+        body: JSON.stringify({ package_tier: tier }),
       });
+      notify(
+        'ok',
+        tier === 'none'
+          ? `${srv.name} sunucusunun paketi iptal edildi ve normal listelemeye döndürüldü.`
+          : `${srv.name} sunucusu ${tier === 'premium' ? 'Premium' : 'Öne Çıkan'} paketine geçirildi.`
+      );
       await loadAllAdminData();
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Güncelleme başarısız.');
+      notify('err', err instanceof Error ? err.message : 'Paket durumu güncellenemedi.');
     }
   };
 
@@ -425,9 +433,27 @@ export function AdminDashboardPage() {
     try {
       const normalizedOpening =
         fromIstanbulDateTimeLocal(editingServer.opening_date || '') || editingServer.opening_date;
+      const tier: ServerPackageTier =
+        editingServer.package_tier === 'premium' ||
+        editingServer.package_tier === 'featured' ||
+        editingServer.package_tier === 'none'
+          ? editingServer.package_tier
+          : editingServer.is_sponsored
+            ? 'premium'
+            : editingServer.is_featured
+              ? 'featured'
+              : 'none';
+      const parsedDays =
+        editingServer.package_duration_days !== undefined &&
+        editingServer.package_duration_days !== ''
+          ? Number(editingServer.package_duration_days)
+          : undefined;
       const payload = {
         ...editingServer,
         opening_date: normalizedOpening,
+        package_tier: tier,
+        package_duration_days:
+          tier === 'none' ? null : parsedDays && parsedDays > 0 ? Math.round(parsedDays) : undefined,
       };
       if (editingServer.id) {
         await apiRequest(`/api/admin/servers/${editingServer.id}`, {
@@ -505,19 +531,23 @@ export function AdminDashboardPage() {
         .split('\n')
         .map((line) => line.trim())
         .filter(Boolean);
+      const durationDays = Math.max(1, Math.min(3650, Math.round(Number(editingPkg.duration_days) || 1)));
       await apiRequest(`/api/admin/packages/${editingPkg.id}`, {
         method: 'PUT',
         body: JSON.stringify({
           name: editingPkg.name,
-          price_tl: editingPkg.price_tl,
-          duration_days: 7,
+          price_tl: Number(editingPkg.price_tl),
+          duration_days: durationDays,
           description: editingPkg.description,
           features: features.length > 0 ? features : editingPkg.features,
           is_active: editingPkg.is_active,
         }),
       });
       setEditingPkg(null);
-      notify('ok', 'Reklam paketi (7 günlük sabit süre) güncellendi.');
+      notify(
+        'ok',
+        'Sunucu paketi güncellendi. Yeni fiyat ve süre yalnızca bundan sonraki siparişlere uygulanacaktır.'
+      );
       await loadAllAdminData();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Paket güncellenemedi.');
@@ -528,9 +558,9 @@ export function AdminDashboardPage() {
     try {
       await apiRequest(`/api/admin/packages/${pkg.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ is_active: !pkg.is_active, duration_days: 7 }),
+        body: JSON.stringify({ is_active: !pkg.is_active }),
       });
-      notify('ok', `${pkg.name} ${!pkg.is_active ? 'aktif hale getirildi' : 'pasife alındı'}.`);
+      notify('ok', `${pkg.name} ${!pkg.is_active ? 'satışa açıldı' : 'pasife alındı'}.`);
       await loadAllAdminData();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Paket durumu değiştirilemedi.');
@@ -576,7 +606,7 @@ export function AdminDashboardPage() {
       setBannerTitle('');
       setBannerSubtitle('');
       setBannerImageAssetId(null);
-      notify('ok', 'Yeni 7 günlük reklam kampanyası yayına alındı.');
+      notify('ok', 'Yeni reklam kampanyası yayına alındı.');
       await loadAllAdminData();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Afiş eklenemedi.');
@@ -1319,6 +1349,8 @@ export function AdminDashboardPage() {
                         cover_image: ARTWORK_PRESETS[0].url,
                         website_url: 'https://',
                         discord_url: 'https://discord.gg/',
+                        package_tier: 'none',
+                        package_duration_days: '',
                         is_featured: false,
                         is_sponsored: false,
                       })
@@ -1336,72 +1368,106 @@ export function AdminDashboardPage() {
                       <tr>
                         <th className="px-4 py-3 font-medium">Sunucu</th>
                         <th className="px-4 py-3 font-medium">Tür / Durum</th>
-                        <th className="px-4 py-3 font-medium">Vitrin</th>
-                        <th className="px-4 py-3 font-medium">Sponsor</th>
+                        <th className="px-4 py-3 font-medium">Paket Durumu</th>
+                        <th className="px-4 py-3 font-medium">Paket İşlemleri</th>
                         <th className="px-4 py-3 font-medium text-right">İşlem</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.05]">
-                      {servers.map((srv) => (
-                        <tr key={srv.id} className="hover:bg-white/[0.02]">
-                          <td className="px-4 py-3">
-                            <div className="font-medium text-[#F5F2EB]">{srv.name}</div>
-                            <div className="text-[11px] text-[#7D786F]">
-                              {srv.is_demo ? 'Örnek Vitrin' : 'Gerçek Kayıt'} · {srv.level_range}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3 text-[#D1CCC2]">
-                            {srv.server_type} · {getStatusLabel(srv.status)}
-                          </td>
-                          <td className="px-4 py-3">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleServerFlag(srv, 'is_featured')}
-                              className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
-                                srv.is_featured
-                                  ? 'bg-[#D4AF37]/20 text-[#E8C966]'
-                                  : 'bg-[#161A24] text-[#7D786F]'
-                              }`}
-                            >
-                              {srv.is_featured ? 'Öne Çıkan' : 'Normal'}
-                            </button>
-                          </td>
-                          <td className="px-4 py-3">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleServerFlag(srv, 'is_sponsored')}
-                              className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer ${
-                                srv.is_sponsored
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-[#161A24] text-[#7D786F]'
-                              }`}
-                            >
-                              {srv.is_sponsored ? 'Sponsorlu' : 'Standart'}
-                            </button>
-                          </td>
-                          <td className="px-4 py-3 text-right space-x-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setEditingServer({
-                                  ...srv,
-                                  opening_date: toIstanbulDateTimeLocal(srv.opening_date),
-                                })
-                              }
-                              className="text-[#E8C966] hover:underline cursor-pointer"
-                            >
-                              Düzenle
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteServer(srv.id)}
-                              className="text-rose-400 hover:underline cursor-pointer"
-                            >
-                              Sil
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {servers.map((srv) => {
+                        const tier: ServerPackageTier =
+                          srv.package_tier ??
+                          (srv.is_sponsored ? 'premium' : srv.is_featured ? 'featured' : 'none');
+                        return (
+                          <tr key={srv.id} className="hover:bg-white/[0.02]">
+                            <td className="px-4 py-3">
+                              <div className="font-medium text-[#F5F2EB]">{srv.name}</div>
+                              <div className="text-[11px] text-[#7D786F]">
+                                {srv.is_demo ? 'Örnek Vitrin' : 'Gerçek Kayıt'} · {srv.level_range}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-[#D1CCC2]">
+                              {srv.server_type} · {getStatusLabel(srv.status)}
+                            </td>
+                            <td className="px-4 py-3">
+                              {tier === 'premium' ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#D4AF37] text-[#08090D] text-[11px] font-bold">
+                                  <Crown className="w-3 h-3" />
+                                  <span>Premium</span>
+                                </span>
+                              ) : tier === 'featured' ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[11px] font-semibold">
+                                  <Sparkles className="w-3 h-3" />
+                                  <span>Öne Çıkan</span>
+                                </span>
+                              ) : (
+                                <span className="px-2.5 py-1 rounded bg-[#161A24] text-[#9A958C] text-[11px]">
+                                  Normal
+                                </span>
+                              )}
+                              {tier !== 'none' && srv.package_ends_at && (
+                                <div className="text-[10px] font-mono-tabular text-[#9A958C] mt-1">
+                                  Bitiş: {formatDateTimeTr(srv.package_ends_at)}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap gap-1.5">
+                                {tier !== 'premium' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSetServerPackageTier(srv, 'premium')}
+                                    className="px-2.5 py-1 rounded bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-[#E8C966] text-[11px] font-medium hover:bg-[#D4AF37] hover:text-[#08090D] cursor-pointer"
+                                  >
+                                    Premium Yap
+                                  </button>
+                                )}
+                                {tier !== 'featured' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSetServerPackageTier(srv, 'featured')}
+                                    className="px-2.5 py-1 rounded bg-amber-500/15 border border-amber-400/30 text-amber-300 text-[11px] font-medium hover:bg-amber-400 hover:text-[#08090D] cursor-pointer"
+                                  >
+                                    Öne Çıkan Yap
+                                  </button>
+                                )}
+                                {tier !== 'none' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSetServerPackageTier(srv, 'none')}
+                                    className="px-2.5 py-1 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] font-medium hover:bg-rose-600 hover:text-white cursor-pointer"
+                                  >
+                                    Paketi İptal Et
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-right space-x-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingServer({
+                                    ...srv,
+                                    package_tier: tier,
+                                    package_duration_days: '',
+                                    opening_date: toIstanbulDateTimeLocal(srv.opening_date),
+                                  })
+                                }
+                                className="text-[#E8C966] hover:underline cursor-pointer"
+                              >
+                                Düzenle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteServer(srv.id)}
+                                className="text-rose-400 hover:underline cursor-pointer"
+                              >
+                                Sil
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1515,27 +1581,48 @@ export function AdminDashboardPage() {
                           className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
                         />
                       </div>
-                      <div className="flex items-center gap-4 text-xs text-[#D1CCC2]">
-                        <label className="inline-flex items-center gap-2 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(editingServer.is_featured)}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-white/[0.06]">
+                        <div>
+                          <label className="block text-[11px] text-[#9A958C] mb-1">
+                            Sunucu Paketi
+                          </label>
+                          <select
+                            value={editingServer.package_tier || 'none'}
                             onChange={(e) =>
-                              setEditingServer({ ...editingServer, is_featured: e.target.checked })
+                              setEditingServer({
+                                ...editingServer,
+                                package_tier: e.target.value as ServerPackageTier,
+                              })
                             }
-                          />
-                          <span>Öne Çıkan</span>
-                        </label>
-                        <label className="inline-flex items-center gap-2 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(editingServer.is_sponsored)}
-                            onChange={(e) =>
-                              setEditingServer({ ...editingServer, is_sponsored: e.target.checked })
-                            }
-                          />
-                          <span>Sponsorlu</span>
-                        </label>
+                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                          >
+                            <option value="none">Normal (Paketsiz)</option>
+                            <option value="featured">Öne Çıkan</option>
+                            <option value="premium">Premium</option>
+                          </select>
+                        </div>
+                        {(editingServer.package_tier === 'featured' ||
+                          editingServer.package_tier === 'premium') && (
+                          <div>
+                            <label className="block text-[11px] text-[#9A958C] mb-1">
+                              Süre (Gün · Boş bırakılırsa paket varsayılanı)
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={3650}
+                              placeholder="Örn: 14"
+                              value={editingServer.package_duration_days ?? ''}
+                              onChange={(e) =>
+                                setEditingServer({
+                                  ...editingServer,
+                                  package_duration_days: e.target.value,
+                                })
+                              }
+                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs font-mono-tabular text-white"
+                            />
+                          </div>
+                        )}
                       </div>
                       <div className="flex justify-end gap-2 pt-2">
                         <button
@@ -1627,11 +1714,8 @@ export function AdminDashboardPage() {
                 >
                   <div className="flex items-center justify-between">
                     <h3 className="font-display text-base font-bold text-[#F5F2EB]">
-                      Yeni Reklam Kampanyası Oluştur
+                      Yeni Paket / Kampanya Oluştur
                     </h3>
-                    <span className="text-[11px] font-mono-tabular px-2 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966]">
-                      7 Gün Sabit
-                    </span>
                   </div>
                   <select
                     value={bannerPkgId}
@@ -1640,7 +1724,7 @@ export function AdminDashboardPage() {
                   >
                     {packages.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name} — {formatTL(p.price_tl)} (7 Gün)
+                        {p.name} — {formatTL(p.price_tl)} ({p.duration_days} Gün)
                       </option>
                     ))}
                   </select>
@@ -1729,7 +1813,7 @@ export function AdminDashboardPage() {
                     disabled={bannerUploading}
                     className="w-full py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer disabled:opacity-50"
                   >
-                    7 Günlük Kampanyayı Yayınla
+                    Kampanyayı Yayınla
                   </button>
                 </form>
 
@@ -1932,7 +2016,7 @@ export function AdminDashboardPage() {
                         <tr>
                           <th className="px-4 py-3 font-medium">Afiş</th>
                           <th className="px-4 py-3 font-medium">Kullanıcı / Sunucu</th>
-                          <th className="px-4 py-3 font-medium">Paket & Tutar (7 Gün)</th>
+                          <th className="px-4 py-3 font-medium">Paket &amp; Tutar</th>
                           <th className="px-4 py-3 font-medium">Gönderen</th>
                           <th className="px-4 py-3 font-medium">Durum</th>
                           <th className="px-4 py-3 font-medium text-right">İşlemler</th>
@@ -2901,20 +2985,116 @@ export function AdminDashboardPage() {
               </form>
             )}
 
-            {/* TAB 9: PAKET VE REKLAM ÜRÜNÜ FİYAT YÖNETİMİ (7 GÜN SABİT SÜRE) */}
+            {/* TAB 9: SUNUCU PAKETLERİ & REKLAM ÜRÜNÜ YÖNETİMİ */}
             {tab === 'packages' && (
               <div className="space-y-8">
-                {/* 3 Ana Reklam Satın Alma Ürünü (/reklam) */}
+                {/* 2 Sunucu Listeleme Paketi (Öne Çıkan & Premium) */}
                 <div className="space-y-4">
+                  <div className="rounded-xl bg-[#101218] border border-[#D4AF37]/25 p-4 text-xs text-[#9A958C]">
+                    <strong className="text-[#F5F2EB]">
+                      Sunucu Listeleme Paketleri (Öne Çıkan ve Premium)
+                    </strong>
+                    <p className="mt-1">
+                      Bu alandan <span className="text-amber-300 font-medium">Öne Çıkan</span> ve{' '}
+                      <span className="text-[#E8C966] font-medium">Premium</span> sunucu paketlerinin
+                      fiyatını, yayın süresini (gün), özelliklerini ve aktif satış durumunu
+                      yönetebilirsiniz. Yapılan değişiklikler yalnızca yeni siparişlere uygulanır;
+                      geçmiş sipariş ve ödeme tutarları korunur.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    {packages
+                      .filter((p) => p.slug === 'one-cikan' || p.slug === 'premium')
+                      .map((pkg) => {
+                        const isPremium = pkg.slug === 'premium';
+                        return (
+                          <div
+                            key={pkg.id}
+                            className={`rounded-xl p-5 space-y-4 flex flex-col justify-between border ${
+                              !pkg.is_active
+                                ? 'bg-[#101218] border-rose-500/35 opacity-80'
+                                : isPremium
+                                  ? 'bg-gradient-to-b from-[#17140D] to-[#101218] border-[#D4AF37]/60'
+                                  : 'bg-[#101218] border-amber-500/30'
+                            }`}
+                          >
+                            <div className="space-y-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="inline-flex items-center gap-2">
+                                  {isPremium ? (
+                                    <Crown className="w-4 h-4 text-[#D4AF37]" />
+                                  ) : (
+                                    <Sparkles className="w-4 h-4 text-amber-400" />
+                                  )}
+                                  <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
+                                    {pkg.name}
+                                  </h3>
+                                </div>
+                                <span className="text-[11px] font-mono-tabular px-2.5 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966] font-semibold">
+                                  {pkg.duration_days} Gün
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between">
+                                <div className="font-mono-tabular text-2xl font-bold text-[#E8C966]">
+                                  {formatTL(pkg.price_tl)}
+                                </div>
+                                <span
+                                  className={`text-[11px] font-semibold ${
+                                    pkg.is_active ? 'text-emerald-400' : 'text-rose-400'
+                                  }`}
+                                >
+                                  {pkg.is_active ? 'Satışa Açık (Aktif)' : 'Satışa Kapalı (Pasif)'}
+                                </span>
+                              </div>
+                              <p className="text-xs text-[#9A958C]">{pkg.description}</p>
+                              <ul className="space-y-1 text-[11px] text-[#B8B2A6]">
+                                {pkg.features.map((f, i) => (
+                                  <li key={i}>• {f}</li>
+                                ))}
+                              </ul>
+                            </div>
+
+                            <div className="flex gap-2 pt-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingPkg({ ...pkg });
+                                  setPkgFeaturesText((pkg.features || []).join('\n'));
+                                }}
+                                className="flex-1 py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs font-medium text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer"
+                              >
+                                Fiyat / Süre Düzenle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePackageActive(pkg)}
+                                className={`px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer ${
+                                  pkg.is_active
+                                    ? 'bg-[#161A24] border-white/[0.1] text-amber-300 hover:border-amber-400'
+                                    : 'bg-emerald-600/20 border-emerald-500/30 text-emerald-300'
+                                }`}
+                              >
+                                {pkg.is_active ? 'Pasifleştir' : 'Aktifleştir'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                {/* 3 Ana Reklam Satın Alma Ürünü (/reklam Banner Alanları) */}
+                <div className="pt-4 border-t border-white/[0.08] space-y-4">
                   <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4 text-xs text-[#9A958C] flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <strong className="text-[#F5F2EB]">
-                        Reklam Satın Alma Ürün Fiyatları (3 Ana Ürün – Sabit 7 Gün)
+                        Görsel Banner Reklam Alanları (3 Ürün – Sabit 7 Gün)
                       </strong>
                       <p className="mt-1">
-                        Buradaki fiyatlar <span className="text-[#E8C966]">/reklam</span> sayfasındaki 3
-                        satın alma ürününü yönetir. Fiyat değişiklikleri yalnızca yeni siparişlere
-                        uygulanır; mevcut siparişlerin kayıtlı fiyatları korunur.
+                        Buradaki fiyatlar <span className="text-[#E8C966]">/reklam</span> sayfasındaki
+                        banner/pop-up/slider alanlarını yönetir. Fiyat değişiklikleri yalnızca yeni
+                        siparişlere uygulanır; mevcut siparişlerin kayıtlı fiyatları korunur.
                       </p>
                     </div>
                   </div>
@@ -2983,76 +3163,6 @@ export function AdminDashboardPage() {
                   </div>
                 </div>
 
-                <div className="pt-4 border-t border-white/[0.08] space-y-4">
-                  <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4 text-xs text-[#9A958C]">
-                    Eski kampanya paketlerinin süresi de <strong className="text-[#E8C966]">7 gün (sabit)</strong>{' '}
-                    olarak kilitlidir.
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                  {packages.map((pkg) => (
-                    <div
-                      key={pkg.id}
-                      className={`rounded-xl bg-[#101218] border p-5 space-y-3 flex flex-col justify-between ${
-                        pkg.is_active ? 'border-white/[0.08]' : 'border-rose-500/30 opacity-75'
-                      }`}
-                    >
-                      <div className="space-y-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <h3 className="font-display text-base font-bold text-[#F5F2EB]">
-                            {pkg.name}
-                          </h3>
-                          <span className="text-[11px] font-mono-tabular px-2 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966]">
-                            7 Gün
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <div className="font-mono-tabular text-2xl font-bold text-[#E8C966]">
-                            {formatTL(pkg.price_tl)}
-                          </div>
-                          <span
-                            className={`text-[11px] font-semibold ${
-                              pkg.is_active ? 'text-emerald-400' : 'text-rose-400'
-                            }`}
-                          >
-                            {pkg.is_active ? 'Aktif' : 'Pasif'}
-                          </span>
-                        </div>
-                        <p className="text-xs text-[#9A958C]">{pkg.description}</p>
-                        <ul className="space-y-1 text-[11px] text-[#B8B2A6]">
-                          {pkg.features.map((f, i) => (
-                            <li key={i}>• {f}</li>
-                          ))}
-                        </ul>
-                      </div>
-
-                      <div className="flex gap-2 pt-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingPkg({ ...pkg, duration_days: 7 });
-                            setPkgFeaturesText((pkg.features || []).join('\n'));
-                          }}
-                          className="flex-1 py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs font-medium text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer"
-                        >
-                          Düzenle
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleTogglePackageActive(pkg)}
-                          className={`px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                            pkg.is_active
-                              ? 'bg-[#161A24] border-white/[0.1] text-amber-300 hover:border-amber-400'
-                              : 'bg-emerald-600/20 border-emerald-500/30 text-emerald-300'
-                          }`}
-                        >
-                          {pkg.is_active ? 'Pasifleştir' : 'Aktifleştir'}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
                 {/* Package Editor Modal */}
                 {editingPkg && (
                   <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
@@ -3097,10 +3207,23 @@ export function AdminDashboardPage() {
                           />
                         </div>
                         <div>
-                          <label className="block text-xs text-[#9A958C] mb-1">Süre (Sabit)</label>
-                          <div className="w-full rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2 text-xs font-mono-tabular text-[#E8C966]">
-                            7 Gün (Kilitli)
-                          </div>
+                          <label className="block text-xs text-[#9A958C] mb-1">
+                            Yayın Süresi (Gün)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={3650}
+                            required
+                            value={editingPkg.duration_days}
+                            onChange={(e) =>
+                              setEditingPkg({
+                                ...editingPkg,
+                                duration_days: Number(e.target.value),
+                              })
+                            }
+                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs font-mono-tabular text-white"
+                          />
                         </div>
                       </div>
                       <div>
@@ -3153,7 +3276,6 @@ export function AdminDashboardPage() {
                     </form>
                   </div>
                 )}
-                </div>
 
                 {/* Ad Product Editor Modal */}
                 {editingAdProduct && (
