@@ -195,6 +195,17 @@ export interface BankSettings {
   updated_at: string;
 }
 
+export type AdAreaKey =
+  | 'top_banner'
+  | 'right_sidebar'
+  | 'left_sidebar'
+  | 'entry_popup'
+  | 'center_area'
+  | 'in_list'
+  | 'above_footer';
+
+export type AdDurationType = 'daily' | 'weekly' | 'monthly';
+
 export type AdPlacementSlotKey =
   | 'desktop_left'
   | 'desktop_right'
@@ -207,9 +218,19 @@ export type AdPlacementSlotKey =
   | 'home_slider_2'
   | 'home_slider_3'
   | 'home_slider_4'
-  | 'home_slider_5';
+  | 'home_slider_5'
+  | 'center_area'
+  | 'in_list'
+  | 'above_footer';
 
-export type AdProductKey = 'wide_package' | 'popup_ad' | 'slider_ad';
+export type SellableAdProductKey =
+  | 'wide_package'
+  | 'popup_ad'
+  | 'slider_ad'
+  | 'in_list'
+  | 'above_footer';
+
+export type AdProductKey = SellableAdProductKey | 'multi_space' | AdAreaKey;
 
 export type AdOrderPaymentStatus = 'pending' | 'paid' | 'failed' | 'rejected' | 'cancelled';
 
@@ -222,21 +243,122 @@ export type AdOrderStatus =
   | 'cancelled'
   | 'expired';
 
+export type AdItemApprovalStatus = 'pending' | 'approved' | 'rejected' | 'unpublished';
+
+export interface AdProductAreaDetail {
+  area_key: AdAreaKey;
+  slot_key: AdPlacementSlotKey;
+  name: string;
+  description: string;
+  dimensions_text: string;
+  supported_ratios: string;
+}
+
+export interface AdSpaceActiveAdSummary {
+  source: 'order_item' | 'direct';
+  id: number;
+  order_id?: number;
+  order_code?: string;
+  server_name?: string;
+  title: string;
+  image_url: string;
+  target_url: string;
+  starts_at: string | null;
+  ends_at: string | null;
+  status: string;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+}
+
 export interface PublicAdProduct {
   id: number;
-  product_key: AdProductKey;
+  product_key: SellableAdProductKey | string;
   name: string;
   description: string;
   price_tl: number;
   duration_days: number;
   is_active: boolean;
+  is_for_sale: boolean;
+  max_concurrent_ads: number;
+  active_ads_count: number;
+  reserved_ads_count: number;
   is_available: boolean;
-  availability_status: 'Müsait' | 'Müsait Değil';
+  availability_status: 'Müsait' | 'Dolu' | 'Pasif';
+  area_keys: AdAreaKey[];
+  slot_keys: AdPlacementSlotKey[];
+  dimensions_text: string;
+  supported_ratios: string;
   sort_order: number;
+  area_details: AdProductAreaDetail[];
 }
 
 export interface AdminAdProduct extends PublicAdProduct {
-  slot_keys: AdPlacementSlotKey[];
+  updated_at: string;
+  stats: {
+    impressions: number;
+    clicks: number;
+    ctr: number;
+  };
+  active_ads: AdSpaceActiveAdSummary[];
+  direct_placement: AdPlacement | null;
+  direct_placements: AdPlacement[];
+}
+
+export interface AdSpace {
+  id: number;
+  area_key: AdAreaKey;
+  slot_key: AdPlacementSlotKey;
+  name: string;
+  description: string;
+  dimensions_text: string;
+  supported_ratios: string;
+  daily_price_tl: number;
+  weekly_price_tl: number;
+  monthly_price_tl: number;
+  area_is_active: boolean;
+  is_for_sale: boolean;
+  max_concurrent_ads: number;
+  active_ads_count: number;
+  reserved_ads_count: number;
+  is_available: boolean;
+  availability_status: 'Müsait' | 'Dolu' | 'Pasif';
+  display_order: number;
+  updated_at: string;
+  direct_placement: AdPlacement | null;
+  stats: {
+    impressions: number;
+    clicks: number;
+    ctr: number;
+  };
+  active_ads: AdSpaceActiveAdSummary[];
+}
+
+export interface AdOrderItem {
+  id: number;
+  order_id: number;
+  area_key: AdAreaKey;
+  slot_key: AdPlacementSlotKey;
+  area_name_snapshot: string;
+  duration_type: AdDurationType;
+  duration_days: number;
+  unit_price_tl: number;
+  ad_title: string;
+  ad_description: string;
+  image_url: string;
+  image_asset_id: number | null;
+  target_url: string;
+  approval_status: AdItemApprovalStatus;
+  item_status: AdOrderStatus;
+  starts_at: string | null;
+  ends_at: string | null;
+  impressions_served: number;
+  last_served_at: string | null;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  active_days: number;
+  created_at: string;
   updated_at: string;
 }
 
@@ -244,8 +366,8 @@ export interface UserAdOrder {
   id: number;
   order_code: string;
   user_id: EntityId;
-  product_id: number;
-  product_key: AdProductKey;
+  product_id: number | null;
+  product_key: string;
   product_name_snapshot: string;
   server_name: string;
   contact_name: string;
@@ -266,6 +388,11 @@ export interface UserAdOrder {
   ends_at: string | null;
   admin_note: string | null;
   rejection_reason: string | null;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  active_days: number;
+  items: AdOrderItem[];
   created_at: string;
   updated_at: string;
 }
@@ -283,11 +410,19 @@ export interface AdminAdOrder extends UserAdOrder {
 export interface AdPlacement {
   id: number;
   slot_key: AdPlacementSlotKey;
+  area_key?: AdAreaKey | null;
   name: string;
   device_type: 'desktop' | 'mobile';
   is_active: boolean;
+  area_is_active?: boolean;
+  is_for_sale?: boolean;
+  daily_price_tl?: number;
+  weekly_price_tl?: number;
+  monthly_price_tl?: number;
+  max_concurrent_ads?: number;
   campaign_id: number | null;
   order_id?: number | null;
+  order_item_id?: number | null;
   title: string;
   subtitle: string;
   image_url: string;
@@ -385,6 +520,14 @@ export interface AnalyticsOverview {
     desktop_impressions?: number;
     mobile_impressions?: number;
     ctr: number;
+  }>;
+  adSpacePerformance?: Array<{
+    area_key: AdAreaKey;
+    name: string;
+    impressions: number;
+    clicks: number;
+    ctr: number;
+    active_ads_count: number;
   }>;
 }
 

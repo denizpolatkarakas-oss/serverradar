@@ -9,20 +9,30 @@ import { slugifyTr } from './auth.ts';
 import { db } from './db.ts';
 import { isSafeStorageKey } from './storage-shared.ts';
 import type {
+  AdAreaKey,
+  AdDurationType,
+  AdItemApprovalStatus,
   AdMediaAssetRecord,
+  AdOrderItemRecord,
   AdOrderPaymentStatus,
   AdOrderStatus,
   AdPlacementRecord,
   AdPlacementSlotKey,
-  AdProductKey,
+  AdProductAreaDetail,
+  AdSpaceActiveAdSummary,
+  AdSpaceRecord,
   AdminAdOrderRecord,
   AdminAdProductRecord,
+  AdminAdProductUpdateInput,
+  AdminAdSpaceUpdateInput,
   AuthUserRecord,
   AuthUserWithHash,
   BankSettingsRecord,
+  CreateAdOrderInput,
   DataStore,
   EntityId,
   PublicAdProductRecord,
+  SellableAdProductKey,
   ServerPackageTier,
   ServerSubmissionInput,
   SupportConversationMode,
@@ -36,15 +46,218 @@ import type {
 import { isSupabaseConfigured } from './supabase.ts';
 
 const FIXED_AD_DURATION_DAYS = 7;
-const WIDE_PACKAGE_SLOTS: AdPlacementSlotKey[] = ['desktop_left', 'desktop_right', 'desktop_top'];
-const POPUP_AD_SLOTS: AdPlacementSlotKey[] = ['desktop_popup'];
-const SLIDER_AD_SLOTS: AdPlacementSlotKey[] = [
-  'home_slider_1',
-  'home_slider_2',
-  'home_slider_3',
-  'home_slider_4',
-  'home_slider_5',
+const WIDE_BUNDLE_AREAS: AdAreaKey[] = ['top_banner', 'left_sidebar', 'right_sidebar'];
+const SELLABLE_PRODUCT_ORDER: SellableAdProductKey[] = [
+  'wide_package',
+  'popup_ad',
+  'slider_ad',
+  'in_list',
+  'above_footer',
 ];
+
+const SELLABLE_PRODUCT_DEFINITIONS: Record<
+  SellableAdProductKey,
+  {
+    productKey: SellableAdProductKey;
+    defaultName: string;
+    defaultDescription: string;
+    defaultPriceTl: number;
+    sortOrder: number;
+    areaKeys: AdAreaKey[];
+    slotKeys: AdPlacementSlotKey[];
+    dimensionsText: string;
+    supportedRatios: string;
+  }
+> = {
+  wide_package: {
+    productKey: 'wide_package',
+    defaultName: 'Yan + Üst Reklam Paketi',
+    defaultDescription:
+      'Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarını tek siparişte birleştiren tam sayfa kapsama paketi.',
+    defaultPriceTl: 4500,
+    sortOrder: 1,
+    areaKeys: ['top_banner', 'left_sidebar', 'right_sidebar'],
+    slotKeys: ['desktop_top', 'desktop_left', 'desktop_right', 'mobile_top', 'mobile_inline'],
+    dimensionsText: 'Üst: 1200×120 · Sol/Sağ: 160×600 (veya 250×600)',
+    supportedRatios: 'Üst: 10:1 / 8:1 · Yan: 1:3 / 2:5',
+  },
+  popup_ad: {
+    productKey: 'popup_ad',
+    defaultName: 'Giriş Popup Reklamı',
+    defaultDescription:
+      'Ziyaretçi siteye ilk girdiğinde açılan yüksek görünürlüklü tam odak karşılama popup reklamı.',
+    defaultPriceTl: 2200,
+    sortOrder: 2,
+    areaKeys: ['entry_popup'],
+    slotKeys: ['desktop_popup', 'mobile_popup'],
+    dimensionsText: '640×420 / 600×500 (Masaüstü & Mobil)',
+    supportedRatios: '16:10 · 4:3 · 1:1',
+  },
+  slider_ad: {
+    productKey: 'slider_ad',
+    defaultName: 'Orta Alan Reklamı',
+    defaultDescription:
+      'Ana sayfanın orta vitrin bölümünde ve döngüsel slider alanında yer alan geniş tanıtım afişi.',
+    defaultPriceTl: 1800,
+    sortOrder: 3,
+    areaKeys: ['center_area'],
+    slotKeys: [
+      'center_area',
+      'home_slider_1',
+      'home_slider_2',
+      'home_slider_3',
+      'home_slider_4',
+      'home_slider_5',
+    ],
+    dimensionsText: '1200×320 / 970×250 (Yatay Vitrin & Slider)',
+    supportedRatios: '16:5 · 4:1 · 3.75:1',
+  },
+  in_list: {
+    productKey: 'in_list',
+    defaultName: 'Liste İçi Reklam',
+    defaultDescription:
+      'Sunucu listelerinin arasında kart düzeniyle uyumlu şekilde konumlanan yüksek etkileşimli sponsorlu şerit.',
+    defaultPriceTl: 1400,
+    sortOrder: 4,
+    areaKeys: ['in_list'],
+    slotKeys: ['in_list'],
+    dimensionsText: '1120×160 (Sunucu Listesi Kartı)',
+    supportedRatios: '7:1 · 6:1 · 16:3',
+  },
+  above_footer: {
+    productKey: 'above_footer',
+    defaultName: 'Footer Üstü Reklamı',
+    defaultDescription:
+      'Sayfanın en alt kısmında footer bölümünün hemen üzerinde yer alan tam genişlikli kapanış bannerı.',
+    defaultPriceTl: 1300,
+    sortOrder: 5,
+    areaKeys: ['above_footer'],
+    slotKeys: ['above_footer'],
+    dimensionsText: '1200×160 / 970×150 (Alt Geniş Banner)',
+    supportedRatios: '8:1 · 6:1 · 16:3',
+  },
+};
+
+function resolveSellableProductKeyFromAny(raw: string): SellableAdProductKey | null {
+  const key = raw.trim();
+  if (key === 'wide_package' || key === 'popup_ad' || key === 'slider_ad' || key === 'in_list' || key === 'above_footer') {
+    return key;
+  }
+  if (key === 'entry_popup') return 'popup_ad';
+  if (key === 'center_area') return 'slider_ad';
+  return null;
+}
+
+function approveMediaAssetsForValuesSqlite(
+  assetIds: Array<number | null | undefined>,
+  imageUrls: Array<string | null | undefined>
+): void {
+  for (const rawId of assetIds) {
+    const id = toPositiveIntOrNull(rawId);
+    if (id) {
+      db.prepare("UPDATE ad_media_assets SET approval_status = 'approved' WHERE id = ?").run(id);
+    }
+  }
+  for (const rawUrl of imageUrls) {
+    const url = String(rawUrl || '').trim();
+    if (url.startsWith('/api/ads/media/')) {
+      const mediaKey = url.slice('/api/ads/media/'.length).split('?')[0];
+      if (isSafeStorageKey(mediaKey)) {
+        db.prepare("UPDATE ad_media_assets SET approval_status = 'approved' WHERE storage_key = ?").run(
+          mediaKey
+        );
+      }
+    }
+  }
+}
+
+const AD_AREA_DEFINITIONS: Record<
+  AdAreaKey,
+  {
+    areaKey: AdAreaKey;
+    canonicalSlot: AdPlacementSlotKey;
+    pairedSlots: AdPlacementSlotKey[];
+    defaultName: string;
+    displayOrder: number;
+  }
+> = {
+  top_banner: {
+    areaKey: 'top_banner',
+    canonicalSlot: 'desktop_top',
+    pairedSlots: ['desktop_top', 'mobile_top'],
+    defaultName: 'Üst Banner Reklamı',
+    displayOrder: 1,
+  },
+  left_sidebar: {
+    areaKey: 'left_sidebar',
+    canonicalSlot: 'desktop_left',
+    pairedSlots: ['desktop_left'],
+    defaultName: 'Sol Sidebar Reklamı',
+    displayOrder: 2,
+  },
+  right_sidebar: {
+    areaKey: 'right_sidebar',
+    canonicalSlot: 'desktop_right',
+    pairedSlots: ['desktop_right', 'mobile_inline'],
+    defaultName: 'Sağ Sidebar Reklamı',
+    displayOrder: 3,
+  },
+  entry_popup: {
+    areaKey: 'entry_popup',
+    canonicalSlot: 'desktop_popup',
+    pairedSlots: ['desktop_popup', 'mobile_popup'],
+    defaultName: 'Giriş Popup Reklamı',
+    displayOrder: 4,
+  },
+  center_area: {
+    areaKey: 'center_area',
+    canonicalSlot: 'center_area',
+    pairedSlots: [
+      'center_area',
+      'home_slider_1',
+      'home_slider_2',
+      'home_slider_3',
+      'home_slider_4',
+      'home_slider_5',
+    ],
+    defaultName: 'Orta Alan Reklamı',
+    displayOrder: 5,
+  },
+  in_list: {
+    areaKey: 'in_list',
+    canonicalSlot: 'in_list',
+    pairedSlots: ['in_list'],
+    defaultName: 'Liste İçi Reklam',
+    displayOrder: 6,
+  },
+  above_footer: {
+    areaKey: 'above_footer',
+    canonicalSlot: 'above_footer',
+    pairedSlots: ['above_footer'],
+    defaultName: 'Footer Üstü Reklamı',
+    displayOrder: 7,
+  },
+};
+
+const AD_AREA_ORDER: AdAreaKey[] = [
+  'top_banner',
+  'left_sidebar',
+  'right_sidebar',
+  'entry_popup',
+  'center_area',
+  'in_list',
+  'above_footer',
+];
+
+function slotKeyToAreaKey(slotKey: string): AdAreaKey {
+  if (slotKey === 'desktop_top' || slotKey === 'mobile_top') return 'top_banner';
+  if (slotKey === 'desktop_left') return 'left_sidebar';
+  if (slotKey === 'desktop_right' || slotKey === 'mobile_inline') return 'right_sidebar';
+  if (slotKey === 'desktop_popup' || slotKey === 'mobile_popup') return 'entry_popup';
+  if (slotKey === 'in_list') return 'in_list';
+  if (slotKey === 'above_footer') return 'above_footer';
+  return 'center_area';
+}
 
 function getIsoWeekKey(date: Date): string {
   return getIstanbulIsoWeekKey(date);
@@ -65,20 +278,38 @@ function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: 
   const placeRes = db
     .prepare(
       `UPDATE ad_placements
-       SET status = 'expired', is_active = 0, order_id = NULL, updated_at = ?
+       SET status = 'expired', is_active = 0, order_id = NULL, order_item_id = NULL, updated_at = ?
        WHERE (is_active = 1 OR status = 'active')
          AND ends_at IS NOT NULL
          AND datetime(ends_at) <= datetime(?)`
     )
     .run(nowIso, nowIso);
 
-  // Expire active 7-day ad_orders whose broadcast window ended
+  // Expire individual order items whose broadcast window ended
+  db.prepare(
+    `UPDATE ad_order_items
+     SET item_status = 'expired', updated_at = ?
+     WHERE item_status = 'active'
+       AND ends_at IS NOT NULL
+       AND datetime(ends_at) <= datetime(?)`
+  ).run(nowIso, nowIso);
+
+  // Expire active ad_orders whose broadcast window ended or all items expired
   db.prepare(
     `UPDATE ad_orders
      SET order_status = 'expired', updated_at = ?
      WHERE order_status = 'active'
-       AND ends_at IS NOT NULL
-       AND datetime(ends_at) <= datetime(?)`
+       AND (
+         (ends_at IS NOT NULL AND datetime(ends_at) <= datetime(?))
+         OR (
+           EXISTS (SELECT 1 FROM ad_order_items i WHERE i.order_id = ad_orders.id)
+           AND NOT EXISTS (
+             SELECT 1 FROM ad_order_items i
+             WHERE i.order_id = ad_orders.id
+               AND i.item_status IN ('active', 'paused', 'awaiting_approval', 'pending_payment')
+           )
+         )
+       )`
   ).run(nowIso, nowIso);
 
   // Expire unpaid reservation holds older than 24h
@@ -93,6 +324,13 @@ function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: 
        AND reservation_expires_at IS NOT NULL
        AND datetime(reservation_expires_at) <= datetime(?)`
   ).run(nowIso, nowIso);
+
+  db.prepare(
+    `UPDATE ad_order_items
+     SET item_status = 'expired', updated_at = ?
+     WHERE item_status IN ('pending_payment', 'awaiting_approval')
+       AND order_id IN (SELECT id FROM ad_orders WHERE order_status = 'expired')`
+  ).run(nowIso);
 
   // Release/expire slot reservations whose window elapsed or whose order is no longer reserving/active
   db.prepare(
@@ -127,87 +365,286 @@ function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: 
   };
 }
 
-function getSqliteOccupiedSlotKeys(): Set<string> {
-  expireEndedSqliteAds();
+function buildAdProductsSqlite(): AdminAdProductRecord[] {
+  const spaces = buildAdSpacesSqlite();
+  const spaceByArea = new Map(spaces.map((s) => [s.area_key, s]));
+  const productRows = db
+    .prepare('SELECT * FROM ad_products ORDER BY sort_order ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const byKey = new Map<string, Record<string, unknown>>();
+  for (const r of productRows) {
+    byKey.set(String(r.product_key), r);
+  }
   const nowIso = new Date().toISOString();
-  const occupied = new Set<string>();
 
-  const activePlacements = db
-    .prepare(
-      `SELECT slot_key FROM ad_placements
-       WHERE is_active = 1
-         AND status = 'active'
-         AND (ends_at IS NULL OR datetime(ends_at) > datetime(?))`
-    )
-    .all(nowIso) as Array<{ slot_key: string }>;
-  for (const row of activePlacements) {
-    occupied.add(String(row.slot_key));
-  }
+  return SELLABLE_PRODUCT_ORDER.map((productKey) => {
+    const def = SELLABLE_PRODUCT_DEFINITIONS[productKey];
+    const row = byKey.get(productKey);
+    const underlyingSpaces = def.areaKeys
+      .map((ak) => spaceByArea.get(ak))
+      .filter((s): s is AdSpaceRecord => Boolean(s));
 
-  const activeReservations = db
-    .prepare(
-      `SELECT slot_key FROM ad_slot_reservations
-       WHERE status IN ('reserved', 'active')
-         AND (expires_at IS NULL OR datetime(expires_at) > datetime(?))`
-    )
-    .all(nowIso) as Array<{ slot_key: string }>;
-  for (const row of activeReservations) {
-    occupied.add(String(row.slot_key));
-  }
+    const rowIsActive = row ? Boolean(row.is_active) : true;
+    const rowIsForSale = row && row.is_for_sale !== undefined ? Boolean(row.is_for_sale) : true;
+    const areasActive = underlyingSpaces.length > 0 && underlyingSpaces.every((s) => s.area_is_active);
+    const areasForSale = underlyingSpaces.length > 0 && underlyingSpaces.every((s) => s.is_for_sale);
+    const isActive = rowIsActive && areasActive;
+    const isForSale = rowIsForSale && areasForSale;
 
-  return occupied;
+    const maxConcurrent = Math.max(
+      1,
+      Number(row?.max_concurrent_ads ?? underlyingSpaces[0]?.max_concurrent_ads ?? 3)
+    );
+    const activeAdsCount =
+      underlyingSpaces.length > 0
+        ? Math.max(...underlyingSpaces.map((s) => s.active_ads_count))
+        : 0;
+    const reservedAdsCount =
+      underlyingSpaces.length > 0
+        ? Math.max(...underlyingSpaces.map((s) => s.reserved_ads_count))
+        : 0;
+
+    const isAvailable =
+      isActive &&
+      isForSale &&
+      underlyingSpaces.length > 0 &&
+      underlyingSpaces.every((s) => s.active_ads_count + s.reserved_ads_count < maxConcurrent);
+    const availabilityStatus: 'Müsait' | 'Dolu' | 'Pasif' =
+      !isActive || !isForSale ? 'Pasif' : isAvailable ? 'Müsait' : 'Dolu';
+
+    const totalImpressions = underlyingSpaces.reduce((acc, s) => acc + s.stats.impressions, 0);
+    const totalClicks = underlyingSpaces.reduce((acc, s) => acc + s.stats.clicks, 0);
+
+    const seenBundleOrderIds = new Set<number>();
+    const activeAds: AdSpaceActiveAdSummary[] = [];
+    for (const sp of underlyingSpaces) {
+      for (const ad of sp.active_ads) {
+        if (productKey === 'wide_package' && ad.source === 'order_item' && ad.order_id != null) {
+          if (seenBundleOrderIds.has(ad.order_id)) continue;
+          seenBundleOrderIds.add(ad.order_id);
+          activeAds.push({
+            ...ad,
+            title: `${ad.title || ad.server_name || 'Paket'} (Üst + Sol + Sağ)`,
+          });
+        } else {
+          activeAds.push({
+            ...ad,
+            title:
+              productKey === 'wide_package'
+                ? `[${sp.name}] ${ad.title || 'Yönetici Bannerı'}`
+                : ad.title,
+          });
+        }
+      }
+    }
+
+    const directPlacements = underlyingSpaces
+      .map((s) => s.direct_placement)
+      .filter((p): p is AdPlacementRecord => Boolean(p));
+
+    const areaDetails: AdProductAreaDetail[] = def.areaKeys.map((ak) => {
+      const sp = spaceByArea.get(ak);
+      const areaDef = AD_AREA_DEFINITIONS[ak];
+      return {
+        area_key: ak,
+        slot_key: sp?.slot_key || areaDef.canonicalSlot,
+        name: sp?.name || areaDef.defaultName,
+        description: sp?.description || '',
+        dimensions_text: sp?.dimensions_text || '',
+        supported_ratios: sp?.supported_ratios || '',
+      };
+    });
+
+    const parsedAreas = parseJsonSafe<AdAreaKey[]>(row?.area_keys, def.areaKeys);
+    const parsedSlots = parseJsonSafe<AdPlacementSlotKey[]>(row?.slot_keys, def.slotKeys);
+
+    return {
+      id: Number(row?.id || def.sortOrder),
+      product_key: productKey,
+      name: String(row?.name || def.defaultName),
+      description: String(row?.description || def.defaultDescription),
+      price_tl: Number(row?.price_tl ?? def.defaultPriceTl),
+      duration_days: FIXED_AD_DURATION_DAYS,
+      is_active: isActive,
+      is_for_sale: isForSale,
+      max_concurrent_ads: maxConcurrent,
+      active_ads_count: activeAdsCount,
+      reserved_ads_count: reservedAdsCount,
+      is_available: isAvailable,
+      availability_status: availabilityStatus,
+      area_keys: parsedAreas.length > 0 ? parsedAreas : def.areaKeys,
+      slot_keys: parsedSlots.length > 0 ? parsedSlots : def.slotKeys,
+      dimensions_text: String(row?.dimensions_text || def.dimensionsText),
+      supported_ratios: String(row?.supported_ratios || def.supportedRatios),
+      sort_order: Number(row?.sort_order ?? def.sortOrder),
+      area_details: areaDetails,
+      updated_at: String(row?.updated_at || nowIso),
+      stats: {
+        impressions: totalImpressions,
+        clicks: totalClicks,
+        ctr:
+          totalImpressions > 0
+            ? Number(((totalClicks / totalImpressions) * 100).toFixed(2))
+            : 0,
+      },
+      active_ads: activeAds,
+      direct_placement: directPlacements[0] || null,
+      direct_placements: directPlacements,
+    };
+  });
 }
 
-function computeProductAvailability(productKey: AdProductKey, occupied: Set<string>): boolean {
-  if (productKey === 'wide_package') {
-    return WIDE_PACKAGE_SLOTS.every((slot) => !occupied.has(slot));
-  }
-  if (productKey === 'popup_ad') {
-    return POPUP_AD_SLOTS.every((slot) => !occupied.has(slot));
-  }
-  return SLIDER_AD_SLOTS.some((slot) => !occupied.has(slot));
-}
-
-function formatAdProductPublicSqlite(
-  row: Record<string, unknown>,
-  occupied: Set<string>
-): PublicAdProductRecord {
-  const productKey = String(row.product_key) as AdProductKey;
-  const isActive = Boolean(row.is_active);
-  const isAvailable = isActive && computeProductAvailability(productKey, occupied);
+function toPublicAdProduct(p: AdminAdProductRecord): PublicAdProductRecord {
   return {
-    id: Number(row.id),
-    product_key: productKey,
-    name: String(row.name || ''),
-    description: String(row.description || ''),
-    price_tl: Number(row.price_tl || 0),
+    id: p.id,
+    product_key: p.product_key,
+    name: p.name,
+    description: p.description,
+    price_tl: p.price_tl,
     duration_days: FIXED_AD_DURATION_DAYS,
-    is_active: isActive,
-    is_available: isAvailable,
-    availability_status: isAvailable ? 'Müsait' : 'Müsait Değil',
-    sort_order: Number(row.sort_order || 0),
+    is_active: p.is_active,
+    is_for_sale: p.is_for_sale,
+    max_concurrent_ads: p.max_concurrent_ads,
+    active_ads_count: p.active_ads_count,
+    reserved_ads_count: p.reserved_ads_count,
+    is_available: p.is_available,
+    availability_status: p.availability_status,
+    area_keys: p.area_keys,
+    slot_keys: p.slot_keys,
+    dimensions_text: p.dimensions_text,
+    supported_ratios: p.supported_ratios,
+    sort_order: p.sort_order,
+    area_details: p.area_details,
   };
 }
 
-function formatAdProductAdminSqlite(
+function computeActiveDurationDays(startsAt: string | null, endsAt: string | null): number {
+  if (!startsAt) return 0;
+  const startMs = parseTimestampUtcMs(startsAt);
+  if (startMs === null) return 0;
+  const endMs = endsAt ? parseTimestampUtcMs(endsAt) : Date.now();
+  const effectiveEnd = Math.min(Date.now(), endMs ?? Date.now());
+  if (effectiveEnd <= startMs) return 0;
+  return Math.max(1, Math.round((effectiveEnd - startMs) / 86400000));
+}
+
+function fetchOrderItemsWithStatsSqlite(orderIds: number[]): Map<number, AdOrderItemRecord[]> {
+  const result = new Map<number, AdOrderItemRecord[]>();
+  if (orderIds.length === 0) return result;
+  const placeholders = orderIds.map(() => '?').join(',');
+  const itemRows = db
+    .prepare(
+      `SELECT * FROM ad_order_items WHERE order_id IN (${placeholders}) ORDER BY id ASC`
+    )
+    .all(...orderIds) as Array<Record<string, unknown>>;
+
+  const itemIds = itemRows.map((r) => Number(r.id));
+  const statMap = new Map<number, { impressions: number; clicks: number }>();
+  if (itemIds.length > 0) {
+    const itemPh = itemIds.map(() => '?').join(',');
+    const statRows = db
+      .prepare(
+        `SELECT order_item_id,
+                SUM(CASE WHEN event_type = 'impression' THEN 1 ELSE 0 END) as imps,
+                SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) as clicks
+         FROM advertisement_events
+         WHERE order_item_id IN (${itemPh})
+         GROUP BY order_item_id`
+      )
+      .all(...itemIds) as Array<{ order_item_id: number; imps: number; clicks: number }>;
+    for (const s of statRows) {
+      statMap.set(Number(s.order_item_id), {
+        impressions: Number(s.imps || 0),
+        clicks: Number(s.clicks || 0),
+      });
+    }
+  }
+
+  for (const r of itemRows) {
+    const iid = Number(r.id);
+    const oid = Number(r.order_id);
+    const st = statMap.get(iid) || { impressions: 0, clicks: 0 };
+    const imps = st.impressions;
+    const clicks = st.clicks;
+    const startsAt = r.starts_at ? String(r.starts_at) : null;
+    const endsAt = r.ends_at ? String(r.ends_at) : null;
+    const item: AdOrderItemRecord = {
+      id: iid,
+      order_id: oid,
+      area_key: String(r.area_key) as AdAreaKey,
+      slot_key: String(r.slot_key) as AdPlacementSlotKey,
+      area_name_snapshot: String(r.area_name_snapshot || ''),
+      duration_type: (r.duration_type === 'daily' || r.duration_type === 'monthly'
+        ? r.duration_type
+        : 'weekly') as AdDurationType,
+      duration_days: Math.max(1, Number(r.duration_days || 7)),
+      unit_price_tl: Number(r.unit_price_tl || 0),
+      ad_title: String(r.ad_title || ''),
+      ad_description: String(r.ad_description || ''),
+      image_url: String(r.image_url || ''),
+      image_asset_id: r.image_asset_id != null ? Number(r.image_asset_id) : null,
+      target_url: String(r.target_url || ''),
+      approval_status: String(r.approval_status || 'pending') as AdItemApprovalStatus,
+      item_status: String(r.item_status || 'pending_payment') as AdOrderStatus,
+      starts_at: startsAt,
+      ends_at: endsAt,
+      impressions_served: Number(r.impressions_served || 0),
+      last_served_at: r.last_served_at ? String(r.last_served_at) : null,
+      impressions: imps,
+      clicks,
+      ctr: imps > 0 ? Number(((clicks / imps) * 100).toFixed(2)) : 0,
+      active_days: computeActiveDurationDays(startsAt, endsAt),
+      created_at: String(r.created_at || ''),
+      updated_at: String(r.updated_at || ''),
+    };
+    const arr = result.get(oid) || [];
+    arr.push(item);
+    result.set(oid, arr);
+  }
+  return result;
+}
+
+function fetchOrderDirectStatsMapSqlite(orderIds: number[]): Map<number, { impressions: number; clicks: number }> {
+  const map = new Map<number, { impressions: number; clicks: number }>();
+  if (orderIds.length === 0) return map;
+  const ph = orderIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT order_id,
+              SUM(CASE WHEN event_type = 'impression' THEN 1 ELSE 0 END) as imps,
+              SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) as clicks
+       FROM advertisement_events
+       WHERE order_id IN (${ph})
+       GROUP BY order_id`
+    )
+    .all(...orderIds) as Array<{ order_id: number; imps: number; clicks: number }>;
+  for (const r of rows) {
+    map.set(Number(r.order_id), {
+      impressions: Number(r.imps || 0),
+      clicks: Number(r.clicks || 0),
+    });
+  }
+  return map;
+}
+
+function formatUserAdOrderSqlite(
   row: Record<string, unknown>,
-  occupied: Set<string>
-): AdminAdProductRecord {
-  const pub = formatAdProductPublicSqlite(row, occupied);
+  items: AdOrderItemRecord[] = [],
+  orderStats?: { impressions: number; clicks: number }
+): UserAdOrderRecord {
+  const oid = Number(row.id);
+  const itemImps = items.reduce((acc, it) => acc + it.impressions, 0);
+  const itemClicks = items.reduce((acc, it) => acc + it.clicks, 0);
+  const imps = Math.max(itemImps, orderStats?.impressions ?? 0);
+  const clicks = Math.max(itemClicks, orderStats?.clicks ?? 0);
+  const startsAt = row.starts_at ? String(row.starts_at) : null;
+  const endsAt = row.ends_at ? String(row.ends_at) : null;
   return {
-    ...pub,
-    slot_keys: parseJsonSafe<AdPlacementSlotKey[]>(row.slot_keys, []),
-    updated_at: String(row.updated_at || ''),
-  };
-}
-
-function formatUserAdOrderSqlite(row: Record<string, unknown>): UserAdOrderRecord {
-  return {
-    id: Number(row.id),
+    id: oid,
     order_code: String(row.order_code || ''),
     user_id: Number(row.user_id),
-    product_id: Number(row.product_id),
-    product_key: String(row.product_key) as AdProductKey,
+    product_id: row.product_id != null ? Number(row.product_id) : null,
+    product_key: String(row.product_key || 'multi_space'),
     product_name_snapshot: String(row.product_name_snapshot || ''),
     server_name: String(row.server_name || ''),
     contact_name: String(row.contact_name || ''),
@@ -218,24 +655,33 @@ function formatUserAdOrderSqlite(row: Record<string, unknown>): UserAdOrderRecor
     image_asset_id: row.image_asset_id != null ? Number(row.image_asset_id) : null,
     target_url: String(row.target_url || ''),
     price_tl: Number(row.price_tl || 0),
-    duration_days: FIXED_AD_DURATION_DAYS,
+    duration_days: Math.max(1, Number(row.duration_days || 7)),
     payment_method: row.payment_method === 'eft' ? 'eft' : 'bank_transfer',
     sender_name: String(row.sender_name || ''),
     payment_status: String(row.payment_status || 'pending') as AdOrderPaymentStatus,
     order_status: String(row.order_status || 'pending_payment') as AdOrderStatus,
     reservation_expires_at: row.reservation_expires_at ? String(row.reservation_expires_at) : null,
-    starts_at: row.starts_at ? String(row.starts_at) : null,
-    ends_at: row.ends_at ? String(row.ends_at) : null,
+    starts_at: startsAt,
+    ends_at: endsAt,
     admin_note: row.admin_note ? String(row.admin_note) : null,
     rejection_reason: row.rejection_reason ? String(row.rejection_reason) : null,
+    impressions: imps,
+    clicks,
+    ctr: imps > 0 ? Number(((clicks / imps) * 100).toFixed(2)) : 0,
+    active_days: computeActiveDurationDays(startsAt, endsAt),
+    items,
     created_at: String(row.created_at || ''),
     updated_at: String(row.updated_at || ''),
   };
 }
 
-function formatAdminAdOrderSqlite(row: Record<string, unknown>): AdminAdOrderRecord {
+function formatAdminAdOrderSqlite(
+  row: Record<string, unknown>,
+  items: AdOrderItemRecord[] = [],
+  orderStats?: { impressions: number; clicks: number }
+): AdminAdOrderRecord {
   return {
-    ...formatUserAdOrderSqlite(row),
+    ...formatUserAdOrderSqlite(row, items, orderStats),
     allocated_slots: parseJsonSafe<AdPlacementSlotKey[]>(row.allocated_slots, []),
     payment_verified_by: row.payment_verified_by != null ? Number(row.payment_verified_by) : null,
     payment_verified_at: row.payment_verified_at ? String(row.payment_verified_at) : null,
@@ -253,14 +699,23 @@ function formatPlacementRowSqlite(row: Record<string, unknown>): AdPlacementReco
       : row.res_order_id != null
         ? Number(row.res_order_id)
         : null;
+  const slotKey = String(row.slot_key) as AdPlacementSlotKey;
   return {
     id: Number(row.id),
-    slot_key: String(row.slot_key) as AdPlacementSlotKey,
+    slot_key: slotKey,
+    area_key: row.area_key ? (String(row.area_key) as AdAreaKey) : slotKeyToAreaKey(slotKey),
     name: String(row.name),
     device_type: row.device_type === 'mobile' ? 'mobile' : 'desktop',
     is_active: Boolean(row.is_active),
+    area_is_active: row.area_is_active !== undefined ? Boolean(row.area_is_active) : true,
+    is_for_sale: row.is_for_sale !== undefined ? Boolean(row.is_for_sale) : true,
+    daily_price_tl: row.daily_price_tl != null ? Number(row.daily_price_tl) : undefined,
+    weekly_price_tl: row.weekly_price_tl != null ? Number(row.weekly_price_tl) : undefined,
+    monthly_price_tl: row.monthly_price_tl != null ? Number(row.monthly_price_tl) : undefined,
+    max_concurrent_ads: row.max_concurrent_ads != null ? Number(row.max_concurrent_ads) : undefined,
     campaign_id: row.campaign_id != null ? Number(row.campaign_id) : null,
     order_id: effectiveOrderId,
+    order_item_id: row.order_item_id != null ? Number(row.order_item_id) : null,
     title: String(row.title || ''),
     subtitle: String(row.subtitle || ''),
     image_url: String(row.image_url || ''),
@@ -291,6 +746,209 @@ function formatPlacementRowSqlite(row: Record<string, unknown>): AdPlacementReco
         : undefined,
     reservation_expires_at: row.reservation_expires_at ? String(row.reservation_expires_at) : null,
   };
+}
+
+function buildAdSpacesSqlite(): AdSpaceRecord[] {
+  expireEndedSqliteAds();
+  const nowIso = new Date().toISOString();
+
+  const canonicalSlots = AD_AREA_ORDER.map((k) => AD_AREA_DEFINITIONS[k].canonicalSlot);
+  const ph = canonicalSlots.map(() => '?').join(',');
+  const placementRows = db
+    .prepare(`SELECT * FROM ad_placements WHERE slot_key IN (${ph})`)
+    .all(...canonicalSlots) as Array<Record<string, unknown>>;
+  const bySlot = new Map<string, Record<string, unknown>>();
+  for (const r of placementRows) {
+    bySlot.set(String(r.slot_key), r);
+  }
+
+  // Also grab all active direct placements (including home_slider_1..5)
+  const allPlacements = db.prepare('SELECT * FROM ad_placements').all() as Array<Record<string, unknown>>;
+
+  // Order items active or reserving
+  const itemRows = db
+    .prepare(
+      `SELECT i.*, o.order_code, o.server_name, o.order_status, o.payment_status, o.reservation_expires_at
+       FROM ad_order_items i
+       JOIN ad_orders o ON o.id = i.order_id
+       WHERE i.item_status IN ('pending_payment', 'awaiting_approval', 'active', 'paused')
+       ORDER BY i.id ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  // Event stats grouped by area_key, order_item_id, and placement_slot
+  const areaStatRows = db
+    .prepare(
+      `SELECT area_key, placement_slot, order_item_id,
+              SUM(CASE WHEN event_type = 'impression' THEN 1 ELSE 0 END) as imps,
+              SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) as clicks
+       FROM advertisement_events
+       GROUP BY area_key, placement_slot, order_item_id`
+    )
+    .all() as Array<{
+    area_key: string | null;
+    placement_slot: string | null;
+    order_item_id: number | null;
+    imps: number;
+    clicks: number;
+  }>;
+
+  const statsByArea = new Map<AdAreaKey, { impressions: number; clicks: number }>();
+  const statsByItemId = new Map<number, { impressions: number; clicks: number }>();
+  const statsBySlot = new Map<string, { impressions: number; clicks: number }>();
+
+  for (const s of areaStatRows) {
+    const imps = Number(s.imps || 0);
+    const clicks = Number(s.clicks || 0);
+    const areaKey: AdAreaKey =
+      s.area_key && s.area_key in AD_AREA_DEFINITIONS
+        ? (s.area_key as AdAreaKey)
+        : slotKeyToAreaKey(String(s.placement_slot || ''));
+
+    const curArea = statsByArea.get(areaKey) || { impressions: 0, clicks: 0 };
+    curArea.impressions += imps;
+    curArea.clicks += clicks;
+    statsByArea.set(areaKey, curArea);
+
+    if (s.order_item_id != null) {
+      const iid = Number(s.order_item_id);
+      const curIt = statsByItemId.get(iid) || { impressions: 0, clicks: 0 };
+      curIt.impressions += imps;
+      curIt.clicks += clicks;
+      statsByItemId.set(iid, curIt);
+    } else if (s.placement_slot) {
+      const sk = String(s.placement_slot);
+      const curSl = statsBySlot.get(sk) || { impressions: 0, clicks: 0 };
+      curSl.impressions += imps;
+      curSl.clicks += clicks;
+      statsBySlot.set(sk, curSl);
+    }
+  }
+
+  return AD_AREA_ORDER.map((areaKey) => {
+    const def = AD_AREA_DEFINITIONS[areaKey];
+    const row = bySlot.get(def.canonicalSlot) || {};
+    const areaIsActive = row.area_is_active !== undefined ? Boolean(row.area_is_active) : true;
+    const isForSale = row.is_for_sale !== undefined ? Boolean(row.is_for_sale) : true;
+    const maxConcurrent = Math.max(1, Number(row.max_concurrent_ads || 3));
+
+    const areaItems = itemRows.filter((i) => String(i.area_key) === areaKey);
+    const activeItems = areaItems.filter((i) => {
+      if (String(i.item_status) !== 'active' || String(i.approval_status) !== 'approved') return false;
+      if (String(i.order_status) !== 'active' || String(i.payment_status) !== 'paid') return false;
+      const endsMs = i.ends_at ? parseTimestampUtcMs(String(i.ends_at)) : null;
+      return endsMs === null || endsMs > Date.now();
+    });
+
+    const reservedItems = areaItems.filter((i) => {
+      if (i.item_status !== 'pending_payment' && i.item_status !== 'awaiting_approval') return false;
+      const expMs = i.reservation_expires_at
+        ? parseTimestampUtcMs(String(i.reservation_expires_at))
+        : null;
+      return expMs === null || expMs > Date.now();
+    });
+
+    const activeDirectSlots = allPlacements.filter((p) => {
+      if (!def.pairedSlots.includes(String(p.slot_key) as AdPlacementSlotKey)) return false;
+      if (!Boolean(p.is_active) || String(p.status) !== 'active') return false;
+      if (p.order_id != null) return false; // order items already counted above
+      if (!String(p.image_url || '').trim()) return false;
+      const endsMs = p.ends_at ? parseTimestampUtcMs(String(p.ends_at)) : null;
+      return endsMs === null || endsMs > Date.now();
+    });
+
+    const uniqueDirectSlots =
+      areaKey === 'center_area'
+        ? activeDirectSlots
+        : (() => {
+            const canonical = activeDirectSlots.filter((p) => String(p.slot_key) === def.canonicalSlot);
+            if (canonical.length > 0) return canonical;
+            return activeDirectSlots.length > 0 ? [activeDirectSlots[0]] : [];
+          })();
+
+    const activeAdsCount = activeItems.length + uniqueDirectSlots.length;
+    const reservedAdsCount = reservedItems.length;
+    const isAvailable = areaIsActive && isForSale && activeAdsCount + reservedAdsCount < maxConcurrent;
+    const availabilityStatus: 'Müsait' | 'Dolu' | 'Pasif' =
+      !areaIsActive || !isForSale ? 'Pasif' : isAvailable ? 'Müsait' : 'Dolu';
+
+    const activeAds: AdSpaceActiveAdSummary[] = [
+      ...activeItems.map((i) => {
+        const iid = Number(i.id);
+        const st = statsByItemId.get(iid) || { impressions: 0, clicks: 0 };
+        const startsMs = i.starts_at ? parseTimestampUtcMs(String(i.starts_at)) : null;
+        const statusLabel =
+          startsMs !== null && startsMs > Date.now() ? 'Planlandı (Başlangıç Bekliyor)' : 'Yayında';
+        return {
+          source: 'order_item' as const,
+          id: iid,
+          order_id: Number(i.order_id),
+          order_code: String(i.order_code || ''),
+          server_name: String(i.server_name || ''),
+          title: String(i.ad_title || ''),
+          image_url: String(i.image_url || ''),
+          target_url: String(i.target_url || ''),
+          starts_at: i.starts_at ? String(i.starts_at) : null,
+          ends_at: i.ends_at ? String(i.ends_at) : null,
+          status: statusLabel,
+          impressions: st.impressions,
+          clicks: st.clicks,
+          ctr: st.impressions > 0 ? Number(((st.clicks / st.impressions) * 100).toFixed(2)) : 0,
+        };
+      }),
+      ...uniqueDirectSlots.map((p) => {
+        const sk = String(p.slot_key);
+        const st = statsBySlot.get(sk) || { impressions: 0, clicks: 0 };
+        return {
+          source: 'direct' as const,
+          id: Number(p.id),
+          title: String(p.title || p.name || ''),
+          image_url: String(p.image_url || ''),
+          target_url: String(p.target_url || ''),
+          starts_at: p.starts_at ? String(p.starts_at) : null,
+          ends_at: p.ends_at ? String(p.ends_at) : null,
+          status: 'Yönetici Bannerı',
+          impressions: st.impressions,
+          clicks: st.clicks,
+          ctr: st.impressions > 0 ? Number(((st.clicks / st.impressions) * 100).toFixed(2)) : 0,
+        };
+      }),
+    ];
+
+    const areaStats = statsByArea.get(areaKey) || { impressions: 0, clicks: 0 };
+
+    return {
+      id: Number(row.id || def.displayOrder),
+      area_key: areaKey,
+      slot_key: def.canonicalSlot,
+      name: String(row.name || def.defaultName),
+      description: String(row.description || ''),
+      dimensions_text: String(row.dimensions_text || ''),
+      supported_ratios: String(row.supported_ratios || ''),
+      daily_price_tl: Number(row.daily_price_tl || 250),
+      weekly_price_tl: Number(row.weekly_price_tl || 1200),
+      monthly_price_tl: Number(row.monthly_price_tl || 4000),
+      area_is_active: areaIsActive,
+      is_for_sale: isForSale,
+      max_concurrent_ads: maxConcurrent,
+      active_ads_count: activeAdsCount,
+      reserved_ads_count: reservedAdsCount,
+      is_available: isAvailable,
+      availability_status: availabilityStatus,
+      display_order: Number(row.display_order || def.displayOrder),
+      updated_at: String(row.updated_at || nowIso),
+      direct_placement: row.id ? formatPlacementRowSqlite(row) : null,
+      stats: {
+        impressions: areaStats.impressions,
+        clicks: areaStats.clicks,
+        ctr:
+          areaStats.impressions > 0
+            ? Number(((areaStats.clicks / areaStats.impressions) * 100).toFixed(2))
+            : 0,
+      },
+      active_ads: activeAds,
+    };
+  });
 }
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
@@ -923,15 +1581,74 @@ export function createSqliteStore(): DataStore {
       return true;
     },
 
-    async recordAdEvent({ campaign_id, event_type, visitor_hash, device_type, placement_slot }) {
-      const campId = Number(campaign_id);
-      if (!Number.isInteger(campId) || campId <= 0) return false;
-      const exists = db.prepare('SELECT id FROM advertising_campaigns WHERE id = ?').get(campId);
-      if (!exists) return false;
+    async recordAdEvent({
+      campaign_id,
+      order_id,
+      order_item_id,
+      area_key,
+      event_type,
+      visitor_hash,
+      device_type,
+      placement_slot,
+    }) {
       const safeDevice = device_type === 'mobile' ? 'mobile' : 'desktop';
+      const itemIdNum = toPositiveIntOrNull(order_item_id);
+      const orderIdNum = toPositiveIntOrNull(order_id);
+      const campIdNum = toPositiveIntOrNull(campaign_id);
+
+      let resolvedOrderId = orderIdNum;
+      let resolvedAreaKey: string | null = area_key ? String(area_key) : null;
+      let resolvedSlot = placement_slot ?? null;
+
+      if (itemIdNum) {
+        const item = db
+          .prepare('SELECT id, order_id, area_key, slot_key FROM ad_order_items WHERE id = ?')
+          .get(itemIdNum) as
+          | { id: number; order_id: number; area_key: string; slot_key: string }
+          | undefined;
+        if (!item) return false;
+        resolvedOrderId = Number(item.order_id);
+        if (!resolvedAreaKey) resolvedAreaKey = String(item.area_key);
+        if (!resolvedSlot) resolvedSlot = String(item.slot_key);
+        if (event_type === 'impression') {
+          db.prepare(
+            "UPDATE ad_order_items SET impressions_served = impressions_served + 1, last_served_at = datetime('now') WHERE id = ?"
+          ).run(itemIdNum);
+        }
+      } else if (resolvedOrderId) {
+        const ord = db.prepare('SELECT id FROM ad_orders WHERE id = ?').get(resolvedOrderId);
+        if (!ord) return false;
+        if (!resolvedAreaKey && resolvedSlot) {
+          resolvedAreaKey = slotKeyToAreaKey(resolvedSlot);
+        }
+      } else if (campIdNum) {
+        const exists = db.prepare('SELECT id FROM advertising_campaigns WHERE id = ?').get(campIdNum);
+        if (!exists) return false;
+        if (!resolvedAreaKey && resolvedSlot) {
+          resolvedAreaKey = slotKeyToAreaKey(resolvedSlot);
+        }
+      } else if (resolvedSlot || resolvedAreaKey) {
+        if (!resolvedAreaKey && resolvedSlot) {
+          resolvedAreaKey = slotKeyToAreaKey(resolvedSlot);
+        }
+      } else {
+        return false;
+      }
+
       db.prepare(
-        'INSERT INTO advertisement_events (campaign_id, event_type, visitor_hash, device_type, placement_slot) VALUES (?, ?, ?, ?, ?)'
-      ).run(campId, event_type, visitor_hash, safeDevice, placement_slot ?? null);
+        `INSERT INTO advertisement_events (
+           campaign_id, order_id, order_item_id, area_key, event_type, visitor_hash, device_type, placement_slot
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        campIdNum,
+        resolvedOrderId,
+        itemIdNum,
+        resolvedAreaKey,
+        event_type,
+        visitor_hash,
+        safeDevice,
+        resolvedSlot
+      );
       return true;
     },
 
@@ -1414,18 +2131,39 @@ export function createSqliteStore(): DataStore {
     async listPublicPlacements(deviceType = 'all') {
       expireEndedSqliteAds();
       const nowIso = new Date().toISOString();
+
+      // Determine which areas are active
+      const canonicalRows = db
+        .prepare(
+          `SELECT slot_key, area_key, area_is_active
+           FROM ad_placements
+           WHERE slot_key IN ('desktop_top','desktop_left','desktop_right','desktop_popup','center_area','in_list','above_footer')`
+        )
+        .all() as Array<{ slot_key: string; area_key: string | null; area_is_active: number }>;
+      const activeAreaSet = new Set<AdAreaKey>();
+      for (const r of canonicalRows) {
+        const ak = r.area_key ? (String(r.area_key) as AdAreaKey) : slotKeyToAreaKey(String(r.slot_key));
+        if (Boolean(r.area_is_active)) activeAreaSet.add(ak);
+      }
+
+      // 1. Direct admin placements (excluding order-mirrored rows so ad_order_items drives fair rotation)
       const where: string[] = [
         'p.is_active = 1',
         "p.status = 'active'",
+        'p.area_is_active = 1',
+        'p.order_id IS NULL',
         '(p.starts_at IS NULL OR datetime(p.starts_at) <= datetime(?))',
         '(p.ends_at IS NULL OR datetime(p.ends_at) > datetime(?))',
       ];
       const params: Array<string> = [nowIso, nowIso];
-      if (deviceType === 'desktop' || deviceType === 'mobile') {
-        where.push('p.device_type = ?');
-        params.push(deviceType);
+      if (deviceType === 'desktop') {
+        where.push("p.device_type = 'desktop'");
+      } else if (deviceType === 'mobile') {
+        where.push(
+          "(p.device_type = 'mobile' OR p.slot_key IN ('center_area','in_list','above_footer','home_slider_1','home_slider_2','home_slider_3','home_slider_4','home_slider_5'))"
+        );
       }
-      const rows = db
+      const directRows = db
         .prepare(`
           SELECT p.*,
                  c.server_name as campaign_server_name,
@@ -1439,21 +2177,77 @@ export function createSqliteStore(): DataStore {
           FROM ad_placements p
           LEFT JOIN advertising_campaigns c ON c.id = p.campaign_id
           WHERE ${where.join(' AND ')}
-          ORDER BY p.id ASC
+          ORDER BY p.display_order ASC, p.id ASC
         `)
         .all(...params) as Array<Record<string, unknown>>;
 
-      return rows
+      const directPlacements = directRows
         .filter((r) => {
+          const ak = r.area_key ? (String(r.area_key) as AdAreaKey) : slotKeyToAreaKey(String(r.slot_key));
+          if (!activeAreaSet.has(ak)) return false;
           if (r.campaign_id != null) {
             if (r.campaign_status !== 'active') return false;
             if (r.campaign_image_approval_status && r.campaign_image_approval_status !== 'approved') {
               return false;
             }
           }
-          return true;
+          const hasImage = Boolean(String(r.image_url || r.campaign_image || '').trim());
+          const hasTitle = Boolean(String(r.title || r.campaign_title || r.campaign_server_name || '').trim());
+          return hasImage || hasTitle;
         })
         .map((r) => formatPlacementRowSqlite(r));
+
+      // 2. Approved, paid, within-schedule ad_order_items sorted by fair rotation (impressions_served ASC, last_served_at ASC)
+      const activeItemRows = db
+        .prepare(`
+          SELECT i.*, o.server_name, o.order_code, o.ad_title as order_ad_title, o.ad_description as order_ad_description, o.image_url as order_image_url, o.target_url as order_target_url
+          FROM ad_order_items i
+          JOIN ad_orders o ON o.id = i.order_id
+          WHERE i.approval_status = 'approved'
+            AND i.item_status = 'active'
+            AND o.order_status = 'active'
+            AND o.payment_status = 'paid'
+            AND (i.starts_at IS NULL OR datetime(i.starts_at) <= datetime(?))
+            AND (i.ends_at IS NULL OR datetime(i.ends_at) > datetime(?))
+          ORDER BY i.impressions_served ASC, COALESCE(i.last_served_at, '') ASC, i.id ASC
+        `)
+        .all(nowIso, nowIso) as Array<Record<string, unknown>>;
+
+      const orderItemPlacements: AdPlacementRecord[] = [];
+      for (const item of activeItemRows) {
+        const ak = String(item.area_key) as AdAreaKey;
+        if (!activeAreaSet.has(ak)) continue;
+        const effectiveImg = String(item.image_url || item.order_image_url || '').trim();
+        const effectiveTitle = String(item.ad_title || item.order_ad_title || item.server_name || '').trim();
+        if (!effectiveImg && !effectiveTitle) continue;
+        const slotKey = String(item.slot_key) as AdPlacementSlotKey;
+        orderItemPlacements.push({
+          id: Number(item.id) + 100000,
+          slot_key: slotKey,
+          area_key: ak,
+          name: String(item.area_name_snapshot || AD_AREA_DEFINITIONS[ak]?.defaultName || slotKey),
+          device_type: deviceType === 'mobile' ? 'mobile' : 'desktop',
+          is_active: true,
+          area_is_active: true,
+          campaign_id: null,
+          order_id: Number(item.order_id),
+          order_item_id: Number(item.id),
+          title: effectiveTitle,
+          subtitle: String(item.ad_description || item.order_ad_description || ''),
+          image_url: effectiveImg,
+          target_url: String(item.target_url || item.order_target_url || ''),
+          starts_at: item.starts_at ? String(item.starts_at) : null,
+          ends_at: item.ends_at ? String(item.ends_at) : null,
+          popup_cooldown_hours: 12,
+          status: 'active',
+          updated_at: String(item.updated_at || nowIso),
+          order_code: item.order_code ? String(item.order_code) : undefined,
+          order_server_name: item.server_name ? String(item.server_name) : undefined,
+        });
+      }
+
+      // Order items first (rotated fairly), then direct placements
+      return [...orderItemPlacements, ...directPlacements];
     },
 
     async listAdminPlacements() {
@@ -1481,7 +2275,7 @@ export function createSqliteStore(): DataStore {
             ON res.slot_key = p.slot_key AND res.status IN ('reserved', 'active')
           LEFT JOIN ad_orders o ON o.id = COALESCE(p.order_id, res.order_id)
           LEFT JOIN users u ON u.id = o.user_id
-          ORDER BY p.id ASC
+          ORDER BY p.display_order ASC, p.id ASC
         `)
         .all() as Array<Record<string, unknown>>;
       return rows.map((r) => formatPlacementRowSqlite(r));
@@ -1510,6 +2304,22 @@ export function createSqliteStore(): DataStore {
             : input.status === 'inactive' || input.status === 'expired'
               ? 0
               : Number(existing.is_active);
+      const areaIsActive =
+        input.area_is_active !== undefined
+          ? input.area_is_active
+            ? 1
+            : 0
+          : existing.area_is_active !== undefined
+            ? Number(existing.area_is_active)
+            : 1;
+      const isForSale =
+        input.is_for_sale !== undefined
+          ? input.is_for_sale
+            ? 1
+            : 0
+          : existing.is_for_sale !== undefined
+            ? Number(existing.is_for_sale)
+            : 1;
       const status: 'active' | 'inactive' | 'expired' = isActive
         ? 'active'
         : input.status === 'expired' ||
@@ -1561,11 +2371,14 @@ export function createSqliteStore(): DataStore {
 
       db.prepare(`
         UPDATE ad_placements
-        SET is_active = ?, campaign_id = ?, order_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+        SET is_active = ?, area_is_active = ?, is_for_sale = ?, campaign_id = ?, order_id = ?,
+            title = ?, subtitle = ?, image_url = ?, target_url = ?,
             starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, device_type = ?, updated_at = ?
         WHERE id = ?
       `).run(
         isActive,
+        areaIsActive,
+        isForSale,
         campaignId,
         orderId,
         title,
@@ -1606,11 +2419,14 @@ export function createSqliteStore(): DataStore {
       if (pairedMobileSlot) {
         db.prepare(`
           UPDATE ad_placements
-          SET is_active = ?, campaign_id = ?, order_id = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+          SET is_active = ?, area_is_active = ?, is_for_sale = ?, campaign_id = ?, order_id = ?,
+              title = ?, subtitle = ?, image_url = ?, target_url = ?,
               starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, status = ?, updated_at = ?
           WHERE slot_key = ?
         `).run(
           isActive,
+          areaIsActive,
+          isForSale,
           campaignId,
           orderId,
           title,
@@ -1882,6 +2698,16 @@ export function createSqliteStore(): DataStore {
           };
         });
 
+      const spaces = buildAdSpacesSqlite();
+      const adSpacePerformance = spaces.map((sp) => ({
+        area_key: sp.area_key,
+        name: sp.name,
+        impressions: sp.stats.impressions,
+        clicks: sp.stats.clicks,
+        ctr: sp.stats.ctr,
+        active_ads_count: sp.active_ads_count,
+      }));
+
       return {
         dailyVisitors: Number(dailyVisitors),
         weeklyVisitors: Number(weeklyVisitors),
@@ -1900,6 +2726,7 @@ export function createSqliteStore(): DataStore {
         monthlySeries,
         mostViewedServers,
         campaignPerformance,
+        adSpacePerformance,
       };
     },
 
@@ -2559,23 +3386,166 @@ export function createSqliteStore(): DataStore {
       return { ok: true };
     },
 
+    async listPublicAdSpaces() {
+      return buildAdSpacesSqlite();
+    },
+
+    async listAdminAdSpaces() {
+      return buildAdSpacesSqlite();
+    },
+
+    async updateAdminAdSpace(areaOrSlot, input: AdminAdSpaceUpdateInput) {
+      const keyStr = String(areaOrSlot || '').trim();
+      const areaKey: AdAreaKey | null =
+        keyStr in AD_AREA_DEFINITIONS
+          ? (keyStr as AdAreaKey)
+          : (() => {
+              const found = db
+                .prepare('SELECT area_key, slot_key FROM ad_placements WHERE slot_key = ?')
+                .get(keyStr) as { area_key: string | null; slot_key: string } | undefined;
+              if (!found) return null;
+              return (found.area_key as AdAreaKey) || slotKeyToAreaKey(found.slot_key);
+            })();
+      if (!areaKey) return null;
+
+      const def = AD_AREA_DEFINITIONS[areaKey];
+      const existing = db
+        .prepare('SELECT * FROM ad_placements WHERE slot_key = ?')
+        .get(def.canonicalSlot) as Record<string, unknown> | undefined;
+      if (!existing) return null;
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      const nextName = input.name !== undefined ? input.name.trim() || def.defaultName : String(existing.name || def.defaultName);
+      const nextDesc = input.description !== undefined ? input.description.trim() : String(existing.description || '');
+      const nextDims = input.dimensions_text !== undefined ? input.dimensions_text.trim() : String(existing.dimensions_text || '');
+      const nextRatios = input.supported_ratios !== undefined ? input.supported_ratios.trim() : String(existing.supported_ratios || '');
+      const nextDaily = input.daily_price_tl !== undefined ? Math.max(0, Number(input.daily_price_tl)) : Number(existing.daily_price_tl || 250);
+      const nextWeekly = input.weekly_price_tl !== undefined ? Math.max(0, Number(input.weekly_price_tl)) : Number(existing.weekly_price_tl || 1200);
+      const nextMonthly = input.monthly_price_tl !== undefined ? Math.max(0, Number(input.monthly_price_tl)) : Number(existing.monthly_price_tl || 4000);
+      const nextAreaIsActive = input.area_is_active !== undefined ? (input.area_is_active ? 1 : 0) : Number(existing.area_is_active ?? 1);
+      const nextIsForSale = input.is_for_sale !== undefined ? (input.is_for_sale ? 1 : 0) : Number(existing.is_for_sale ?? 1);
+      const nextMaxConcurrent = input.max_concurrent_ads !== undefined ? Math.max(1, Math.min(20, Math.round(Number(input.max_concurrent_ads)))) : Math.max(1, Number(existing.max_concurrent_ads || 3));
+
+      const nextBannerIsActive =
+        input.is_active !== undefined
+          ? input.is_active
+            ? 1
+            : 0
+          : input.status === 'active'
+            ? 1
+            : input.status === 'inactive' || input.status === 'expired'
+              ? 0
+              : Number(existing.is_active);
+      const nextStatus: 'active' | 'inactive' | 'expired' = nextBannerIsActive
+        ? 'active'
+        : input.status === 'expired'
+          ? 'expired'
+          : 'inactive';
+      const nextTitle = input.title !== undefined ? input.title : String(existing.title || '');
+      const nextSubtitle = input.subtitle !== undefined ? input.subtitle : String(existing.subtitle || '');
+      const nextImageUrl = input.image_url !== undefined ? input.image_url : String(existing.image_url || '');
+      const nextTargetUrl = input.target_url !== undefined ? input.target_url : String(existing.target_url || '');
+      let nextStartsAt = input.starts_at !== undefined ? input.starts_at : (existing.starts_at as string | null);
+      let nextEndsAt = input.ends_at !== undefined ? input.ends_at : (existing.ends_at as string | null);
+
+      if (nextBannerIsActive && !nextStartsAt) {
+        nextStartsAt = nowIso;
+      }
+      if (nextBannerIsActive && !nextEndsAt) {
+        nextEndsAt = new Date(nowMs + 7 * 86400000).toISOString();
+      }
+      const nextCooldown =
+        input.popup_cooldown_hours !== undefined
+          ? Math.max(1, Number(input.popup_cooldown_hours))
+          : Number(existing.popup_cooldown_hours || 12);
+
+      db.prepare(`
+        UPDATE ad_placements
+        SET name = ?, description = ?, dimensions_text = ?, supported_ratios = ?,
+            daily_price_tl = ?, weekly_price_tl = ?, monthly_price_tl = ?,
+            area_is_active = ?, is_for_sale = ?, max_concurrent_ads = ?,
+            is_active = ?, status = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+            starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, updated_at = ?
+        WHERE slot_key = ?
+      `).run(
+        nextName,
+        nextDesc,
+        nextDims,
+        nextRatios,
+        nextDaily,
+        nextWeekly,
+        nextMonthly,
+        nextAreaIsActive,
+        nextIsForSale,
+        nextMaxConcurrent,
+        nextBannerIsActive,
+        nextStatus,
+        nextTitle,
+        nextSubtitle,
+        nextImageUrl,
+        nextTargetUrl,
+        nextStartsAt,
+        nextEndsAt,
+        nextCooldown,
+        nowIso,
+        def.canonicalSlot
+      );
+
+      // Sync area_is_active / is_for_sale across paired slots so legacy slider/mobile rows follow the area toggle
+      const pairedPh = def.pairedSlots.map(() => '?').join(',');
+      db.prepare(`
+        UPDATE ad_placements
+        SET area_is_active = ?, is_for_sale = ?, updated_at = ?
+        WHERE slot_key IN (${pairedPh})
+      `).run(nextAreaIsActive, nextIsForSale, nowIso, ...def.pairedSlots);
+
+      if (areaKey === 'top_banner' || areaKey === 'entry_popup') {
+        const mobilePaired = areaKey === 'top_banner' ? 'mobile_top' : 'mobile_popup';
+        db.prepare(`
+          UPDATE ad_placements
+          SET is_active = ?, status = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+              starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, updated_at = ?
+          WHERE slot_key = ?
+        `).run(
+          nextBannerIsActive,
+          nextStatus,
+          nextTitle,
+          nextSubtitle,
+          nextImageUrl,
+          nextTargetUrl,
+          nextStartsAt,
+          nextEndsAt,
+          nextCooldown,
+          nowIso,
+          mobilePaired
+        );
+      }
+
+      if (nextBannerIsActive && nextImageUrl.startsWith('/api/ads/media/')) {
+        const mediaKey = nextImageUrl.slice('/api/ads/media/'.length).split('?')[0];
+        if (isSafeStorageKey(mediaKey)) {
+          db.prepare("UPDATE ad_media_assets SET approval_status = 'approved' WHERE storage_key = ?").run(
+            mediaKey
+          );
+        }
+      }
+
+      const spaces = buildAdSpacesSqlite();
+      return spaces.find((s) => s.area_key === areaKey) || null;
+    },
+
     async listPublicAdProducts() {
-      const occupied = getSqliteOccupiedSlotKeys();
-      const rows = db
-        .prepare('SELECT * FROM ad_products WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')
-        .all() as Array<Record<string, unknown>>;
-      return rows.map((r) => formatAdProductPublicSqlite(r, occupied));
+      const products = buildAdProductsSqlite();
+      return products.filter((p) => p.is_active).map((p) => toPublicAdProduct(p));
     },
 
     async listAdminAdProducts() {
-      const occupied = getSqliteOccupiedSlotKeys();
-      const rows = db
-        .prepare('SELECT * FROM ad_products ORDER BY sort_order ASC, id ASC')
-        .all() as Array<Record<string, unknown>>;
-      return rows.map((r) => formatAdProductAdminSqlite(r, occupied));
+      return buildAdProductsSqlite();
     },
 
-    async updateAdminAdProduct(keyOrId, input) {
+    async updateAdminAdProduct(keyOrId, input: AdminAdProductUpdateInput) {
       const idNum = toPositiveIntOrNull(keyOrId);
       const existing = (
         idNum
@@ -2584,25 +3554,206 @@ export function createSqliteStore(): DataStore {
       ) as Record<string, unknown> | undefined;
       if (!existing) return null;
 
-      const name = input.name !== undefined ? input.name.trim() : String(existing.name);
+      const productKey = String(existing.product_key) as SellableAdProductKey;
+      const prodDef = SELLABLE_PRODUCT_DEFINITIONS[productKey];
+      if (!prodDef) return null;
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const name = input.name !== undefined ? input.name.trim() || prodDef.defaultName : String(existing.name);
       const description =
-        input.description !== undefined ? input.description.trim() : String(existing.description);
+        input.description !== undefined ? input.description.trim() : String(existing.description || '');
       const priceTl =
-        input.price_tl !== undefined ? Math.max(0, Number(input.price_tl)) : Number(existing.price_tl);
+        input.price_tl !== undefined
+          ? Math.max(0, Number(input.price_tl))
+          : Number(existing.price_tl ?? prodDef.defaultPriceTl);
       const isActive =
-        input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active);
-      const nowIso = new Date().toISOString();
+        input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active ?? 1);
+      const isForSale =
+        input.is_for_sale !== undefined
+          ? input.is_for_sale
+            ? 1
+            : 0
+          : existing.is_for_sale !== undefined
+            ? Number(existing.is_for_sale)
+            : 1;
+      const maxConcurrent =
+        input.max_concurrent_ads !== undefined
+          ? Math.max(1, Math.min(20, Math.round(Number(input.max_concurrent_ads))))
+          : Math.max(1, Number(existing.max_concurrent_ads ?? 3));
 
       db.prepare(`
         UPDATE ad_products
-        SET name = ?, description = ?, price_tl = ?, duration_days = 7, is_active = ?, updated_at = ?
+        SET name = ?, description = ?, price_tl = ?, duration_days = ?, is_active = ?, is_for_sale = ?, max_concurrent_ads = ?, updated_at = ?
         WHERE id = ?
-      `).run(name, description, priceTl, isActive, nowIso, Number(existing.id));
+      `).run(
+        name,
+        description,
+        priceTl,
+        FIXED_AD_DURATION_DAYS,
+        isActive,
+        isForSale,
+        maxConcurrent,
+        nowIso,
+        Number(existing.id)
+      );
 
-      const updated = db
-        .prepare('SELECT * FROM ad_products WHERE id = ?')
-        .get(Number(existing.id)) as Record<string, unknown>;
-      return formatAdProductAdminSqlite(updated, getSqliteOccupiedSlotKeys());
+      // Sync area_is_active, is_for_sale, max_concurrent_ads and weekly_price_tl across all paired areas/slots
+      const splitPrice =
+        prodDef.areaKeys.length > 1
+          ? Math.round((priceTl / prodDef.areaKeys.length) * 100) / 100
+          : priceTl;
+
+      for (const ak of prodDef.areaKeys) {
+        const areaDef = AD_AREA_DEFINITIONS[ak];
+        const allSlots = Array.from(new Set([areaDef.canonicalSlot, ...areaDef.pairedSlots]));
+        const ph = allSlots.map(() => '?').join(',');
+        db.prepare(`
+          UPDATE ad_placements
+          SET area_is_active = ?, is_for_sale = ?, max_concurrent_ads = ?, weekly_price_tl = ?, updated_at = ?
+          WHERE slot_key IN (${ph})
+        `).run(isActive, isForSale, maxConcurrent, splitPrice, nowIso, ...allSlots);
+      }
+
+      // Direct banner update (applies across all underlying areas in the product; wide_package updates all 3 together!)
+      const hasBannerPatch =
+        input.banner_is_active !== undefined ||
+        input.status !== undefined ||
+        input.title !== undefined ||
+        input.subtitle !== undefined ||
+        input.image_url !== undefined ||
+        input.target_url !== undefined ||
+        input.starts_at !== undefined ||
+        input.ends_at !== undefined ||
+        input.popup_cooldown_hours !== undefined ||
+        input.area_creatives !== undefined;
+
+      if (hasBannerPatch) {
+        for (const ak of prodDef.areaKeys) {
+          const areaDef = AD_AREA_DEFINITIONS[ak];
+          const existingPlacement = db
+            .prepare('SELECT * FROM ad_placements WHERE slot_key = ?')
+            .get(areaDef.canonicalSlot) as Record<string, unknown> | undefined;
+          if (!existingPlacement) continue;
+
+          const ac = input.area_creatives?.[ak];
+          const nextBannerIsActive =
+            input.banner_is_active !== undefined
+              ? input.banner_is_active
+                ? 1
+                : 0
+              : input.status === 'active'
+                ? 1
+                : input.status === 'inactive' || input.status === 'expired'
+                  ? 0
+                  : Number(existingPlacement.is_active);
+          const nextStatus: 'active' | 'inactive' | 'expired' = nextBannerIsActive
+            ? 'active'
+            : input.status === 'expired'
+              ? 'expired'
+              : 'inactive';
+          const nextTitle =
+            ac?.title !== undefined
+              ? ac.title
+              : input.title !== undefined
+                ? input.title
+                : String(existingPlacement.title || '');
+          const nextSubtitle =
+            ac?.subtitle !== undefined
+              ? ac.subtitle
+              : input.subtitle !== undefined
+                ? input.subtitle
+                : String(existingPlacement.subtitle || '');
+          const nextImageUrl =
+            ac?.image_url !== undefined
+              ? ac.image_url
+              : input.image_url !== undefined
+                ? input.image_url
+                : String(existingPlacement.image_url || '');
+          const nextTargetUrl =
+            ac?.target_url !== undefined
+              ? ac.target_url
+              : input.target_url !== undefined
+                ? input.target_url
+                : String(existingPlacement.target_url || '');
+
+          let nextStartsAt =
+            input.starts_at !== undefined
+              ? input.starts_at
+              : (existingPlacement.starts_at as string | null);
+          let nextEndsAt =
+            input.ends_at !== undefined
+              ? input.ends_at
+              : (existingPlacement.ends_at as string | null);
+
+          if (nextBannerIsActive) {
+            const startMs = nextStartsAt ? parseTimestampUtcMs(nextStartsAt) : null;
+            const effectiveStartMs = startMs ?? nowMs;
+            nextStartsAt = new Date(effectiveStartMs).toISOString();
+            nextEndsAt = new Date(effectiveStartMs + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+          }
+
+          const nextCooldown =
+            input.popup_cooldown_hours !== undefined
+              ? Math.max(1, Number(input.popup_cooldown_hours))
+              : Number(existingPlacement.popup_cooldown_hours || 12);
+
+          db.prepare(`
+            UPDATE ad_placements
+            SET is_active = ?, status = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+                starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, updated_at = ?
+            WHERE slot_key = ?
+          `).run(
+            nextBannerIsActive,
+            nextStatus,
+            nextTitle,
+            nextSubtitle,
+            nextImageUrl,
+            nextTargetUrl,
+            nextStartsAt,
+            nextEndsAt,
+            nextCooldown,
+            nowIso,
+            areaDef.canonicalSlot
+          );
+
+          const mobileMirrors: AdPlacementSlotKey[] =
+            ak === 'top_banner'
+              ? ['mobile_top']
+              : ak === 'right_sidebar'
+                ? ['mobile_inline']
+                : ak === 'entry_popup'
+                  ? ['mobile_popup']
+                  : [];
+          for (const mobileSlot of mobileMirrors) {
+            db.prepare(`
+              UPDATE ad_placements
+              SET is_active = ?, status = ?, title = ?, subtitle = ?, image_url = ?, target_url = ?,
+                  starts_at = ?, ends_at = ?, popup_cooldown_hours = ?, updated_at = ?
+              WHERE slot_key = ?
+            `).run(
+              nextBannerIsActive,
+              nextStatus,
+              nextTitle,
+              nextSubtitle,
+              nextImageUrl,
+              nextTargetUrl,
+              nextStartsAt,
+              nextEndsAt,
+              nextCooldown,
+              nowIso,
+              mobileSlot
+            );
+          }
+
+          if (nextBannerIsActive && nextImageUrl) {
+            approveMediaAssetsForValuesSqlite([], [nextImageUrl]);
+          }
+        }
+      }
+
+      const products = buildAdProductsSqlite();
+      return products.find((p) => p.product_key === productKey) || null;
     },
 
     async createUserAdOrder(userId, input) {
@@ -2615,58 +3766,234 @@ export function createSqliteStore(): DataStore {
       try {
         expireEndedSqliteAds();
 
-        const product = db
-          .prepare('SELECT * FROM ad_products WHERE product_key = ?')
-          .get(input.product_key) as Record<string, unknown> | undefined;
-        if (!product) {
-          db.exec('ROLLBACK;');
-          return { ok: false, code: 'NOT_FOUND', error: 'Seçilen reklam ürünü bulunamadı.' };
-        }
-        if (!Boolean(product.is_active)) {
-          db.exec('ROLLBACK;');
-          return { ok: false, code: 'INACTIVE', error: 'Bu reklam ürünü şu anda satışa kapalıdır.' };
+        // Build requested sellable products (5-product model, fixed 7-day duration)
+        const requestedProducts: Array<{
+          product_key: SellableAdProductKey;
+          ad_title: string;
+          ad_description: string;
+          image_url: string;
+          image_asset_id: number | null;
+          target_url: string;
+          area_creatives?: CreateAdOrderInput['area_creatives'];
+        }> = [];
+
+        if (Array.isArray(input.products) && input.products.length > 0) {
+          for (const rawProd of input.products) {
+            if (!rawProd || !SELLABLE_PRODUCT_DEFINITIONS[rawProd.product_key]) {
+              db.exec('ROLLBACK;');
+              return { ok: false, code: 'INVALID', error: 'Geçersiz reklam ürünü seçimi.' };
+            }
+            requestedProducts.push({
+              product_key: rawProd.product_key,
+              ad_title: (rawProd.ad_title ?? input.ad_title).trim(),
+              ad_description: (rawProd.ad_description ?? input.ad_description ?? '').trim(),
+              image_url: (rawProd.image_url ?? input.image_url).trim(),
+              image_asset_id:
+                rawProd.image_asset_id !== undefined ? rawProd.image_asset_id : input.image_asset_id,
+              target_url: (rawProd.target_url ?? input.target_url).trim(),
+              area_creatives: rawProd.area_creatives ?? input.area_creatives,
+            });
+          }
+        } else if (Array.isArray(input.product_keys) && input.product_keys.length > 0) {
+          for (const rawKey of input.product_keys) {
+            const resolvedKey = resolveSellableProductKeyFromAny(String(rawKey || ''));
+            if (!resolvedKey) {
+              db.exec('ROLLBACK;');
+              return {
+                ok: false,
+                code: 'INVALID',
+                error:
+                  'Üst Banner, Sol Sidebar ve Sağ Sidebar alanları tekil olarak satın alınamaz; Yan + Üst Reklam Paketi olarak satılmaktadır.',
+              };
+            }
+            requestedProducts.push({
+              product_key: resolvedKey,
+              ad_title: input.ad_title.trim(),
+              ad_description: (input.ad_description || '').trim(),
+              image_url: input.image_url.trim(),
+              image_asset_id: input.image_asset_id,
+              target_url: input.target_url.trim(),
+              area_creatives: input.area_creatives,
+            });
+          }
+        } else if (Array.isArray(input.items) && input.items.length > 0) {
+          for (const raw of input.items) {
+            if (!raw) {
+              db.exec('ROLLBACK;');
+              return { ok: false, code: 'INVALID', error: 'Geçersiz reklam alanı seçimi.' };
+            }
+            if (raw.duration_type && raw.duration_type !== 'weekly') {
+              db.exec('ROLLBACK;');
+              return {
+                ok: false,
+                code: 'INVALID',
+                error: 'Tüm reklam ürünleri için yayın süresi sabit 7 gündür.',
+              };
+            }
+            if (WIDE_BUNDLE_AREAS.includes(raw.area_key)) {
+              db.exec('ROLLBACK;');
+              return {
+                ok: false,
+                code: 'INVALID',
+                error:
+                  'Üst Banner, Sol Sidebar ve Sağ Sidebar alanları ayrı ayrı satın alınamaz; Yan + Üst Reklam Paketi olarak satılmaktadır.',
+              };
+            }
+            const resolvedKey = resolveSellableProductKeyFromAny(raw.area_key);
+            if (!resolvedKey) {
+              db.exec('ROLLBACK;');
+              return { ok: false, code: 'INVALID', error: 'Geçersiz reklam alanı seçimi.' };
+            }
+            requestedProducts.push({
+              product_key: resolvedKey,
+              ad_title: (raw.ad_title ?? input.ad_title).trim(),
+              ad_description: (raw.ad_description ?? input.ad_description ?? '').trim(),
+              image_url: (raw.image_url ?? input.image_url).trim(),
+              image_asset_id:
+                raw.image_asset_id !== undefined ? raw.image_asset_id : input.image_asset_id,
+              target_url: (raw.target_url ?? input.target_url).trim(),
+            });
+          }
+        } else if (input.product_key) {
+          if (WIDE_BUNDLE_AREAS.includes(input.product_key as AdAreaKey)) {
+            db.exec('ROLLBACK;');
+            return {
+              ok: false,
+              code: 'INVALID',
+              error:
+                'Üst Banner, Sol Sidebar ve Sağ Sidebar alanları ayrı ayrı satın alınamaz; Yan + Üst Reklam Paketi olarak satılmaktadır.',
+            };
+          }
+          const resolvedKey = resolveSellableProductKeyFromAny(String(input.product_key));
+          if (!resolvedKey) {
+            db.exec('ROLLBACK;');
+            return { ok: false, code: 'NOT_FOUND', error: 'Seçilen reklam ürünü bulunamadı.' };
+          }
+          requestedProducts.push({
+            product_key: resolvedKey,
+            ad_title: input.ad_title.trim(),
+            ad_description: (input.ad_description || '').trim(),
+            image_url: input.image_url.trim(),
+            image_asset_id: input.image_asset_id,
+            target_url: input.target_url.trim(),
+            area_creatives: input.area_creatives,
+          });
         }
 
-        const occupied = getSqliteOccupiedSlotKeys();
-        let allocatedSlots: AdPlacementSlotKey[] = [];
+        if (requestedProducts.length === 0) {
+          db.exec('ROLLBACK;');
+          return { ok: false, code: 'INVALID', error: 'En az bir reklam ürünü seçmelisiniz.' };
+        }
 
-        if (input.product_key === 'wide_package') {
-          if (!WIDE_PACKAGE_SLOTS.every((s) => !occupied.has(s))) {
+        const seenProducts = new Set<SellableAdProductKey>();
+        for (const p of requestedProducts) {
+          if (seenProducts.has(p.product_key)) {
+            db.exec('ROLLBACK;');
+            return {
+              ok: false,
+              code: 'INVALID',
+              error: `Aynı sipariş içinde ${SELLABLE_PRODUCT_DEFINITIONS[p.product_key].defaultName} birden fazla kez seçilemez.`,
+            };
+          }
+          seenProducts.add(p.product_key);
+        }
+
+        const catalog = buildAdProductsSqlite();
+        const productByKey = new Map(catalog.map((p) => [p.product_key, p]));
+
+        let totalPriceTl = 0;
+        const selectedCatalogProducts: AdminAdProductRecord[] = [];
+        const resolvedItems: Array<{
+          area_key: AdAreaKey;
+          slot_key: AdPlacementSlotKey;
+          area_name: string;
+          duration_type: AdDurationType;
+          duration_days: number;
+          unit_price_tl: number;
+          ad_title: string;
+          ad_description: string;
+          image_url: string;
+          image_asset_id: number | null;
+          target_url: string;
+        }> = [];
+
+        for (const reqProd of requestedProducts) {
+          const prod = productByKey.get(reqProd.product_key);
+          if (!prod) {
+            db.exec('ROLLBACK;');
+            return { ok: false, code: 'NOT_FOUND', error: 'Seçilen reklam ürünü bulunamadı.' };
+          }
+          if (!prod.is_active || !prod.is_for_sale) {
+            db.exec('ROLLBACK;');
+            return {
+              ok: false,
+              code: 'INACTIVE',
+              error: `${prod.name} şu anda pasif veya satışa kapalıdır.`,
+            };
+          }
+          if (!prod.is_available) {
             db.exec('ROLLBACK;');
             return {
               ok: false,
               code: 'CONFLICT',
-              error: 'Geniş Reklam Alanı Paketi (Sol + Sağ + Üst) için alanlardan en az biri şu anda dolu veya rezerve edilmiş durumda.',
+              error: `${prod.name} şu anda maksimum doluluk kapasitesine ulaşmıştır.`,
             };
           }
-          allocatedSlots = [...WIDE_PACKAGE_SLOTS];
-        } else if (input.product_key === 'popup_ad') {
-          if (!POPUP_AD_SLOTS.every((s) => !occupied.has(s))) {
-            db.exec('ROLLBACK;');
-            return {
-              ok: false,
-              code: 'CONFLICT',
-              error: 'Giriş Pop-up Reklamı alanı şu anda dolu veya rezerve edilmiş durumda.',
-            };
-          }
-          allocatedSlots = [...POPUP_AD_SLOTS];
-        } else {
-          const freeSliders = SLIDER_AD_SLOTS.filter((s) => !occupied.has(s));
-          if (freeSliders.length === 0) {
-            db.exec('ROLLBACK;');
-            return {
-              ok: false,
-              code: 'CONFLICT',
-              error: 'Orta alan slider reklamlarının tamamı şu anda dolu veya rezerve edilmiş durumda.',
-            };
-          }
-          allocatedSlots = [freeSliders[0]];
+
+          selectedCatalogProducts.push(prod);
+          const prodPrice = Number(prod.price_tl || 0);
+          totalPriceTl += prodPrice;
+
+          const def = SELLABLE_PRODUCT_DEFINITIONS[reqProd.product_key];
+          const areaCount = def.areaKeys.length;
+          const baseUnit =
+            areaCount > 1 ? Math.round((prodPrice / areaCount) * 100) / 100 : prodPrice;
+
+          def.areaKeys.forEach((ak, idx) => {
+            const areaDef = AD_AREA_DEFINITIONS[ak];
+            const areaDetail = prod.area_details.find((d) => d.area_key === ak);
+            const ac = reqProd.area_creatives?.[ak];
+            const unitPrice =
+              idx === areaCount - 1 && areaCount > 1
+                ? Math.round((prodPrice - baseUnit * (areaCount - 1)) * 100) / 100
+                : baseUnit;
+
+            resolvedItems.push({
+              area_key: ak,
+              slot_key: areaDef.canonicalSlot,
+              area_name: areaDetail?.name || areaDef.defaultName,
+              duration_type: 'weekly',
+              duration_days: FIXED_AD_DURATION_DAYS,
+              unit_price_tl: unitPrice,
+              ad_title: (ac?.ad_title ?? reqProd.ad_title ?? input.ad_title).trim(),
+              ad_description: (
+                ac?.ad_description ??
+                reqProd.ad_description ??
+                input.ad_description ??
+                ''
+              ).trim(),
+              image_url: (ac?.image_url ?? reqProd.image_url ?? input.image_url).trim(),
+              image_asset_id:
+                ac?.image_asset_id !== undefined
+                  ? ac.image_asset_id
+                  : reqProd.image_asset_id !== undefined
+                    ? reqProd.image_asset_id
+                    : input.image_asset_id,
+              target_url: (ac?.target_url ?? reqProd.target_url ?? input.target_url).trim(),
+            });
+          });
         }
 
         const nowMs = Date.now();
         const nowIso = new Date(nowMs).toISOString();
         const reservationExpiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
         const orderCode = `SR-AD-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const allocatedSlots = resolvedItems.map((r) => r.slot_key);
+        const singleProduct =
+          selectedCatalogProducts.length === 1 ? selectedCatalogProducts[0] : null;
+        const productKey = singleProduct ? singleProduct.product_key : 'multi_space';
+        const productId = singleProduct ? singleProduct.id : null;
+        const productNameSnapshot = selectedCatalogProducts.map((p) => p.name).join(' + ');
 
         const insOrder = db
           .prepare(`
@@ -2677,14 +4004,14 @@ export function createSqliteStore(): DataStore {
               price_tl, duration_days, payment_method, sender_name,
               payment_status, order_status, reservation_expires_at,
               created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 7, ?, ?, 'pending', 'pending_payment', ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending_payment', ?, ?, ?)
           `)
           .run(
             orderCode,
             userIdNum,
-            Number(product.id),
-            input.product_key,
-            String(product.name),
+            productId,
+            productKey,
+            productNameSnapshot,
             JSON.stringify(allocatedSlots),
             input.server_name,
             input.contact_name,
@@ -2694,7 +4021,8 @@ export function createSqliteStore(): DataStore {
             input.image_url,
             input.image_asset_id,
             input.target_url,
-            Number(product.price_tl),
+            Number(totalPriceTl.toFixed(2)),
+            FIXED_AD_DURATION_DAYS,
             input.payment_method,
             input.sender_name,
             reservationExpiresAt,
@@ -2703,33 +4031,54 @@ export function createSqliteStore(): DataStore {
           );
 
         const orderId = Number(insOrder.lastInsertRowid);
+
+        const insItem = db.prepare(`
+          INSERT INTO ad_order_items (
+            order_id, area_key, slot_key, area_name_snapshot, duration_type, duration_days,
+            unit_price_tl, ad_title, ad_description, image_url, image_asset_id, target_url,
+            approval_status, item_status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending_payment', ?, ?)
+        `);
+
         const insRes = db.prepare(`
           INSERT INTO ad_slot_reservations (order_id, slot_key, status, expires_at, created_at, updated_at)
           VALUES (?, ?, 'reserved', ?, ?, ?)
         `);
 
-        for (const slotKey of allocatedSlots) {
-          insRes.run(orderId, slotKey, reservationExpiresAt, nowIso, nowIso);
+        for (const item of resolvedItems) {
+          insItem.run(
+            orderId,
+            item.area_key,
+            item.slot_key,
+            item.area_name,
+            item.duration_type,
+            item.duration_days,
+            item.unit_price_tl,
+            item.ad_title,
+            item.ad_description,
+            item.image_url,
+            item.image_asset_id,
+            item.target_url,
+            nowIso,
+            nowIso
+          );
+          insRes.run(orderId, item.slot_key, reservationExpiresAt, nowIso, nowIso);
         }
 
         const createdRow = db
           .prepare('SELECT * FROM ad_orders WHERE id = ?')
           .get(orderId) as Record<string, unknown>;
+        const itemsMap = fetchOrderItemsWithStatsSqlite([orderId]);
         db.exec('COMMIT;');
-        return { ok: true, order: formatUserAdOrderSqlite(createdRow) };
+        return {
+          ok: true,
+          order: formatUserAdOrderSqlite(createdRow, itemsMap.get(orderId) || []),
+        };
       } catch (err) {
         try {
           db.exec('ROLLBACK;');
         } catch {
-          // ignore rollback error
-        }
-        const msg = err instanceof Error ? err.message : '';
-        if (msg.includes('UNIQUE') || msg.includes('constraint')) {
-          return {
-            ok: false,
-            code: 'CONFLICT',
-            error: 'Seçilen reklam alanı eş zamanlı başka bir sipariş tarafından ayrıldı.',
-          };
+          // ignore
         }
         throw err;
       }
@@ -2742,7 +4091,13 @@ export function createSqliteStore(): DataStore {
       const rows = db
         .prepare('SELECT * FROM ad_orders WHERE user_id = ? ORDER BY created_at DESC, id DESC')
         .all(userIdNum) as Array<Record<string, unknown>>;
-      return rows.map((r) => formatUserAdOrderSqlite(r));
+      const ids = rows.map((r) => Number(r.id));
+      const itemsMap = fetchOrderItemsWithStatsSqlite(ids);
+      const statsMap = fetchOrderDirectStatsMapSqlite(ids);
+      return rows.map((r) => {
+        const oid = Number(r.id);
+        return formatUserAdOrderSqlite(r, itemsMap.get(oid) || [], statsMap.get(oid));
+      });
     },
 
     async cancelUserAdOrder(userId, orderId) {
@@ -2776,6 +4131,12 @@ export function createSqliteStore(): DataStore {
       `).run(nowIso, orderIdNum);
 
       db.prepare(`
+        UPDATE ad_order_items
+        SET item_status = 'cancelled', updated_at = ?
+        WHERE order_id = ?
+      `).run(nowIso, orderIdNum);
+
+      db.prepare(`
         UPDATE ad_slot_reservations
         SET status = 'released', updated_at = ?
         WHERE order_id = ? AND status IN ('reserved', 'active')
@@ -2803,7 +4164,13 @@ export function createSqliteStore(): DataStore {
             o.id DESC
         `)
         .all() as Array<Record<string, unknown>>;
-      return rows.map((r) => formatAdminAdOrderSqlite(r));
+      const ids = rows.map((r) => Number(r.id));
+      const itemsMap = fetchOrderItemsWithStatsSqlite(ids);
+      const statsMap = fetchOrderDirectStatsMapSqlite(ids);
+      return rows.map((r) => {
+        const oid = Number(r.id);
+        return formatAdminAdOrderSqlite(r, itemsMap.get(oid) || [], statsMap.get(oid));
+      });
     },
 
     async reviewAdminAdOrder(orderId, adminId, action, opts) {
@@ -2823,7 +4190,17 @@ export function createSqliteStore(): DataStore {
 
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      const allocatedSlots = parseJsonSafe<AdPlacementSlotKey[]>(existing.allocated_slots, []);
+
+      const buildUpdatedResult = () => {
+        const updated = db
+          .prepare(
+            'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
+          )
+          .get(idNum) as Record<string, unknown>;
+        const itemsMap = fetchOrderItemsWithStatsSqlite([idNum]);
+        const statsMap = fetchOrderDirectStatsMapSqlite([idNum]);
+        return formatAdminAdOrderSqlite(updated, itemsMap.get(idNum) || [], statsMap.get(idNum));
+      };
 
       if (action === 'confirm_payment') {
         const nextOrderStatus =
@@ -2841,12 +4218,14 @@ export function createSqliteStore(): DataStore {
           WHERE id = ?
         `).run(nextOrderStatus, adminIdNum, nowIso, opts?.admin_note ?? null, nowIso, idNum);
 
-        const updated = db
-          .prepare(
-            'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
-          )
-          .get(idNum) as Record<string, unknown>;
-        return { ok: true, order: formatAdminAdOrderSqlite(updated) };
+        db.prepare(`
+          UPDATE ad_order_items
+          SET item_status = CASE WHEN item_status = 'pending_payment' THEN 'awaiting_approval' ELSE item_status END,
+              updated_at = ?
+          WHERE order_id = ?
+        `).run(nowIso, idNum);
+
+        return { ok: true, order: buildUpdatedResult() };
       }
 
       if (action === 'approve_and_activate') {
@@ -2861,55 +4240,74 @@ export function createSqliteStore(): DataStore {
           };
         }
 
-        if (allocatedSlots.length === 0) {
+        const itemRows = db
+          .prepare('SELECT * FROM ad_order_items WHERE order_id = ? ORDER BY id ASC')
+          .all(idNum) as Array<Record<string, unknown>>;
+        if (itemRows.length === 0) {
           return {
             ok: false,
             code: 'INVALID',
-            error: 'Bu siparişe atanmış reklam yerleşim alanı bulunamadı.',
+            error: 'Bu siparişe atanmış reklam alanı bulunamadı.',
           };
         }
 
+        const customStartMs = opts?.starts_at ? parseTimestampUtcMs(opts.starts_at) : null;
+        if (opts?.starts_at && customStartMs === null) {
+          return { ok: false, code: 'INVALID', error: 'Başlangıç tarihi geçersiz.' };
+        }
+
+        const baseStartsMs = customStartMs ?? nowMs;
+        const baseStartsIso = new Date(baseStartsMs).toISOString();
+        const fixedEndsIso = new Date(baseStartsMs + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+
         db.exec('BEGIN IMMEDIATE;');
         try {
-          for (const slotKey of allocatedSlots) {
-            const conflictingPlacement = db
-              .prepare(
-                `SELECT id, order_id FROM ad_placements
-                 WHERE slot_key = ?
-                   AND is_active = 1
-                   AND status = 'active'
-                   AND (ends_at IS NULL OR datetime(ends_at) > datetime(?))
-                   AND (order_id IS NULL OR order_id != ?)`
-              )
-              .get(slotKey, nowIso, idNum) as { id: number; order_id: number | null } | undefined;
+          db.prepare("UPDATE ad_slot_reservations SET status = 'released', updated_at = ? WHERE order_id = ?").run(
+            nowIso,
+            idNum
+          );
+          const insActiveRes = db.prepare(`
+            INSERT INTO ad_slot_reservations (order_id, slot_key, status, expires_at, created_at, updated_at)
+            VALUES (?, ?, 'active', ?, ?, ?)
+          `);
+          const updItem = db.prepare(`
+            UPDATE ad_order_items
+            SET approval_status = 'approved',
+                item_status = 'active',
+                duration_type = 'weekly',
+                duration_days = ?,
+                starts_at = ?,
+                ends_at = ?,
+                updated_at = ?
+            WHERE id = ?
+          `);
 
-            const conflictingReservation = db
-              .prepare(
-                `SELECT id FROM ad_slot_reservations
-                 WHERE slot_key = ?
-                   AND order_id != ?
-                   AND status IN ('reserved', 'active')
-                   AND (expires_at IS NULL OR datetime(expires_at) > datetime(?))`
-              )
-              .get(slotKey, idNum, nowIso) as { id: number } | undefined;
+          const assetIdsToApprove: Array<number | null> = [
+            existing.image_asset_id != null ? Number(existing.image_asset_id) : null,
+          ];
+          const imageUrlsToApprove: Array<string | null> = [
+            existing.image_url ? String(existing.image_url) : null,
+          ];
 
-            if (conflictingPlacement || conflictingReservation) {
-              db.exec('ROLLBACK;');
-              return {
-                ok: false,
-                code: 'CONFLICT',
-                error: `Reklam alanı (${slotKey}) şu anda başka bir aktif reklam veya sipariş tarafından kullanılıyor.`,
-              };
+          for (const item of itemRows) {
+            if (String(item.item_status) === 'rejected' || String(item.item_status) === 'cancelled') {
+              continue;
+            }
+            updItem.run(FIXED_AD_DURATION_DAYS, baseStartsIso, fixedEndsIso, nowIso, Number(item.id));
+            insActiveRes.run(idNum, String(item.slot_key), fixedEndsIso, nowIso, nowIso);
+            if (item.image_asset_id != null) {
+              assetIdsToApprove.push(Number(item.image_asset_id));
+            }
+            if (item.image_url) {
+              imageUrlsToApprove.push(String(item.image_url));
             }
           }
-
-          const startsAt = nowIso;
-          const endsAt = new Date(nowMs + FIXED_AD_DURATION_DAYS * 24 * 60 * 60 * 1000).toISOString();
 
           db.prepare(`
             UPDATE ad_orders
             SET payment_status = 'paid',
                 order_status = 'active',
+                duration_days = ?,
                 starts_at = ?,
                 ends_at = ?,
                 payment_verified_by = COALESCE(payment_verified_by, ?),
@@ -2921,8 +4319,9 @@ export function createSqliteStore(): DataStore {
                 updated_at = ?
             WHERE id = ?
           `).run(
-            startsAt,
-            endsAt,
+            FIXED_AD_DURATION_DAYS,
+            baseStartsIso,
+            fixedEndsIso,
             adminIdNum,
             nowIso,
             adminIdNum,
@@ -2932,72 +4331,7 @@ export function createSqliteStore(): DataStore {
             idNum
           );
 
-          // Reset any previous reservations for this order and lock all allocated slots as 'active'
-          db.prepare("UPDATE ad_slot_reservations SET status = 'released', updated_at = ? WHERE order_id = ?").run(
-            nowIso,
-            idNum
-          );
-          const insActiveRes = db.prepare(`
-            INSERT INTO ad_slot_reservations (order_id, slot_key, status, expires_at, created_at, updated_at)
-            VALUES (?, ?, 'active', ?, ?, ?)
-          `);
-
-          const updateSlotStmt = db.prepare(`
-            UPDATE ad_placements
-            SET is_active = 1,
-                status = 'active',
-                order_id = ?,
-                campaign_id = NULL,
-                title = ?,
-                subtitle = ?,
-                image_url = ?,
-                target_url = ?,
-                starts_at = ?,
-                ends_at = ?,
-                updated_at = ?
-            WHERE slot_key = ?
-          `);
-
-          for (const slotKey of allocatedSlots) {
-            insActiveRes.run(idNum, slotKey, endsAt, nowIso, nowIso);
-            updateSlotStmt.run(
-              idNum,
-              String(existing.ad_title || ''),
-              String(existing.ad_description || ''),
-              String(existing.image_url || ''),
-              String(existing.target_url || ''),
-              startsAt,
-              endsAt,
-              nowIso,
-              slotKey
-            );
-
-            const pairedMobile =
-              slotKey === 'desktop_top'
-                ? 'mobile_top'
-                : slotKey === 'desktop_popup'
-                  ? 'mobile_popup'
-                  : null;
-            if (pairedMobile) {
-              updateSlotStmt.run(
-                idNum,
-                String(existing.ad_title || ''),
-                String(existing.ad_description || ''),
-                String(existing.image_url || ''),
-                String(existing.target_url || ''),
-                startsAt,
-                endsAt,
-                nowIso,
-                pairedMobile
-              );
-            }
-          }
-
-          if (existing.image_asset_id != null) {
-            db.prepare("UPDATE ad_media_assets SET approval_status = 'approved' WHERE id = ?").run(
-              Number(existing.image_asset_id)
-            );
-          }
+          approveMediaAssetsForValuesSqlite(assetIdsToApprove, imageUrlsToApprove);
 
           db.exec('COMMIT;');
         } catch (err) {
@@ -3009,12 +4343,7 @@ export function createSqliteStore(): DataStore {
           throw err;
         }
 
-        const updated = db
-          .prepare(
-            'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
-          )
-          .get(idNum) as Record<string, unknown>;
-        return { ok: true, order: formatAdminAdOrderSqlite(updated) };
+        return { ok: true, order: buildUpdatedResult() };
       }
 
       if (action === 'pause') {
@@ -3027,17 +4356,26 @@ export function createSqliteStore(): DataStore {
         `).run(opts?.admin_note ?? null, nowIso, idNum);
 
         db.prepare(`
+          UPDATE ad_order_items
+          SET item_status = 'paused',
+              approval_status = 'unpublished',
+              updated_at = ?
+          WHERE order_id = ? AND item_status IN ('active', 'awaiting_approval')
+        `).run(nowIso, idNum);
+
+        db.prepare(`
+          UPDATE ad_slot_reservations
+          SET status = 'released', updated_at = ?
+          WHERE order_id = ? AND status IN ('reserved', 'active')
+        `).run(nowIso, idNum);
+
+        db.prepare(`
           UPDATE ad_placements
-          SET is_active = 0, status = 'inactive', updated_at = ?
+          SET is_active = 0, status = 'inactive', order_id = NULL, order_item_id = NULL, updated_at = ?
           WHERE order_id = ?
         `).run(nowIso, idNum);
 
-        const updated = db
-          .prepare(
-            'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
-          )
-          .get(idNum) as Record<string, unknown>;
-        return { ok: true, order: formatAdminAdOrderSqlite(updated) };
+        return { ok: true, order: buildUpdatedResult() };
       }
 
       // reject, cancel, or fail_payment
@@ -3071,6 +4409,14 @@ export function createSqliteStore(): DataStore {
       `).run(nextOrderStatus, nextPaymentStatus, reason, opts?.admin_note ?? null, nowIso, idNum);
 
       db.prepare(`
+        UPDATE ad_order_items
+        SET item_status = ?,
+            approval_status = 'rejected',
+            updated_at = ?
+        WHERE order_id = ?
+      `).run(nextOrderStatus, nowIso, idNum);
+
+      db.prepare(`
         UPDATE ad_slot_reservations
         SET status = 'released', updated_at = ?
         WHERE order_id = ? AND status IN ('reserved', 'active')
@@ -3078,16 +4424,151 @@ export function createSqliteStore(): DataStore {
 
       db.prepare(`
         UPDATE ad_placements
-        SET is_active = 0, status = 'inactive', order_id = NULL, updated_at = ?
+        SET is_active = 0, status = 'inactive', order_id = NULL, order_item_id = NULL, updated_at = ?
         WHERE order_id = ?
       `).run(nowIso, idNum);
+
+      return { ok: true, order: buildUpdatedResult() };
+    },
+
+    async reviewAdminAdOrderItem(orderId, itemId, adminId, action, opts) {
+      expireEndedSqliteAds();
+      const oid = toPositiveIntOrNull(orderId);
+      const iid = toPositiveIntOrNull(itemId);
+      const aid = toPositiveIntOrNull(adminId);
+      if (!oid || !iid || !aid) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam kalemi bulunamadı.' };
+      }
+
+      const orderRow = db
+        .prepare('SELECT * FROM ad_orders WHERE id = ?')
+        .get(oid) as Record<string, unknown> | undefined;
+      const itemRow = db
+        .prepare('SELECT * FROM ad_order_items WHERE id = ? AND order_id = ?')
+        .get(iid, oid) as Record<string, unknown> | undefined;
+      if (!orderRow || !itemRow) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam kalemi bulunamadı.' };
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const itemArea = String(itemRow.area_key) as AdAreaKey;
+      const isBundleItem =
+        WIDE_BUNDLE_AREAS.includes(itemArea) || String(orderRow.product_key) === 'wide_package';
+
+      const targetItems = isBundleItem
+        ? (db
+            .prepare(
+              "SELECT * FROM ad_order_items WHERE order_id = ? AND area_key IN ('top_banner','left_sidebar','right_sidebar') ORDER BY id ASC"
+            )
+            .all(oid) as Array<Record<string, unknown>>)
+        : [itemRow];
+      const targetRows = targetItems.length > 0 ? targetItems : [itemRow];
+
+      if (action === 'approve_and_activate') {
+        if (String(orderRow.payment_status) !== 'paid') {
+          return {
+            ok: false,
+            code: 'PAYMENT_REQUIRED',
+            error: 'Ödeme doğrulanmadan alan reklamı yayına alınamaz.',
+          };
+        }
+        const customStartMs = opts?.starts_at ? parseTimestampUtcMs(opts.starts_at) : null;
+        if (opts?.starts_at && customStartMs === null) {
+          return { ok: false, code: 'INVALID', error: 'Başlangıç tarihi geçersiz.' };
+        }
+        const startsMs = customStartMs ?? nowMs;
+        const startsIso = new Date(startsMs).toISOString();
+        const endsIso = new Date(startsMs + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
+
+        const assetIds: Array<number | null> = [
+          orderRow.image_asset_id != null ? Number(orderRow.image_asset_id) : null,
+        ];
+        const imageUrls: Array<string | null> = [
+          orderRow.image_url ? String(orderRow.image_url) : null,
+        ];
+
+        for (const t of targetRows) {
+          const tid = Number(t.id);
+          db.prepare(`
+            UPDATE ad_order_items
+            SET approval_status = 'approved', item_status = 'active', duration_type = 'weekly', duration_days = ?, starts_at = ?, ends_at = ?, updated_at = ?
+            WHERE id = ?
+          `).run(FIXED_AD_DURATION_DAYS, startsIso, endsIso, nowIso, tid);
+
+          db.prepare(
+            "UPDATE ad_slot_reservations SET status = 'released', updated_at = ? WHERE order_id = ? AND slot_key = ? AND status IN ('reserved', 'active')"
+          ).run(nowIso, oid, String(t.slot_key));
+
+          db.prepare(
+            "INSERT INTO ad_slot_reservations (order_id, slot_key, status, expires_at, created_at, updated_at) VALUES (?, ?, 'active', ?, ?, ?)"
+          ).run(oid, String(t.slot_key), endsIso, nowIso, nowIso);
+
+          if (t.image_asset_id != null) assetIds.push(Number(t.image_asset_id));
+          if (t.image_url) imageUrls.push(String(t.image_url));
+        }
+
+        db.prepare(`
+          UPDATE ad_orders
+          SET order_status = 'active',
+              duration_days = ?,
+              starts_at = COALESCE(starts_at, ?),
+              ends_at = ?,
+              approved_by = COALESCE(approved_by, ?),
+              approved_at = COALESCE(approved_at, ?),
+              updated_at = ?
+          WHERE id = ?
+        `).run(FIXED_AD_DURATION_DAYS, startsIso, endsIso, aid, nowIso, nowIso, oid);
+
+        approveMediaAssetsForValuesSqlite(assetIds, imageUrls);
+      } else if (action === 'pause' || action === 'unpublish') {
+        for (const t of targetRows) {
+          db.prepare(`
+            UPDATE ad_order_items
+            SET approval_status = 'unpublished', item_status = 'paused', updated_at = ?
+            WHERE id = ?
+          `).run(nowIso, Number(t.id));
+          db.prepare(
+            "UPDATE ad_slot_reservations SET status = 'released', updated_at = ? WHERE order_id = ? AND slot_key = ? AND status IN ('reserved', 'active')"
+          ).run(nowIso, oid, String(t.slot_key));
+        }
+      } else {
+        for (const t of targetRows) {
+          db.prepare(`
+            UPDATE ad_order_items
+            SET approval_status = 'rejected', item_status = 'rejected', updated_at = ?
+            WHERE id = ?
+          `).run(nowIso, Number(t.id));
+          db.prepare(
+            "UPDATE ad_slot_reservations SET status = 'released', updated_at = ? WHERE order_id = ? AND slot_key = ? AND status IN ('reserved', 'active')"
+          ).run(nowIso, oid, String(t.slot_key));
+        }
+      }
+
+      // Sync parent order status if no active items remain
+      const remainingActive = db
+        .prepare("SELECT COUNT(*) as c FROM ad_order_items WHERE order_id = ? AND item_status = 'active'")
+        .get(oid) as { c: number };
+      if (Number(remainingActive.c || 0) === 0 && action !== 'approve_and_activate') {
+        const nextParentStatus = action === 'reject' ? 'rejected' : 'paused';
+        db.prepare('UPDATE ad_orders SET order_status = ?, updated_at = ? WHERE id = ?').run(
+          nextParentStatus,
+          nowIso,
+          oid
+        );
+      }
 
       const updated = db
         .prepare(
           'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
         )
-        .get(idNum) as Record<string, unknown>;
-      return { ok: true, order: formatAdminAdOrderSqlite(updated) };
+        .get(oid) as Record<string, unknown>;
+      const itemsMap = fetchOrderItemsWithStatsSqlite([oid]);
+      const statsMap = fetchOrderDirectStatsMapSqlite([oid]);
+      return {
+        ok: true,
+        order: formatAdminAdOrderSqlite(updated, itemsMap.get(oid) || [], statsMap.get(oid)),
+      };
     },
 
     async listUsers() {

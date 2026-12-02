@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight, RotateCcw, Search } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { MobileInlineAd } from '../components/AdPlacements.tsx';
+import { InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest } from '../lib/api.ts';
@@ -20,10 +20,16 @@ export function DirectoryPage({
   mobileInlinePlacement,
   leftPlacement,
   rightPlacement,
+  leftAds,
+  rightAds,
+  inListAds,
 }: {
   mobileInlinePlacement?: AdPlacement;
   leftPlacement?: AdPlacement;
   rightPlacement?: AdPlacement;
+  leftAds?: AdPlacement[];
+  rightAds?: AdPlacement[];
+  inListAds?: AdPlacement[];
 } = {}) {
   const { search, navigate, setSeoMeta } = useRouter();
   const params = new URLSearchParams(search);
@@ -296,15 +302,27 @@ export function DirectoryPage({
         ) : (
           <>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {servers.map((srv) => (
+              {servers.slice(0, 3).map((srv) => (
                 <ServerCard key={srv.id} server={srv} />
               ))}
             </div>
+
+            <InListAd ads={inListAds} />
+
+            {servers.length > 3 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mt-6">
+                {servers.slice(3).map((srv) => (
+                  <ServerCard key={srv.id} server={srv} />
+                ))}
+              </div>
+            )}
 
             <MobileInlineAd
               placement={mobileInlinePlacement}
               leftPlacement={leftPlacement}
               rightPlacement={rightPlacement}
+              leftAds={leftAds}
+              rightAds={rightAds}
             />
 
             {/* Pagination */}

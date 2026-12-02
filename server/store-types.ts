@@ -54,6 +54,17 @@ export interface BankSettingsRecord {
   updated_by?: EntityId | null;
 }
 
+export type AdAreaKey =
+  | 'top_banner'
+  | 'right_sidebar'
+  | 'left_sidebar'
+  | 'entry_popup'
+  | 'center_area'
+  | 'in_list'
+  | 'above_footer';
+
+export type AdDurationType = 'daily' | 'weekly' | 'monthly';
+
 export type AdPlacementSlotKey =
   | 'desktop_left'
   | 'desktop_right'
@@ -66,9 +77,19 @@ export type AdPlacementSlotKey =
   | 'home_slider_2'
   | 'home_slider_3'
   | 'home_slider_4'
-  | 'home_slider_5';
+  | 'home_slider_5'
+  | 'center_area'
+  | 'in_list'
+  | 'above_footer';
 
-export type AdProductKey = 'wide_package' | 'popup_ad' | 'slider_ad';
+export type SellableAdProductKey =
+  | 'wide_package'
+  | 'popup_ad'
+  | 'slider_ad'
+  | 'in_list'
+  | 'above_footer';
+
+export type AdProductKey = SellableAdProductKey | 'multi_space' | AdAreaKey;
 
 export type AdOrderPaymentStatus = 'pending' | 'paid' | 'failed' | 'rejected' | 'cancelled';
 
@@ -81,21 +102,171 @@ export type AdOrderStatus =
   | 'cancelled'
   | 'expired';
 
+export type AdItemApprovalStatus = 'pending' | 'approved' | 'rejected' | 'unpublished';
+
+export interface AdProductAreaDetail {
+  area_key: AdAreaKey;
+  slot_key: AdPlacementSlotKey;
+  name: string;
+  description: string;
+  dimensions_text: string;
+  supported_ratios: string;
+}
+
+export interface AdSpaceActiveAdSummary {
+  source: 'order_item' | 'direct';
+  id: number;
+  order_id?: number;
+  order_code?: string;
+  server_name?: string;
+  title: string;
+  image_url: string;
+  target_url: string;
+  starts_at: string | null;
+  ends_at: string | null;
+  status: string;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+}
+
 export interface PublicAdProductRecord {
   id: number;
-  product_key: AdProductKey;
+  product_key: SellableAdProductKey | string;
   name: string;
   description: string;
   price_tl: number;
   duration_days: number;
   is_active: boolean;
+  is_for_sale: boolean;
+  max_concurrent_ads: number;
+  active_ads_count: number;
+  reserved_ads_count: number;
   is_available: boolean;
-  availability_status: 'Müsait' | 'Müsait Değil';
+  availability_status: 'Müsait' | 'Dolu' | 'Pasif';
+  area_keys: AdAreaKey[];
+  slot_keys: AdPlacementSlotKey[];
+  dimensions_text: string;
+  supported_ratios: string;
   sort_order: number;
+  area_details: AdProductAreaDetail[];
 }
 
 export interface AdminAdProductRecord extends PublicAdProductRecord {
-  slot_keys: AdPlacementSlotKey[];
+  updated_at: string;
+  stats: {
+    impressions: number;
+    clicks: number;
+    ctr: number;
+  };
+  active_ads: AdSpaceActiveAdSummary[];
+  direct_placement: AdPlacementRecord | null;
+  direct_placements: AdPlacementRecord[];
+}
+
+export interface AdminAdProductBannerCreativeInput {
+  image_url?: string;
+  title?: string;
+  subtitle?: string;
+  target_url?: string;
+}
+
+export interface AdminAdProductUpdateInput {
+  name?: string;
+  description?: string;
+  price_tl?: number;
+  is_active?: boolean;
+  is_for_sale?: boolean;
+  max_concurrent_ads?: number;
+  banner_is_active?: boolean;
+  title?: string;
+  subtitle?: string;
+  image_url?: string;
+  target_url?: string;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  popup_cooldown_hours?: number;
+  status?: 'active' | 'inactive' | 'expired';
+  area_creatives?: Partial<Record<AdAreaKey, AdminAdProductBannerCreativeInput>>;
+}
+
+export interface AdSpaceRecord {
+  id: number;
+  area_key: AdAreaKey;
+  slot_key: AdPlacementSlotKey;
+  name: string;
+  description: string;
+  dimensions_text: string;
+  supported_ratios: string;
+  daily_price_tl: number;
+  weekly_price_tl: number;
+  monthly_price_tl: number;
+  area_is_active: boolean;
+  is_for_sale: boolean;
+  max_concurrent_ads: number;
+  active_ads_count: number;
+  reserved_ads_count: number;
+  is_available: boolean;
+  availability_status: 'Müsait' | 'Dolu' | 'Pasif';
+  display_order: number;
+  updated_at: string;
+  direct_placement: AdPlacementRecord | null;
+  stats: {
+    impressions: number;
+    clicks: number;
+    ctr: number;
+  };
+  active_ads: AdSpaceActiveAdSummary[];
+}
+
+export interface AdminAdSpaceUpdateInput {
+  name?: string;
+  description?: string;
+  dimensions_text?: string;
+  supported_ratios?: string;
+  daily_price_tl?: number;
+  weekly_price_tl?: number;
+  monthly_price_tl?: number;
+  area_is_active?: boolean;
+  is_for_sale?: boolean;
+  max_concurrent_ads?: number;
+  // Optional direct banner fields on the area's canonical placement
+  is_active?: boolean;
+  title?: string;
+  subtitle?: string;
+  image_url?: string;
+  target_url?: string;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  popup_cooldown_hours?: number;
+  status?: 'active' | 'inactive' | 'expired';
+}
+
+export interface AdOrderItemRecord {
+  id: number;
+  order_id: number;
+  area_key: AdAreaKey;
+  slot_key: AdPlacementSlotKey;
+  area_name_snapshot: string;
+  duration_type: AdDurationType;
+  duration_days: number;
+  unit_price_tl: number;
+  ad_title: string;
+  ad_description: string;
+  image_url: string;
+  image_asset_id: number | null;
+  target_url: string;
+  approval_status: AdItemApprovalStatus;
+  item_status: AdOrderStatus;
+  starts_at: string | null;
+  ends_at: string | null;
+  impressions_served: number;
+  last_served_at: string | null;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  active_days: number;
+  created_at: string;
   updated_at: string;
 }
 
@@ -103,8 +274,8 @@ export interface UserAdOrderRecord {
   id: number;
   order_code: string;
   user_id: EntityId;
-  product_id: number;
-  product_key: AdProductKey;
+  product_id: number | null;
+  product_key: string;
   product_name_snapshot: string;
   server_name: string;
   contact_name: string;
@@ -125,6 +296,11 @@ export interface UserAdOrderRecord {
   ends_at: string | null;
   admin_note: string | null;
   rejection_reason: string | null;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  active_days: number;
+  items: AdOrderItemRecord[];
   created_at: string;
   updated_at: string;
 }
@@ -139,8 +315,35 @@ export interface AdminAdOrderRecord extends UserAdOrderRecord {
   user_email?: string;
 }
 
+export interface CreateAdOrderCreativeInput {
+  ad_title?: string;
+  ad_description?: string;
+  image_url?: string;
+  image_asset_id?: number | null;
+  target_url?: string;
+}
+
+export interface CreateAdOrderProductInput extends CreateAdOrderCreativeInput {
+  product_key: SellableAdProductKey;
+  area_creatives?: Partial<Record<AdAreaKey, CreateAdOrderCreativeInput>>;
+}
+
+export interface CreateAdOrderItemInput {
+  area_key: AdAreaKey;
+  duration_type?: AdDurationType;
+  ad_title?: string;
+  ad_description?: string;
+  image_url?: string;
+  image_asset_id?: number | null;
+  target_url?: string;
+}
+
 export interface CreateAdOrderInput {
-  product_key: AdProductKey;
+  product_key?: AdProductKey;
+  product_keys?: SellableAdProductKey[];
+  products?: CreateAdOrderProductInput[];
+  items?: CreateAdOrderItemInput[];
+  area_creatives?: Partial<Record<AdAreaKey, CreateAdOrderCreativeInput>>;
   server_name: string;
   contact_name: string;
   contact_info: string;
@@ -164,11 +367,19 @@ export type AdminAdOrderReviewAction =
 export interface AdPlacementRecord {
   id: number;
   slot_key: AdPlacementSlotKey;
+  area_key?: AdAreaKey | null;
   name: string;
   device_type: 'desktop' | 'mobile';
   is_active: boolean;
+  area_is_active?: boolean;
+  is_for_sale?: boolean;
+  daily_price_tl?: number;
+  weekly_price_tl?: number;
+  monthly_price_tl?: number;
+  max_concurrent_ads?: number;
   campaign_id: number | null;
   order_id?: number | null;
+  order_item_id?: number | null;
   title: string;
   subtitle: string;
   image_url: string;
@@ -317,7 +528,10 @@ export interface DataStore {
     visitor_hash: string;
   }): Promise<boolean>;
   recordAdEvent(input: {
-    campaign_id: EntityId;
+    campaign_id?: EntityId | null;
+    order_id?: EntityId | null;
+    order_item_id?: EntityId | null;
+    area_key?: AdAreaKey | string | null;
     event_type: 'impression' | 'click';
     visitor_hash: string;
     device_type?: 'desktop' | 'mobile';
@@ -385,22 +599,26 @@ export interface DataStore {
     }
   ): Promise<BankSettingsRecord>;
 
-  // Ad Products & Orders
+  // Ad Spaces (7 Independent Areas) & Products & Orders
+  listPublicAdSpaces(): Promise<AdSpaceRecord[]>;
+  listAdminAdSpaces(): Promise<AdSpaceRecord[]>;
+  updateAdminAdSpace(
+    areaOrSlot: EntityId,
+    input: AdminAdSpaceUpdateInput
+  ): Promise<AdSpaceRecord | null>;
   listPublicAdProducts(): Promise<PublicAdProductRecord[]>;
   listAdminAdProducts(): Promise<AdminAdProductRecord[]>;
   updateAdminAdProduct(
     keyOrId: EntityId,
-    input: Partial<{
-      name: string;
-      description: string;
-      price_tl: number;
-      is_active: boolean;
-    }>
+    input: AdminAdProductUpdateInput
   ): Promise<AdminAdProductRecord | null>;
   createUserAdOrder(
     userId: EntityId,
     input: CreateAdOrderInput
-  ): Promise<{ ok: true; order: UserAdOrderRecord } | { ok: false; code: 'NOT_FOUND' | 'INACTIVE' | 'CONFLICT'; error: string }>;
+  ): Promise<
+    | { ok: true; order: UserAdOrderRecord }
+    | { ok: false; code: 'NOT_FOUND' | 'INACTIVE' | 'CONFLICT' | 'INVALID'; error: string }
+  >;
   listUserAdOrders(userId: EntityId): Promise<UserAdOrderRecord[]>;
   cancelUserAdOrder(userId: EntityId, orderId: EntityId): Promise<boolean>;
   listAdminAdOrders(): Promise<AdminAdOrderRecord[]>;
@@ -408,8 +626,32 @@ export interface DataStore {
     orderId: EntityId,
     adminId: EntityId,
     action: AdminAdOrderReviewAction,
-    opts?: { reason?: string | null; admin_note?: string | null; confirm_payment?: boolean }
-  ): Promise<{ ok: true; order: AdminAdOrderRecord } | { ok: false; code: 'NOT_FOUND' | 'PAYMENT_REQUIRED' | 'CONFLICT' | 'INVALID'; error: string }>;
+    opts?: {
+      reason?: string | null;
+      admin_note?: string | null;
+      confirm_payment?: boolean;
+      starts_at?: string | null;
+      ends_at?: string | null;
+      item_id?: number | null;
+    }
+  ): Promise<
+    | { ok: true; order: AdminAdOrderRecord }
+    | { ok: false; code: 'NOT_FOUND' | 'PAYMENT_REQUIRED' | 'CONFLICT' | 'INVALID'; error: string }
+  >;
+  reviewAdminAdOrderItem(
+    orderId: EntityId,
+    itemId: EntityId,
+    adminId: EntityId,
+    action: 'approve_and_activate' | 'pause' | 'reject' | 'unpublish',
+    opts?: {
+      reason?: string | null;
+      starts_at?: string | null;
+      ends_at?: string | null;
+    }
+  ): Promise<
+    | { ok: true; order: AdminAdOrderRecord }
+    | { ok: false; code: 'NOT_FOUND' | 'PAYMENT_REQUIRED' | 'CONFLICT' | 'INVALID'; error: string }
+  >;
 
   // Ad Placements & Expiration
   expireEndedAds(): Promise<{ expiredCampaigns: number; expiredPlacements: number }>;
@@ -419,6 +661,8 @@ export interface DataStore {
     slotOrId: EntityId,
     input: Partial<{
       is_active: boolean;
+      area_is_active: boolean;
+      is_for_sale: boolean;
       campaign_id: number | null;
       order_id: number | null;
       title: string;

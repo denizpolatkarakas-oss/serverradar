@@ -1322,6 +1322,9 @@ export function UserDashboardPage() {
                   <div className="space-y-4">
                     {adOrders.map((order) => {
                       const endsMs = order.ends_at ? parseTimestampUtcMs(order.ends_at) : null;
+                      const startsMs = order.starts_at ? parseTimestampUtcMs(order.starts_at) : null;
+                      const isScheduledFuture =
+                        order.order_status === 'active' && startsMs !== null && startsMs > Date.now();
                       const remainingMs = endsMs !== null ? endsMs - Date.now() : null;
                       const remainingLabel =
                         remainingMs !== null && remainingMs > 0
@@ -1332,13 +1335,18 @@ export function UserDashboardPage() {
 
                       const orderStatusBadge =
                         order.order_status === 'active'
-                          ? { text: 'Yayında (7 Gün)', cls: 'bg-emerald-500/15 text-emerald-300' }
+                          ? {
+                              text: isScheduledFuture
+                                ? `Onaylandı · Planlanan Başlangıç`
+                                : `Yayında (${order.duration_days} Gün)`,
+                              cls: 'bg-emerald-500/15 text-emerald-300',
+                            }
                           : order.order_status === 'awaiting_approval'
                             ? { text: 'Ödeme Onaylandı · Yayın Onayı Bekliyor', cls: 'bg-amber-500/15 text-amber-300' }
                             : order.order_status === 'pending_payment'
                               ? { text: 'Ödeme Bekleniyor', cls: 'bg-[#D4AF37]/15 text-[#E8C966]' }
                               : order.order_status === 'paused'
-                                ? { text: 'Duraklatıldı', cls: 'bg-amber-500/15 text-amber-300' }
+                                ? { text: 'Yayından Kaldırıldı', cls: 'bg-amber-500/15 text-amber-300' }
                                 : order.order_status === 'rejected'
                                   ? { text: 'Reddedildi', cls: 'bg-rose-500/15 text-rose-300' }
                                   : order.order_status === 'cancelled'
@@ -1359,6 +1367,8 @@ export function UserDashboardPage() {
                       const canCancelOrder =
                         order.order_status === 'pending_payment' ||
                         order.order_status === 'awaiting_approval';
+
+                      const orderItems = order.items ?? [];
 
                       return (
                         <div
@@ -1391,42 +1401,136 @@ export function UserDashboardPage() {
                                   <h3 className="font-display text-lg font-bold text-[#F5F2EB] mt-0.5">
                                     {order.server_name}
                                   </h3>
-                                  <p className="font-mono-tabular text-xs text-[#9A958C]">
-                                    {formatTL(order.price_tl)} · {order.duration_days} Gün Sabit Yayın
-                                  </p>
+                                    <p className="font-mono-tabular text-xs text-[#9A958C]">
+                                      Toplam: {formatTL(order.price_tl)} · Sabit Yayın Süresi: 7 Gün
+                                    </p>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                                    <span className={`px-2.5 py-1 rounded font-semibold ${orderStatusBadge.cls}`}>
+                                      {orderStatusBadge.text}
+                                    </span>
+                                    <span className={`px-2.5 py-1 rounded font-medium ${paymentStatusBadge.cls}`}>
+                                      {paymentStatusBadge.text}
+                                    </span>
+                                  </div>
                                 </div>
 
-                                <div className="flex flex-wrap items-center gap-2 text-xs">
-                                  <span className={`px-2.5 py-1 rounded font-semibold ${orderStatusBadge.cls}`}>
-                                    {orderStatusBadge.text}
-                                  </span>
-                                  <span className={`px-2.5 py-1 rounded font-medium ${paymentStatusBadge.cls}`}>
-                                    {paymentStatusBadge.text}
-                                  </span>
-                                </div>
-                              </div>
+                                <div className="text-sm font-medium text-[#E8E6E1]">{order.ad_title}</div>
+                                {order.ad_description && (
+                                  <p className="text-xs text-[#9A958C]">{order.ad_description}</p>
+                                )}
 
-                              <div className="text-sm font-medium text-[#E8E6E1]">{order.ad_title}</div>
-                              {order.ad_description && (
-                                <p className="text-xs text-[#9A958C]">{order.ad_description}</p>
-                              )}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-[#9A958C] pt-1">
+                                  <div>
+                                    Hedef URL: <span className="text-[#D1CCC2] break-all">{order.target_url}</span>
+                                  </div>
+                                  <div>
+                                    Ödeme: <span className="text-[#D1CCC2]">{order.payment_method === 'eft' ? 'EFT' : 'Banka Havalesi'}</span> · Gönderen: <span className="text-[#D1CCC2]">{order.sender_name}</span>
+                                  </div>
+                                  <div>
+                                    İletişim: <span className="text-[#D1CCC2]">{order.contact_name}</span> ({order.contact_info})
+                                  </div>
+                                  <div>
+                                    Oluşturulma: <span className="font-mono-tabular text-[#D1CCC2]">{formatDateTimeTr(order.created_at)}</span>
+                                  </div>
+                                </div>
 
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-[#9A958C] pt-1">
-                                <div>
-                                  Hedef URL: <span className="text-[#D1CCC2] break-all">{order.target_url}</span>
+                                {/* Order-level real-time stats */}
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
+                                  <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2">
+                                    <div className="text-[10px] text-[#9A958C]">Gösterim</div>
+                                    <div className="font-mono-tabular text-sm font-bold text-[#F5F2EB]">
+                                      {order.impressions ?? 0}
+                                    </div>
+                                  </div>
+                                  <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2">
+                                    <div className="text-[10px] text-[#9A958C]">Tıklama</div>
+                                    <div className="font-mono-tabular text-sm font-bold text-[#F5F2EB]">
+                                      {order.clicks ?? 0}
+                                    </div>
+                                  </div>
+                                  <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2">
+                                    <div className="text-[10px] text-[#9A958C]">CTR</div>
+                                    <div className="font-mono-tabular text-sm font-bold text-[#E8C966]">
+                                      %{order.ctr ?? 0}
+                                    </div>
+                                  </div>
+                                  <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2">
+                                    <div className="text-[10px] text-[#9A958C]">Aktif Yayın</div>
+                                    <div className="font-mono-tabular text-sm font-bold text-emerald-300">
+                                      {order.active_days ?? 0} Gün
+                                    </div>
+                                  </div>
                                 </div>
-                                <div>
-                                  Ödeme: <span className="text-[#D1CCC2]">{order.payment_method === 'eft' ? 'EFT' : 'Banka Havalesi'}</span> · Gönderen: <span className="text-[#D1CCC2]">{order.sender_name}</span>
-                                </div>
-                                <div>
-                                  İletişim: <span className="text-[#D1CCC2]">{order.contact_name}</span> ({order.contact_info})
-                                </div>
-                                <div>
-                                  Oluşturulma: <span className="font-mono-tabular text-[#D1CCC2]">{formatDateTimeTr(order.created_at)}</span>
-                                </div>
-                              </div>
 
-                              {order.order_status === 'active' && order.starts_at && order.ends_at && (
+                                {/* Itemized Ad Areas */}
+                                {orderItems.length > 0 && (
+                                  <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-3 space-y-2">
+                                    <div className="text-[11px] font-semibold text-[#E8C966]">
+                                      Yayınlanan Reklam Alanları ({orderItems.length}) · Sabit 7 Gün
+                                    </div>
+                                    <div className="space-y-1.5">
+                                      {orderItems.map((item) => {
+                                        const isWideItem =
+                                          item.area_key === 'top_banner' ||
+                                          item.area_key === 'left_sidebar' ||
+                                          item.area_key === 'right_sidebar';
+                                        const durText = `${item.duration_days || 7} Gün (Sabit)`;
+                                        return (
+                                          <div
+                                            key={item.id}
+                                            className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-[#101218] border border-white/[0.05] rounded px-2.5 py-1.5"
+                                          >
+                                            <div className="min-w-0">
+                                              <span className="font-semibold text-[#F5F2EB]">
+                                                {item.area_name_snapshot}
+                                              </span>
+                                              {isWideItem && (
+                                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966] text-[10px]">
+                                                  Yan + Üst Paket
+                                                </span>
+                                              )}
+                                              <span className="text-[#9A958C] ml-1.5">
+                                                · {durText}
+                                              </span>
+                                              {item.starts_at && item.ends_at && (
+                                                <div className="font-mono-tabular text-[10px] text-[#9A958C]">
+                                                  {formatDateTimeTr(item.starts_at)} –{' '}
+                                                  {formatDateTimeTr(item.ends_at)}
+                                                </div>
+                                              )}
+                                            </div>
+                                            <div className="flex items-center gap-3 font-mono-tabular text-[11px] shrink-0">
+                                              <span className="text-[#D1CCC2]">
+                                                {item.impressions ?? 0} göst.
+                                              </span>
+                                              <span className="text-[#D1CCC2]">
+                                                {item.clicks ?? 0} tık
+                                              </span>
+                                              <span className="text-[#E8C966]">%{item.ctr ?? 0}</span>
+                                              <span
+                                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                                  item.item_status === 'active'
+                                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                                    : item.item_status === 'paused'
+                                                      ? 'bg-amber-500/15 text-amber-300'
+                                                      : item.item_status === 'rejected'
+                                                        ? 'bg-rose-500/15 text-rose-300'
+                                                        : 'bg-white/10 text-[#9A958C]'
+                                                }`}
+                                              >
+                                                {getStatusLabel(item.item_status)}
+                                              </span>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                              {order.starts_at && order.ends_at && (
                                 <div className="rounded-lg bg-emerald-950/25 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-300 flex flex-wrap items-center justify-between gap-2">
                                   <span className="font-mono-tabular inline-flex items-center gap-1.5">
                                     <Clock className="w-3.5 h-3.5" />

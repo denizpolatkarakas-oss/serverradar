@@ -1,8 +1,9 @@
 import { ArrowRight, Calendar, ChevronRight, Crown, Flame, Layers, Search, Sparkles, TrendingUp } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { AdBanner } from '../components/AdBanner.tsx';
-import { HomeAdSlider, MobileInlineAd } from '../components/AdPlacements.tsx';
+import { HomeAdSlider, InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
+import { hasUsablePlacement } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, formatDateTr } from '../lib/api.ts';
 import type {
@@ -41,12 +42,18 @@ export function HomePage({
   mobileInlinePlacement,
   leftPlacement,
   rightPlacement,
+  leftAds,
+  rightAds,
   sliderPlacements,
+  inListAds,
 }: {
   mobileInlinePlacement?: AdPlacement;
   leftPlacement?: AdPlacement;
   rightPlacement?: AdPlacement;
+  leftAds?: AdPlacement[];
+  rightAds?: AdPlacement[];
   sliderPlacements?: Array<AdPlacement | undefined>;
+  inListAds?: AdPlacement[];
 } = {}) {
   const { navigate, setSeoMeta } = useRouter();
   const [data, setData] = useState<HomeData | null>(null);
@@ -91,6 +98,12 @@ export function HomePage({
   };
 
   const activeBanner = data?.banners?.[0] ?? null;
+  const hasAnyMobileSideAd =
+    (leftAds?.some(hasUsablePlacement) ?? false) ||
+    (rightAds?.some(hasUsablePlacement) ?? false) ||
+    hasUsablePlacement(leftPlacement) ||
+    hasUsablePlacement(rightPlacement) ||
+    hasUsablePlacement(mobileInlinePlacement);
 
   // Enforce strict package priority & deduplication across homepage tiers:
   // 1. Premium -> 2. Öne Çıkan -> 3. Standart -> 4. Ücretsiz / Reklamsız
@@ -271,6 +284,9 @@ export function HomePage({
           )}
         </section>
 
+        {/* Liste İçi Reklam (Sunucu Listeleri Arası) */}
+        <InListAd ads={inListAds} />
+
         {/* 3. BÖLÜM: STANDART & ÜCRETSİZ SUNUCULAR (Diğer Sunucular) */}
         <section
           aria-label="Standart ve Ücretsiz Sunucular"
@@ -352,15 +368,22 @@ export function HomePage({
           )}
         </section>
 
-        {/* Ad Banner Slot */}
-        <section aria-label="Sponsorlu Reklam Alanı">
-          <AdBanner campaign={activeBanner} />
-          <MobileInlineAd
-            placement={mobileInlinePlacement}
-            leftPlacement={leftPlacement}
-            rightPlacement={rightPlacement}
-          />
-        </section>
+        {/* Ad Banner Slot (only mounted when banner or mobile side ad is active) */}
+        {(activeBanner || hasAnyMobileSideAd) && (
+          <section
+            aria-label="Sponsorlu Reklam Alanı"
+            className={!activeBanner ? 'lg:hidden' : undefined}
+          >
+            {activeBanner && <AdBanner campaign={activeBanner} />}
+            <MobileInlineAd
+              placement={mobileInlinePlacement}
+              leftPlacement={leftPlacement}
+              rightPlacement={rightPlacement}
+              leftAds={leftAds}
+              rightAds={rightAds}
+            />
+          </section>
+        )}
 
         {/* Server Categories */}
         <section>

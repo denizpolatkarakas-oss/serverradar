@@ -1,4 +1,4 @@
-import { ArrowRight, Megaphone } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { HOMEPAGE_BANNER_LAYOUT } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
@@ -55,11 +55,11 @@ export function AdBanner({ campaign }: AdBannerProps) {
     };
   }, [campaign]);
 
+  if (!campaign) {
+    return null;
+  }
+
   const handleClick = () => {
-    if (!campaign) {
-      navigate('/reklam');
-      return;
-    }
     apiRequest('/api/analytics/ad-event', {
       method: 'POST',
       body: JSON.stringify({
@@ -79,32 +79,6 @@ export function AdBanner({ campaign }: AdBannerProps) {
       }
     }
   };
-
-  if (!campaign) {
-    return (
-      <div className="rounded-xl border border-[#D4AF37]/30 bg-[#10131C] p-6 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
-        <div className="space-y-2">
-          <div className="flex items-center gap-2 text-xs font-medium text-[#E8C966]">
-            <Megaphone className="w-4 h-4" />
-            <span>Ana Sayfa Sponsorluk Alanı</span>
-          </div>
-          <h3 className="font-display text-xl sm:text-2xl font-bold text-[#F5F2EB]">
-            Sunucunuzu Binlerce Metin2 Oyuncusuna Tanıtın
-          </h3>
-          <p className="text-sm text-[#A8A298] max-w-2xl">
-            Gerçek zamanlı gösterim ve tıklama oranlarıyla ölçümlenen sponsorlu afiş alanını hemen ayırtın.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => navigate('/reklam')}
-          className="px-5 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold hover:bg-[#E8C966] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          Reklam Paketlerini İncele
-        </button>
-      </div>
-    );
-  }
 
   return (
     <div

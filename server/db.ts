@@ -420,6 +420,8 @@ export function initializeDatabase(): void {
   migrateSqliteAdsV2Schema();
   migrateSqliteAdOrdersSchema();
   migrateSqliteServerPackagesV3();
+  migrateSqliteAdSpacesV4();
+  migrateSqliteAdProductsV5();
   seedInitialData();
 }
 
@@ -798,13 +800,18 @@ function migrateSqliteAdOrdersSchema(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS ad_products (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      product_key TEXT NOT NULL UNIQUE CHECK (product_key IN ('wide_package', 'popup_ad', 'slider_ad')),
+      product_key TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       price_tl REAL NOT NULL DEFAULT 0 CHECK (price_tl >= 0),
       duration_days INTEGER NOT NULL DEFAULT 7 CHECK (duration_days = 7),
+      area_keys TEXT NOT NULL DEFAULT '[]',
       slot_keys TEXT NOT NULL DEFAULT '[]',
+      dimensions_text TEXT NOT NULL DEFAULT '',
+      supported_ratios TEXT NOT NULL DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1,
+      is_for_sale INTEGER NOT NULL DEFAULT 1,
+      max_concurrent_ads INTEGER NOT NULL DEFAULT 3,
       sort_order INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -869,6 +876,651 @@ function migrateSqliteAdOrdersSchema(): void {
   const placeSet = new Set(placeCols.map((c) => c.name));
   if (!placeSet.has('order_id')) {
     db.exec('ALTER TABLE ad_placements ADD COLUMN order_id INTEGER REFERENCES ad_orders(id) ON DELETE SET NULL;');
+  }
+}
+
+function migrateSqliteAdSpacesV4(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      key TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  // 1. Ensure ad_placements has V4 area management columns
+  const placeCols = db.prepare('PRAGMA table_info(ad_placements)').all() as Array<{ name: string }>;
+  const placeSet = new Set(placeCols.map((c) => c.name));
+  const placeAdditions: Array<[string, string]> = [
+    ['area_key', 'TEXT'],
+    ['area_is_active', 'INTEGER NOT NULL DEFAULT 1'],
+    ['is_for_sale', 'INTEGER NOT NULL DEFAULT 1'],
+    ['daily_price_tl', 'REAL NOT NULL DEFAULT 250'],
+    ['weekly_price_tl', 'REAL NOT NULL DEFAULT 1200'],
+    ['monthly_price_tl', 'REAL NOT NULL DEFAULT 4000'],
+    ['max_concurrent_ads', 'INTEGER NOT NULL DEFAULT 3'],
+    ['description', "TEXT NOT NULL DEFAULT ''"],
+    ['dimensions_text', "TEXT NOT NULL DEFAULT ''"],
+    ['supported_ratios', "TEXT NOT NULL DEFAULT ''"],
+    ['display_order', 'INTEGER NOT NULL DEFAULT 0'],
+    ['order_item_id', 'INTEGER'],
+  ];
+  for (const [colName, colDef] of placeAdditions) {
+    if (!placeSet.has(colName)) {
+      db.exec(`ALTER TABLE ad_placements ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+
+  // Ensure canonical 7 area rows exist on ad_placements
+  const insAreaSlot = db.prepare(`
+    INSERT OR IGNORE INTO ad_placements (
+      slot_key, area_key, name, device_type, is_active, area_is_active, is_for_sale,
+      daily_price_tl, weekly_price_tl, monthly_price_tl, max_concurrent_ads,
+      description, dimensions_text, supported_ratios, display_order, status, popup_cooldown_hours
+    ) VALUES (?, ?, ?, 'desktop', 0, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'inactive', 12)
+  `);
+
+  const areaSeeds: Array<{
+    slotKey: string;
+    areaKey: string;
+    name: string;
+    daily: number;
+    weekly: number;
+    monthly: number;
+    maxAds: number;
+    desc: string;
+    dims: string;
+    ratios: string;
+    order: number;
+  }> = [
+    {
+      slotKey: 'desktop_top',
+      areaKey: 'top_banner',
+      name: 'Üst Banner Reklamı',
+      daily: 350,
+      weekly: 1750,
+      monthly: 6000,
+      maxAds: 3,
+      desc: 'Ana sayfada header ve navigasyon menüsünün hemen altında yer alan geniş yatay reklam alanı.',
+      dims: '1200×180 px',
+      ratios: '21:4 · 6:1 Yatay Banner',
+      order: 1,
+    },
+    {
+      slotKey: 'desktop_left',
+      areaKey: 'left_sidebar',
+      name: 'Sol Sidebar Reklamı',
+      daily: 250,
+      weekly: 1250,
+      monthly: 4200,
+      maxAds: 3,
+      desc: 'Ana sayfanın sol dikey sütununda sabitlenen vitrin alanı; mobilde uyumlu vitrin olarak gösterilir.',
+      dims: '240×680 px',
+      ratios: '1:3 · 9:16 Dikey Skyscraper',
+      order: 2,
+    },
+    {
+      slotKey: 'desktop_right',
+      areaKey: 'right_sidebar',
+      name: 'Sağ Sidebar Reklamı',
+      daily: 250,
+      weekly: 1250,
+      monthly: 4200,
+      maxAds: 3,
+      desc: 'Ana sayfanın sağ dikey sütununda sabitlenen vitrin alanı; mobilde uyumlu vitrin olarak gösterilir.',
+      dims: '240×680 px',
+      ratios: '1:3 · 9:16 Dikey Skyscraper',
+      order: 3,
+    },
+    {
+      slotKey: 'desktop_popup',
+      areaKey: 'entry_popup',
+      name: 'Giriş Popup Reklamı',
+      daily: 300,
+      weekly: 1500,
+      monthly: 5000,
+      maxAds: 2,
+      desc: 'Kullanıcı siteye giriş yaptığında merkezde açılan büyük görsel popup penceresi.',
+      dims: '1280×720 px',
+      ratios: '16:9 · 4:3 Büyük Görsel',
+      order: 4,
+    },
+    {
+      slotKey: 'center_area',
+      areaKey: 'center_area',
+      name: 'Orta Alan Reklamı',
+      daily: 400,
+      weekly: 2000,
+      monthly: 6800,
+      maxAds: 5,
+      desc: 'Ana sayfanın orta bölümünde sunucu vitrinlerinin arasında yer alan geniş ve dönüşümlü reklam alanı.',
+      dims: '1280×540 px',
+      ratios: '16:9 · 21:9 Geniş Afiş',
+      order: 5,
+    },
+    {
+      slotKey: 'in_list',
+      areaKey: 'in_list',
+      name: 'Liste İçi Reklam',
+      daily: 200,
+      weekly: 1000,
+      monthly: 3500,
+      maxAds: 3,
+      desc: 'Sunucu listelerinin ve rehber kartlarının arasında akışı bozmadan yer alan yatay sunucu tarzı reklam.',
+      dims: '1200×220 px',
+      ratios: '5:1 · 16:3 Yatay Liste Kartı',
+      order: 6,
+    },
+    {
+      slotKey: 'above_footer',
+      areaKey: 'above_footer',
+      name: 'Footer Üstü Reklamı',
+      daily: 220,
+      weekly: 1100,
+      monthly: 3800,
+      maxAds: 3,
+      desc: 'Sayfanın en altındaki footer bölümünün hemen üzerinde yer alan tam genişlikte yatay kapanış bannerı.',
+      dims: '1280×200 px',
+      ratios: '6:1 · 16:3 Geniş Yatay Banner',
+      order: 7,
+    },
+  ];
+
+  for (const seed of areaSeeds) {
+    insAreaSlot.run(
+      seed.slotKey,
+      seed.areaKey,
+      seed.name,
+      seed.daily,
+      seed.weekly,
+      seed.monthly,
+      seed.maxAds,
+      seed.desc,
+      seed.dims,
+      seed.ratios,
+      seed.order
+    );
+  }
+
+  // Always drop the single-ad unique lock index so concurrent/rotating ads work up to max_concurrent_ads
+  db.exec('DROP INDEX IF EXISTS idx_ad_slot_reservations_unique_busy;');
+
+  // Create ad_order_items table if missing
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ad_order_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL REFERENCES ad_orders(id) ON DELETE CASCADE,
+      area_key TEXT NOT NULL CHECK (area_key IN ('top_banner','right_sidebar','left_sidebar','entry_popup','center_area','in_list','above_footer')),
+      slot_key TEXT NOT NULL,
+      area_name_snapshot TEXT NOT NULL,
+      duration_type TEXT NOT NULL DEFAULT 'weekly' CHECK (duration_type IN ('daily','weekly','monthly')),
+      duration_days INTEGER NOT NULL DEFAULT 7 CHECK (duration_days >= 1),
+      unit_price_tl REAL NOT NULL DEFAULT 0 CHECK (unit_price_tl >= 0),
+      ad_title TEXT NOT NULL DEFAULT '',
+      ad_description TEXT NOT NULL DEFAULT '',
+      image_url TEXT NOT NULL DEFAULT '',
+      image_asset_id INTEGER REFERENCES ad_media_assets(id) ON DELETE SET NULL,
+      target_url TEXT NOT NULL DEFAULT '',
+      approval_status TEXT NOT NULL DEFAULT 'pending' CHECK (approval_status IN ('pending','approved','rejected','unpublished')),
+      item_status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (item_status IN ('pending_payment','awaiting_approval','active','paused','rejected','cancelled','expired')),
+      starts_at TEXT,
+      ends_at TEXT,
+      impressions_served INTEGER NOT NULL DEFAULT 0,
+      last_served_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_ad_order_items_order ON ad_order_items(order_id);
+    CREATE INDEX IF NOT EXISTS idx_ad_order_items_area_status ON ad_order_items(area_key, approval_status, item_status, starts_at, ends_at);
+  `);
+
+  const applied = db
+    .prepare("SELECT 1 FROM schema_migrations WHERE key = 'ad_spaces_v4'")
+    .get();
+  if (applied) return;
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN;');
+  try {
+    // Backfill defaults onto existing placement rows
+    const updAreaDefaults = db.prepare(`
+      UPDATE ad_placements
+      SET area_key = ?,
+          name = CASE WHEN area_key IS NULL THEN ? ELSE name END,
+          daily_price_tl = CASE WHEN area_key IS NULL THEN ? ELSE daily_price_tl END,
+          weekly_price_tl = CASE WHEN area_key IS NULL THEN ? ELSE weekly_price_tl END,
+          monthly_price_tl = CASE WHEN area_key IS NULL THEN ? ELSE monthly_price_tl END,
+          max_concurrent_ads = CASE WHEN area_key IS NULL THEN ? ELSE max_concurrent_ads END,
+          description = CASE WHEN description = '' THEN ? ELSE description END,
+          dimensions_text = CASE WHEN dimensions_text = '' THEN ? ELSE dimensions_text END,
+          supported_ratios = CASE WHEN supported_ratios = '' THEN ? ELSE supported_ratios END,
+          display_order = CASE WHEN display_order = 0 THEN ? ELSE display_order END
+      WHERE slot_key = ?
+    `);
+    for (const seed of areaSeeds) {
+      updAreaDefaults.run(
+        seed.areaKey,
+        seed.name,
+        seed.daily,
+        seed.weekly,
+        seed.monthly,
+        seed.maxAds,
+        seed.desc,
+        seed.dims,
+        seed.ratios,
+        seed.order,
+        seed.slotKey
+      );
+    }
+
+    db.exec(`
+      UPDATE ad_placements SET area_key = 'top_banner' WHERE slot_key = 'mobile_top' AND area_key IS NULL;
+      UPDATE ad_placements SET area_key = 'right_sidebar' WHERE slot_key = 'mobile_inline' AND area_key IS NULL;
+      UPDATE ad_placements SET area_key = 'entry_popup' WHERE slot_key = 'mobile_popup' AND area_key IS NULL;
+      UPDATE ad_placements SET area_key = 'center_area' WHERE slot_key IN ('home_slider_1','home_slider_2','home_slider_3','home_slider_4','home_slider_5') AND area_key IS NULL;
+    `);
+
+    // Rebuild ad_orders to drop rigid product_key and duration_days=7 CHECK constraints & make product_id nullable
+    db.exec(`
+      CREATE TABLE ad_orders_v4_tmp (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_code TEXT NOT NULL UNIQUE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        product_id INTEGER REFERENCES ad_products(id) ON DELETE SET NULL,
+        product_key TEXT NOT NULL DEFAULT 'multi_space',
+        product_name_snapshot TEXT NOT NULL,
+        allocated_slots TEXT NOT NULL DEFAULT '[]',
+        server_name TEXT NOT NULL,
+        contact_name TEXT NOT NULL,
+        contact_info TEXT NOT NULL,
+        ad_title TEXT NOT NULL,
+        ad_description TEXT NOT NULL DEFAULT '',
+        image_url TEXT NOT NULL,
+        image_asset_id INTEGER REFERENCES ad_media_assets(id) ON DELETE SET NULL,
+        target_url TEXT NOT NULL,
+        price_tl REAL NOT NULL CHECK (price_tl >= 0),
+        duration_days INTEGER NOT NULL DEFAULT 7 CHECK (duration_days >= 1),
+        payment_method TEXT NOT NULL DEFAULT 'bank_transfer' CHECK (payment_method IN ('bank_transfer', 'eft')),
+        sender_name TEXT NOT NULL DEFAULT '',
+        payment_status TEXT NOT NULL DEFAULT 'pending' CHECK (payment_status IN ('pending', 'paid', 'failed', 'rejected', 'cancelled')),
+        order_status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (order_status IN ('pending_payment', 'awaiting_approval', 'active', 'paused', 'rejected', 'cancelled', 'expired')),
+        reservation_expires_at TEXT,
+        starts_at TEXT,
+        ends_at TEXT,
+        admin_note TEXT,
+        rejection_reason TEXT,
+        payment_verified_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        payment_verified_at TEXT,
+        approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        approved_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      INSERT INTO ad_orders_v4_tmp (
+        id, order_code, user_id, product_id, product_key, product_name_snapshot,
+        allocated_slots, server_name, contact_name, contact_info, ad_title,
+        ad_description, image_url, image_asset_id, target_url, price_tl,
+        duration_days, payment_method, sender_name, payment_status, order_status,
+        reservation_expires_at, starts_at, ends_at, admin_note, rejection_reason,
+        payment_verified_by, payment_verified_at, approved_by, approved_at,
+        created_at, updated_at
+      )
+      SELECT
+        id, order_code, user_id, product_id, product_key, product_name_snapshot,
+        allocated_slots, server_name, contact_name, contact_info, ad_title,
+        ad_description, image_url, image_asset_id, target_url, price_tl,
+        duration_days, payment_method, sender_name, payment_status, order_status,
+        reservation_expires_at, starts_at, ends_at, admin_note, rejection_reason,
+        payment_verified_by, payment_verified_at, approved_by, approved_at,
+        created_at, updated_at
+      FROM ad_orders;
+
+      DROP TABLE ad_orders;
+      ALTER TABLE ad_orders_v4_tmp RENAME TO ad_orders;
+
+      CREATE INDEX IF NOT EXISTS idx_ad_orders_user ON ad_orders(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ad_orders_status ON ad_orders(order_status, payment_status, created_at DESC);
+    `);
+
+    // Rebuild advertisement_events so campaign_id can be NULL and order_id/order_item_id/area_key are tracked
+    const evCols = db.prepare('PRAGMA table_info(advertisement_events)').all() as Array<{ name: string }>;
+    const evSet = new Set(evCols.map((c) => c.name));
+    if (!evSet.has('order_item_id')) {
+      db.exec(`
+        CREATE TABLE advertisement_events_v4_tmp (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id INTEGER REFERENCES advertising_campaigns(id) ON DELETE CASCADE,
+          order_id INTEGER REFERENCES ad_orders(id) ON DELETE CASCADE,
+          order_item_id INTEGER REFERENCES ad_order_items(id) ON DELETE CASCADE,
+          area_key TEXT,
+          event_type TEXT NOT NULL CHECK (event_type IN ('impression', 'click')),
+          visitor_hash TEXT NOT NULL,
+          device_type TEXT NOT NULL DEFAULT 'desktop' CHECK (device_type IN ('desktop', 'mobile')),
+          placement_slot TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO advertisement_events_v4_tmp (
+          id, campaign_id, event_type, visitor_hash, device_type, placement_slot, created_at
+        )
+        SELECT id, campaign_id, event_type, visitor_hash, device_type, placement_slot, created_at
+        FROM advertisement_events;
+
+        DROP TABLE advertisement_events;
+        ALTER TABLE advertisement_events_v4_tmp RENAME TO advertisement_events;
+
+        CREATE INDEX IF NOT EXISTS idx_ad_events_campaign ON advertisement_events(campaign_id, event_type);
+        CREATE INDEX IF NOT EXISTS idx_ad_events_order ON advertisement_events(order_id, event_type);
+        CREATE INDEX IF NOT EXISTS idx_ad_events_order_item ON advertisement_events(order_item_id, event_type);
+        CREATE INDEX IF NOT EXISTS idx_ad_events_area ON advertisement_events(area_key, event_type, created_at);
+      `);
+    }
+
+    // Backfill ad_order_items for any legacy ad_orders rows that don't yet have items
+    const legacyOrders = db.prepare(`
+      SELECT * FROM ad_orders o
+      WHERE NOT EXISTS (SELECT 1 FROM ad_order_items i WHERE i.order_id = o.id)
+    `).all() as Array<Record<string, unknown>>;
+
+    const insOrderItem = db.prepare(`
+      INSERT INTO ad_order_items (
+        order_id, area_key, slot_key, area_name_snapshot, duration_type, duration_days,
+        unit_price_tl, ad_title, ad_description, image_url, image_asset_id, target_url,
+        approval_status, item_status, starts_at, ends_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'weekly', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const slotToArea = (slot: string): { areaKey: string; slotKey: string; areaName: string } => {
+      if (slot === 'desktop_top' || slot === 'mobile_top') {
+        return { areaKey: 'top_banner', slotKey: 'desktop_top', areaName: 'Üst Banner Reklamı' };
+      }
+      if (slot === 'desktop_left') {
+        return { areaKey: 'left_sidebar', slotKey: 'desktop_left', areaName: 'Sol Sidebar Reklamı' };
+      }
+      if (slot === 'desktop_right' || slot === 'mobile_inline') {
+        return { areaKey: 'right_sidebar', slotKey: 'desktop_right', areaName: 'Sağ Sidebar Reklamı' };
+      }
+      if (slot === 'desktop_popup' || slot === 'mobile_popup') {
+        return { areaKey: 'entry_popup', slotKey: 'desktop_popup', areaName: 'Giriş Popup Reklamı' };
+      }
+      if (slot === 'in_list') {
+        return { areaKey: 'in_list', slotKey: 'in_list', areaName: 'Liste İçi Reklam' };
+      }
+      if (slot === 'above_footer') {
+        return { areaKey: 'above_footer', slotKey: 'above_footer', areaName: 'Footer Üstü Reklamı' };
+      }
+      return { areaKey: 'center_area', slotKey: 'center_area', areaName: 'Orta Alan Reklamı' };
+    };
+
+    for (const o of legacyOrders) {
+      let slots: string[] = [];
+      try {
+        const parsed = JSON.parse(String(o.allocated_slots || '[]'));
+        if (Array.isArray(parsed)) slots = parsed.map(String);
+      } catch {
+        slots = [];
+      }
+      if (slots.length === 0) {
+        if (o.product_key === 'wide_package') slots = ['desktop_left', 'desktop_right', 'desktop_top'];
+        else if (o.product_key === 'popup_ad') slots = ['desktop_popup'];
+        else slots = ['center_area'];
+      }
+      const uniqueAreas = new Map<string, { areaKey: string; slotKey: string; areaName: string }>();
+      for (const s of slots) {
+        const mapped = slotToArea(s);
+        if (!uniqueAreas.has(mapped.areaKey)) uniqueAreas.set(mapped.areaKey, mapped);
+      }
+      const areaList = Array.from(uniqueAreas.values());
+      const unitPrice = areaList.length > 0 ? Number((Number(o.price_tl || 0) / areaList.length).toFixed(2)) : 0;
+      const oStatus = String(o.order_status || 'pending_payment');
+      const appStatus =
+        oStatus === 'active' || oStatus === 'expired'
+          ? 'approved'
+          : oStatus === 'rejected'
+            ? 'rejected'
+            : oStatus === 'paused'
+              ? 'unpublished'
+              : 'pending';
+      for (const a of areaList) {
+        insOrderItem.run(
+          Number(o.id),
+          a.areaKey,
+          a.slotKey,
+          a.areaName,
+          Math.max(1, Number(o.duration_days || 7)),
+          unitPrice,
+          String(o.ad_title || ''),
+          String(o.ad_description || ''),
+          String(o.image_url || ''),
+          o.image_asset_id != null ? Number(o.image_asset_id) : null,
+          String(o.target_url || ''),
+          appStatus,
+          oStatus,
+          o.starts_at != null ? String(o.starts_at) : null,
+          o.ends_at != null ? String(o.ends_at) : null,
+          String(o.created_at || new Date().toISOString()),
+          String(o.updated_at || new Date().toISOString())
+        );
+      }
+    }
+
+    db.prepare("INSERT INTO schema_migrations (key) VALUES ('ad_spaces_v4')").run();
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+function migrateSqliteAdProductsV5(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      key TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  // Ensure mobile mirrors and slider rows always have their area_key populated
+  db.exec(`
+    UPDATE ad_placements SET area_key = 'top_banner' WHERE slot_key = 'mobile_top' AND (area_key IS NULL OR area_key = '');
+    UPDATE ad_placements SET area_key = 'right_sidebar' WHERE slot_key = 'mobile_inline' AND (area_key IS NULL OR area_key = '');
+    UPDATE ad_placements SET area_key = 'entry_popup' WHERE slot_key = 'mobile_popup' AND (area_key IS NULL OR area_key = '');
+    UPDATE ad_placements SET area_key = 'center_area' WHERE slot_key IN ('home_slider_1','home_slider_2','home_slider_3','home_slider_4','home_slider_5') AND (area_key IS NULL OR area_key = '');
+  `);
+
+  const prodCols = db.prepare('PRAGMA table_info(ad_products)').all() as Array<{ name: string }>;
+  const prodColSet = new Set(prodCols.map((c) => c.name));
+  const prodSchemaRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ad_products'")
+    .get() as { sql?: string } | undefined;
+
+  const needsTableRebuild =
+    (prodSchemaRow?.sql && prodSchemaRow.sql.includes("'slider_ad')")) ||
+    !prodColSet.has('is_for_sale') ||
+    !prodColSet.has('max_concurrent_ads') ||
+    !prodColSet.has('area_keys') ||
+    !prodColSet.has('dimensions_text') ||
+    !prodColSet.has('supported_ratios');
+
+  if (needsTableRebuild) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN;');
+    try {
+      db.exec(`
+        CREATE TABLE ad_products_v5_tmp (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          product_key TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          price_tl REAL NOT NULL DEFAULT 0 CHECK (price_tl >= 0),
+          duration_days INTEGER NOT NULL DEFAULT 7 CHECK (duration_days = 7),
+          area_keys TEXT NOT NULL DEFAULT '[]',
+          slot_keys TEXT NOT NULL DEFAULT '[]',
+          dimensions_text TEXT NOT NULL DEFAULT '',
+          supported_ratios TEXT NOT NULL DEFAULT '',
+          is_active INTEGER NOT NULL DEFAULT 1,
+          is_for_sale INTEGER NOT NULL DEFAULT 1,
+          max_concurrent_ads INTEGER NOT NULL DEFAULT 3,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO ad_products_v5_tmp (
+          id, product_key, name, description, price_tl, duration_days,
+          slot_keys, is_active, sort_order, updated_at
+        )
+        SELECT
+          id, product_key, name, description, price_tl, 7,
+          slot_keys, is_active, sort_order, updated_at
+        FROM ad_products;
+
+        DROP TABLE ad_products;
+        ALTER TABLE ad_products_v5_tmp RENAME TO ad_products;
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  const applied = db
+    .prepare("SELECT 1 FROM schema_migrations WHERE key = 'ad_products_5model_v5'")
+    .get();
+  if (applied) return;
+
+  const getSpaceRow = (slotKey: string) =>
+    db
+      .prepare('SELECT weekly_price_tl, area_is_active, is_for_sale, max_concurrent_ads FROM ad_placements WHERE slot_key = ? LIMIT 1')
+      .get(slotKey) as
+      | { weekly_price_tl?: number; area_is_active?: number; is_for_sale?: number; max_concurrent_ads?: number }
+      | undefined;
+
+  const inListRow = getSpaceRow('in_list');
+  const aboveFooterRow = getSpaceRow('above_footer');
+
+  const upsertProduct = db.prepare(`
+    INSERT INTO ad_products (
+      product_key, name, description, price_tl, duration_days,
+      area_keys, slot_keys, dimensions_text, supported_ratios,
+      is_active, is_for_sale, max_concurrent_ads, sort_order
+    ) VALUES (?, ?, ?, ?, 7, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(product_key) DO UPDATE SET
+      name = CASE
+        WHEN ad_products.name IN ('Geniş Reklam Alanı Paketi (Sol + Sağ + Üst)', 'Orta Alan – Ana Sayfa Slider Reklamı')
+          THEN excluded.name
+        ELSE ad_products.name
+      END,
+      description = CASE WHEN TRIM(ad_products.description) = '' THEN excluded.description ELSE ad_products.description END,
+      area_keys = excluded.area_keys,
+      slot_keys = excluded.slot_keys,
+      dimensions_text = CASE WHEN TRIM(ad_products.dimensions_text) = '' THEN excluded.dimensions_text ELSE ad_products.dimensions_text END,
+      supported_ratios = CASE WHEN TRIM(ad_products.supported_ratios) = '' THEN excluded.supported_ratios ELSE ad_products.supported_ratios END,
+      sort_order = excluded.sort_order,
+      duration_days = 7
+  `);
+
+  const canonicalProducts = [
+    {
+      key: 'wide_package',
+      name: 'Yan + Üst Reklam Paketi',
+      desc: 'Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarını tek paket halinde sunan tam kapsamlı 7 günlük vitrin paketi. Üç alan birlikte yayınlanır.',
+      price: 3500,
+      areaKeys: ['top_banner', 'left_sidebar', 'right_sidebar'],
+      slotKeys: ['desktop_top', 'mobile_top', 'desktop_left', 'desktop_right', 'mobile_inline'],
+      dims: 'Üst: 1200×180 px · Sol/Sağ: 240×680 px',
+      ratios: 'Üst 21:4 · Yanlar 1:3 / 9:16',
+      isActive: 1,
+      isForSale: 1,
+      maxAds: 3,
+      order: 1,
+    },
+    {
+      key: 'popup_ad',
+      name: 'Giriş Popup Reklamı',
+      desc: 'Kullanıcı siteye girdiğinde merkezde açılan yüksek dönüşümlü görsel popup reklam alanı.',
+      price: 1500,
+      areaKeys: ['entry_popup'],
+      slotKeys: ['desktop_popup', 'mobile_popup'],
+      dims: '1280×720 px',
+      ratios: '16:9 · 4:3 Büyük Görsel',
+      isActive: 1,
+      isForSale: 1,
+      maxAds: 2,
+      order: 2,
+    },
+    {
+      key: 'slider_ad',
+      name: 'Orta Alan Reklamı',
+      desc: 'Ana sayfanın orta bölümünde sunucu vitrinlerinin arasında yer alan geniş ve dönüşümlü afiş alanı.',
+      price: 2000,
+      areaKeys: ['center_area'],
+      slotKeys: ['center_area', 'home_slider_1', 'home_slider_2', 'home_slider_3', 'home_slider_4', 'home_slider_5'],
+      dims: '1280×540 px',
+      ratios: '16:9 · 21:9 Geniş Afiş',
+      isActive: 1,
+      isForSale: 1,
+      maxAds: 5,
+      order: 3,
+    },
+    {
+      key: 'in_list',
+      name: 'Liste İçi Reklam',
+      desc: 'Sunucu listelerinin arasında kart düzeniyle uyumlu yatay reklam alanı.',
+      price: Number(inListRow?.weekly_price_tl ?? 1000) || 1000,
+      areaKeys: ['in_list'],
+      slotKeys: ['in_list'],
+      dims: '1200×220 px',
+      ratios: '5:1 · 16:3 Yatay Liste Kartı',
+      isActive: Number(inListRow?.area_is_active ?? 1) === 1 ? 1 : 0,
+      isForSale: Number(inListRow?.is_for_sale ?? 1) === 1 ? 1 : 0,
+      maxAds: Math.max(1, Number(inListRow?.max_concurrent_ads ?? 3)),
+      order: 4,
+    },
+    {
+      key: 'above_footer',
+      name: 'Footer Üstü Reklam',
+      desc: 'Sayfanın en altındaki footer bölümünün hemen üzerinde yer alan tam genişlikte yatay reklam alanı.',
+      price: Number(aboveFooterRow?.weekly_price_tl ?? 1100) || 1100,
+      areaKeys: ['above_footer'],
+      slotKeys: ['above_footer'],
+      dims: '1280×200 px',
+      ratios: '6:1 · 16:3 Geniş Yatay Banner',
+      isActive: Number(aboveFooterRow?.area_is_active ?? 1) === 1 ? 1 : 0,
+      isForSale: Number(aboveFooterRow?.is_for_sale ?? 1) === 1 ? 1 : 0,
+      maxAds: Math.max(1, Number(aboveFooterRow?.max_concurrent_ads ?? 3)),
+      order: 5,
+    },
+  ];
+
+  db.exec('BEGIN;');
+  try {
+    for (const p of canonicalProducts) {
+      upsertProduct.run(
+        p.key,
+        p.name,
+        p.desc,
+        p.price,
+        JSON.stringify(p.areaKeys),
+        JSON.stringify(p.slotKeys),
+        p.dims,
+        p.ratios,
+        p.isActive,
+        p.isForSale,
+        p.maxAds,
+        p.order
+      );
+    }
+    db.prepare("INSERT INTO schema_migrations (key) VALUES ('ad_products_5model_v5')").run();
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
   }
 }
 
@@ -964,37 +1616,76 @@ function seedInitialData(): void {
   }
 
   const insProduct = db.prepare(`
-    INSERT OR IGNORE INTO ad_products (product_key, name, description, price_tl, duration_days, slot_keys, is_active, sort_order)
-    VALUES (?, ?, ?, ?, 7, ?, 1, ?)
+    INSERT OR IGNORE INTO ad_products (
+      product_key, name, description, price_tl, duration_days,
+      area_keys, slot_keys, dimensions_text, supported_ratios,
+      is_active, is_for_sale, max_concurrent_ads, sort_order
+    ) VALUES (?, ?, ?, ?, 7, ?, ?, ?, ?, 1, 1, ?, ?)
   `);
-  const defaultAdProducts: Array<[string, string, string, number, string, number]> = [
+  const defaultAdProducts: Array<[string, string, string, number, string, string, string, string, number, number]> = [
     [
       'wide_package',
-      'Geniş Reklam Alanı Paketi (Sol + Sağ + Üst)',
-      'Masaüstü sol ve sağ dikey alanlar ile üst yatay banner alanında aynı anda görünüm sağlayan tam kapsamlı reklam paketi.',
+      'Yan + Üst Reklam Paketi',
+      'Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarını tek paket halinde sunan tam kapsamlı 7 günlük vitrin paketi. Üç alan birlikte yayınlanır.',
       3500,
-      JSON.stringify(['desktop_left', 'desktop_right', 'desktop_top']),
+      JSON.stringify(['top_banner', 'left_sidebar', 'right_sidebar']),
+      JSON.stringify(['desktop_top', 'mobile_top', 'desktop_left', 'desktop_right', 'mobile_inline']),
+      'Üst: 1200×180 px · Sol/Sağ: 240×680 px',
+      'Üst 21:4 · Yanlar 1:3 / 9:16',
+      3,
       1,
     ],
     [
       'popup_ad',
-      'Giriş Pop-up Reklamı',
-      'Ziyaretçiler siteye giriş yaptığında açılan büyük pop-up pencerede sunucunuzu öne çıkarın.',
+      'Giriş Popup Reklamı',
+      'Kullanıcı siteye girdiğinde merkezde açılan yüksek dönüşümlü görsel popup reklam alanı.',
       1500,
-      JSON.stringify(['desktop_popup']),
+      JSON.stringify(['entry_popup']),
+      JSON.stringify(['desktop_popup', 'mobile_popup']),
+      '1280×720 px',
+      '16:9 · 4:3 Büyük Görsel',
+      2,
       2,
     ],
     [
       'slider_ad',
-      'Orta Alan – Ana Sayfa Slider Reklamı',
-      'ServerRadar ana sayfasının orta bölümünde bulunan, otomatik kayan görselli reklam alanında sunucunuzu tanıtın.',
+      'Orta Alan Reklamı',
+      'Ana sayfanın orta bölümünde sunucu vitrinlerinin arasında yer alan geniş ve dönüşümlü afiş alanı.',
       2000,
-      JSON.stringify(['home_slider_1', 'home_slider_2', 'home_slider_3', 'home_slider_4', 'home_slider_5']),
+      JSON.stringify(['center_area']),
+      JSON.stringify(['center_area', 'home_slider_1', 'home_slider_2', 'home_slider_3', 'home_slider_4', 'home_slider_5']),
+      '1280×540 px',
+      '16:9 · 21:9 Geniş Afiş',
+      5,
       3,
+    ],
+    [
+      'in_list',
+      'Liste İçi Reklam',
+      'Sunucu listelerinin arasında kart düzeniyle uyumlu yatay reklam alanı.',
+      1000,
+      JSON.stringify(['in_list']),
+      JSON.stringify(['in_list']),
+      '1200×220 px',
+      '5:1 · 16:3 Yatay Liste Kartı',
+      3,
+      4,
+    ],
+    [
+      'above_footer',
+      'Footer Üstü Reklam',
+      'Sayfanın en altındaki footer bölümünün hemen üzerinde yer alan tam genişlikte yatay reklam alanı.',
+      1100,
+      JSON.stringify(['above_footer']),
+      JSON.stringify(['above_footer']),
+      '1280×200 px',
+      '6:1 · 16:3 Geniş Yatay Banner',
+      3,
+      5,
     ],
   ];
   for (const row of defaultAdProducts) {
-    insProduct.run(row[0], row[1], row[2], row[3], row[4], row[5]);
+    insProduct.run(row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9]);
   }
 
   const srvCount = (db.prepare('SELECT COUNT(*) as c FROM servers').get() as { c: number }).c;

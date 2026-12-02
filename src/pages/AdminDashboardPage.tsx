@@ -37,10 +37,9 @@ import { AnalyticsCharts } from '../components/AnalyticsCharts.tsx';
 import { DiscoveryCenterTab } from '../components/DiscoveryCenterTab.tsx';
 import { ResilientImage } from '../components/ResilientImage.tsx';
 import {
-  AD_SLOT_CONFIGS,
+  AD_PRODUCT_UI_CONFIGS,
   HOME_SLIDER_SLOT_CONFIGS,
   HOME_SLIDER_SLOT_KEYS,
-  UNIFIED_PLACEMENT_ORDER,
 } from '../config/adSlots.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
@@ -57,6 +56,7 @@ import {
   toIstanbulDateTimeLocal,
 } from '../lib/api.ts';
 import type {
+  AdAreaKey,
   AdOrderStatus,
   AdPlacement,
   AdminAdOrder,
@@ -70,6 +70,7 @@ import type {
   EntityId,
   PaymentRecord,
   PlatformStats,
+  SellableAdProductKey,
   ServerItem,
   ServerPackageTier,
   ServerSubmission,
@@ -133,10 +134,9 @@ export function AdminDashboardPage() {
   const [catName, setCatName] = useState('');
   const [catDesc, setCatDesc] = useState('');
 
-  // Package & Ad Product price edit state
+  // Package edit state
   const [editingPkg, setEditingPkg] = useState<AdvertisingPackage | null>(null);
   const [pkgFeaturesText, setPkgFeaturesText] = useState('');
-  const [editingAdProduct, setEditingAdProduct] = useState<AdminAdProduct | null>(null);
 
   // New Banner form state
   const [bannerPkgId, setBannerPkgId] = useState<EntityId>('');
@@ -149,9 +149,12 @@ export function AdminDashboardPage() {
   const [bannerDeviceTarget, setBannerDeviceTarget] = useState<'all' | 'desktop' | 'mobile'>('all');
   const [bannerTargetUrl, setBannerTargetUrl] = useState('/sunucular');
 
-  // Ad Orders & Payments filters & in-app rejection modal
+  // Ad Orders & Payments filters & schedule drafts
   const [orderFilter, setOrderFilter] = useState<'all' | AdOrderStatus>('all');
   const [orderSavingId, setOrderSavingId] = useState<number | null>(null);
+  const [orderScheduleDrafts, setOrderScheduleDrafts] = useState<
+    Record<number, { starts_at: string }>
+  >({});
   const [paymentFilter, setPaymentFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'cancelled'>('all');
   const [rejectModal, setRejectModal] = useState<{
     type: 'payment' | 'campaign' | 'ad_order';
@@ -200,7 +203,7 @@ export function AdminDashboardPage() {
         srvRes,
         catRes,
         pkgRes,
-        adProdRes,
+        adProductsRes,
         adOrdRes,
         cmpRes,
         payRes,
@@ -242,7 +245,7 @@ export function AdminDashboardPage() {
       setServers(srvRes.servers);
       setCategories(catRes.categories);
       setPackages(pkgRes.packages);
-      setAdProducts(adProdRes.products || []);
+      setAdProducts(adProductsRes.products || []);
       setAdOrders(adOrdRes.orders || []);
       setCampaigns(cmpRes.campaigns);
       setPayments(payRes.payments);
@@ -650,10 +653,22 @@ export function AdminDashboardPage() {
   const handleReviewAdOrder = async (
     orderId: number,
     action: 'confirm_payment' | 'approve_and_activate' | 'reject' | 'pause' | 'cancel' | 'fail_payment',
-    opts?: { confirm_payment?: boolean; reason?: string; admin_note?: string }
+    opts?: {
+      confirm_payment?: boolean;
+      reason?: string;
+      admin_note?: string;
+      starts_at?: string;
+    }
   ) => {
     setOrderSavingId(orderId);
     try {
+      const draft = orderScheduleDrafts[orderId];
+      const startsAtIso = opts?.starts_at
+        ? opts.starts_at
+        : draft?.starts_at
+          ? fromIstanbulDateTimeLocal(draft.starts_at) || draft.starts_at
+          : undefined;
+
       const res = await apiRequest<{ message: string }>(`/api/admin/ad-orders/${orderId}/review`, {
         method: 'POST',
         body: JSON.stringify({
@@ -661,6 +676,7 @@ export function AdminDashboardPage() {
           confirm_payment: opts?.confirm_payment,
           reason: opts?.reason,
           admin_note: opts?.admin_note,
+          starts_at: startsAtIso || undefined,
         }),
       });
       notify('ok', res.message);
@@ -673,43 +689,185 @@ export function AdminDashboardPage() {
     }
   };
 
-  const handleSaveAdProduct = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!editingAdProduct) return;
+  const handleReviewAdOrderItem = async (
+    orderId: number,
+    itemId: number,
+    action: 'approve_and_activate' | 'pause' | 'unpublish' | 'reject',
+    opts?: { reason?: string; starts_at?: string }
+  ) => {
+    setOrderSavingId(orderId);
     try {
       const res = await apiRequest<{ message: string }>(
-        `/api/admin/ad-products/${editingAdProduct.product_key}`,
+        `/api/admin/ad-orders/${orderId}/items/${itemId}/review`,
         {
-          method: 'PUT',
+          method: 'POST',
           body: JSON.stringify({
-            name: editingAdProduct.name,
-            description: editingAdProduct.description,
-            price_tl: Number(editingAdProduct.price_tl),
-            is_active: editingAdProduct.is_active,
+            action,
+            reason: opts?.reason,
+            starts_at: opts?.starts_at,
           }),
         }
       );
-      setEditingAdProduct(null);
       notify('ok', res.message);
       await loadAllAdminData();
+      window.dispatchEvent(new Event('serverradar:placements-updated'));
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Reklam ürünü güncellenemedi.');
+      notify('err', err instanceof Error ? err.message : 'Alan reklamı güncellenemedi.');
+    } finally {
+      setOrderSavingId(null);
     }
   };
 
-  const handleToggleAdProductActive = async (product: AdminAdProduct) => {
+  const updateLocalAdProduct = (productKey: string, patch: Partial<AdminAdProduct>) => {
+    setAdProducts((prev) =>
+      prev.map((p) => (p.product_key === productKey ? { ...p, ...patch } : p))
+    );
+  };
+
+  const updateLocalAdProductBanner = (productKey: string, patch: Partial<AdPlacement>) => {
+    setAdProducts((prev) =>
+      prev.map((p) => {
+        if (p.product_key !== productKey) return p;
+        const nextDirect = p.direct_placement ? { ...p.direct_placement, ...patch } : null;
+        const nextDirects = (p.direct_placements || []).map((dp) => ({ ...dp, ...patch }));
+        return {
+          ...p,
+          direct_placement: nextDirect,
+          direct_placements: nextDirects,
+        };
+      })
+    );
+  };
+
+  const updateLocalAdProductAreaImage = (
+    productKey: string,
+    areaKey: AdAreaKey,
+    imageUrl: string
+  ) => {
+    setAdProducts((prev) =>
+      prev.map((p) => {
+        if (p.product_key !== productKey) return p;
+        const nextDirects = (p.direct_placements || []).map((dp) =>
+          dp.area_key === areaKey ? { ...dp, image_url: imageUrl } : dp
+        );
+        const nextDirect =
+          p.direct_placement && p.direct_placement.area_key === areaKey
+            ? { ...p.direct_placement, image_url: imageUrl }
+            : p.direct_placement;
+        return {
+          ...p,
+          direct_placement: nextDirect,
+          direct_placements: nextDirects,
+        };
+      })
+    );
+  };
+
+  const handleSaveAdProduct = async (
+    product: AdminAdProduct,
+    overrideBody?: Record<string, unknown>,
+    customSuccessMsg?: string
+  ) => {
+    setPlacementSavingKey(product.product_key);
     try {
-      const res = await apiRequest<{ message: string }>(
+      const direct = product.direct_placement;
+      let body = overrideBody;
+      if (!body) {
+        const areaCreatives: Partial<Record<AdAreaKey, { image_url: string }>> = {};
+        for (const dp of product.direct_placements || []) {
+          if (dp.area_key) {
+            areaCreatives[dp.area_key] = { image_url: dp.image_url || '' };
+          }
+        }
+        body = {
+          name: product.name,
+          description: product.description,
+          price_tl: Number(product.price_tl),
+          is_active: Boolean(product.is_active),
+          is_for_sale: Boolean(product.is_for_sale),
+          max_concurrent_ads: Math.max(1, Math.round(Number(product.max_concurrent_ads) || 1)),
+          banner_is_active: direct ? Boolean(direct.is_active) : false,
+          status: direct?.is_active ? 'active' : 'inactive',
+          title: direct?.title ?? '',
+          subtitle: direct?.subtitle ?? '',
+          image_url: direct?.image_url ?? '',
+          target_url: direct?.target_url ?? '',
+          starts_at: direct?.starts_at
+            ? fromIstanbulDateTimeLocal(direct.starts_at) || direct.starts_at
+            : null,
+          area_creatives: Object.keys(areaCreatives).length > 0 ? areaCreatives : undefined,
+        };
+      }
+
+      const res = await apiRequest<{ product: AdminAdProduct; message: string }>(
         `/api/admin/ad-products/${product.product_key}`,
         {
           method: 'PUT',
-          body: JSON.stringify({ is_active: !product.is_active }),
+          cache: 'no-store',
+          body: JSON.stringify(body),
         }
       );
-      notify('ok', res.message);
-      await loadAllAdminData();
+
+      if (res.product) {
+        setAdProducts((prev) =>
+          prev.map((p) => (p.product_key === product.product_key ? res.product : p))
+        );
+      }
+      setPlacementCardStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'ok', text: customSuccessMsg || res.message },
+      }));
+      setActionMsg({ type: 'ok', text: customSuccessMsg || res.message });
+      window.dispatchEvent(new Event('serverradar:placements-updated'));
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Ürün durumu değiştirilemedi.');
+      const msg = err instanceof Error ? err.message : 'Reklam ürünü güncellenemedi.';
+      setPlacementCardStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'err', text: msg },
+      }));
+      setActionMsg({ type: 'err', text: msg });
+    } finally {
+      setPlacementSavingKey(null);
+    }
+  };
+
+  const handleAdProductImageUpload = async (
+    product: AdminAdProduct,
+    file: File | null,
+    targetAreaKey?: AdAreaKey
+  ) => {
+    if (!file) return;
+    const uploadKey = targetAreaKey ? `${product.product_key}:${targetAreaKey}` : product.product_key;
+    setPlacementUploadingKey(uploadKey);
+    try {
+      const res = await apiUploadFile<{ asset: { id: number; url: string } }>(
+        '/api/admin/ad-uploads',
+        file
+      );
+      if (targetAreaKey) {
+        updateLocalAdProductAreaImage(product.product_key, targetAreaKey, res.asset.url);
+        await handleSaveAdProduct(
+          product,
+          { area_creatives: { [targetAreaKey]: { image_url: res.asset.url } } },
+          'Alan görseli yüklendi ve kaydedildi.'
+        );
+      } else {
+        updateLocalAdProductBanner(product.product_key, { image_url: res.asset.url });
+        await handleSaveAdProduct(
+          product,
+          { image_url: res.asset.url },
+          'Reklam görseli yüklendi ve ürüne uygulandı.'
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Görsel yüklenemedi.';
+      setPlacementCardStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'err', text: msg },
+      }));
+      setActionMsg({ type: 'err', text: msg });
+    } finally {
+      setPlacementUploadingKey(null);
     }
   };
 
@@ -997,7 +1155,7 @@ export function AdminDashboardPage() {
     { id: 'servers', label: 'Sunucular', icon: Server },
     { id: 'categories', label: 'Kategoriler', icon: FolderTree },
     { id: 'orders', label: 'Reklam Siparişleri', icon: ShoppingBag, count: pendingAdOrdersCount },
-    { id: 'placements', label: 'Reklam Yerleşimleri', icon: LayoutGrid },
+    { id: 'placements', label: 'Reklam Ürünleri Yönetimi', icon: LayoutGrid },
     { id: 'campaigns', label: 'Reklam Kampanyaları', icon: Megaphone },
     { id: 'payments', label: 'Ödeme Yönetimi', icon: CreditCard, count: pendingPaymentsCount },
     { id: 'bank', label: 'Banka ve IBAN Ayarları', icon: Building2 },
@@ -1257,6 +1415,49 @@ export function AdminDashboardPage() {
                     </div>
                   </div>
                 </div>
+
+                {/* 7 Ad Space Performance Table */}
+                {analytics.adSpacePerformance && analytics.adSpacePerformance.length > 0 && (
+                  <div className="rounded-xl bg-[#101218] border border-white/[0.08] overflow-hidden">
+                    <div className="px-5 py-4 border-b border-white/[0.06]">
+                      <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                        Reklam Alanları Performans Özeti (7 Bağımsız Alan)
+                      </h3>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-[#0B0D13] text-[#9A958C]">
+                          <tr>
+                            <th className="px-4 py-2.5 font-medium">Reklam Alanı</th>
+                            <th className="px-4 py-2.5 font-medium text-right">Aktif Reklam</th>
+                            <th className="px-4 py-2.5 font-medium text-right">Gösterim</th>
+                            <th className="px-4 py-2.5 font-medium text-right">Tıklama</th>
+                            <th className="px-4 py-2.5 font-medium text-right">CTR</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.05]">
+                          {analytics.adSpacePerformance.map((sp) => (
+                            <tr key={sp.area_key} className="hover:bg-white/[0.02]">
+                              <td className="px-4 py-2.5 font-medium text-[#F5F2EB]">{sp.name}</td>
+                              <td className="px-4 py-2.5 text-right font-mono-tabular text-[#D1CCC2]">
+                                {sp.active_ads_count}
+                              </td>
+                              <td className="px-4 py-2.5 text-right font-mono-tabular text-[#D1CCC2]">
+                                {sp.impressions}
+                              </td>
+                              <td className="px-4 py-2.5 text-right font-mono-tabular text-[#D1CCC2]">
+                                {sp.clicks}
+                              </td>
+                              <td className="px-4 py-2.5 text-right font-mono-tabular text-[#E8C966]">
+                                %{sp.ctr}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2135,18 +2336,20 @@ export function AdminDashboardPage() {
               </div>
             )}
 
-            {/* TAB: REKLAM SİPARİŞLERİ (SATIN ALMA YÖNETİMİ) */}
+            {/* TAB: REKLAM SİPARİŞLERİ (5 ÜRÜN & SABİT 7 GÜN YAYIN) */}
             {tab === 'orders' && (
               <div className="space-y-6">
                 <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 text-xs text-[#9A958C] space-y-1.5">
                   <div className="font-semibold text-[#F5F2EB]">
-                    Reklam Siparişleri Yönetimi (24 Saat Rezervasyon · Ödeme Onayı · 7 Gün Sabit Yayın)
+                    Reklam Siparişleri Yönetimi (Sabit 7 Gün Yayın · Paket Senkronizasyonu)
                   </div>
                   <p>
                     Kullanıcıların <span className="text-[#E8C966]">/reklam</span> sayfasından oluşturduğu
-                    siparişler ilgili reklam alanlarını 24 saat rezerve eder. Ödeme onaylanmadan hiçbir
-                    sipariş yayına alınamaz. Onaylanan siparişler atanan alanlarda otomatik olarak{' '}
-                    <span className="text-emerald-300 font-semibold">7 gün UTC</span> boyunca yayına girer.
+                    siparişler alanları 24 saat rezerve eder. Ödemeyi onaylayıp yayına aldığınızda
+                    yayın süresi sistem tarafından otomatik olarak <strong className="text-[#E8C966]">7 gün</strong>{' '}
+                    şeklinde hesaplanır ve süre dolduğunda reklam otomatik yayından kaldırılır.{' '}
+                    <strong className="text-[#F5F2EB]">Yan + Üst Reklam Paketi</strong> kalemleri
+                    (Üst Banner, Sol Sidebar, Sağ Sidebar) birlikte yönetilir.
                   </p>
                 </div>
 
@@ -2168,7 +2371,7 @@ export function AdminDashboardPage() {
                       },
                       {
                         key: 'paused',
-                        label: `Duraklatılan (${adOrders.filter((o) => o.order_status === 'paused').length})`,
+                        label: `Yayından Kaldırılan (${adOrders.filter((o) => o.order_status === 'paused').length})`,
                       },
                       {
                         key: 'rejected',
@@ -2247,6 +2450,18 @@ export function AdminDashboardPage() {
                                 ? 'bg-zinc-500/15 text-zinc-300'
                                 : 'bg-amber-500/10 text-amber-300';
 
+                        const draft = orderScheduleDrafts[order.id] ?? {
+                          starts_at: order.starts_at ? toIstanbulDateTimeLocal(order.starts_at) : '',
+                        };
+                        const items = order.items ?? [];
+                        const computedStartsMs = draft.starts_at
+                          ? parseTimestampUtcMs(fromIstanbulDateTimeLocal(draft.starts_at) || draft.starts_at)
+                          : null;
+                        const previewEndsIso =
+                          computedStartsMs !== null
+                            ? new Date(computedStartsMs + 7 * 86400000).toISOString()
+                            : order.ends_at;
+
                         return (
                           <div
                             key={order.id}
@@ -2264,7 +2479,7 @@ export function AdminDashboardPage() {
                                   />
                                 </div>
 
-                                <div className="space-y-2 min-w-0 flex-1">
+                                <div className="space-y-2.5 min-w-0 flex-1">
                                   <div className="flex flex-wrap items-center gap-2 text-xs">
                                     <span className="font-mono-tabular font-bold text-[#E8C966]">
                                       {order.order_code}
@@ -2276,6 +2491,9 @@ export function AdminDashboardPage() {
                                     <span className="font-mono-tabular font-semibold text-[#E8C966]">
                                       {formatTL(order.price_tl)}
                                     </span>
+                                    <span className="px-2 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966] font-mono-tabular text-[10px] font-semibold">
+                                      Sabit 7 Gün
+                                    </span>
                                   </div>
 
                                   <div className="flex flex-wrap items-center gap-2 text-[11px]">
@@ -2286,7 +2504,7 @@ export function AdminDashboardPage() {
                                       Ödeme: {getStatusLabel(order.payment_status)}
                                     </span>
                                     <span className="px-2 py-0.5 rounded bg-[#161A24] border border-white/[0.08] font-mono-tabular text-[#D1CCC2]">
-                                      Atanan Slot(lar): {order.allocated_slots.join(', ') || '—'}
+                                      Gösterim: {order.impressions ?? 0} · Tık: {order.clicks ?? 0} · CTR: %{order.ctr ?? 0} · Aktif: {order.active_days ?? 0}g
                                     </span>
                                   </div>
 
@@ -2315,6 +2533,144 @@ export function AdminDashboardPage() {
                                     {order.ad_description ? ` — ${order.ad_description}` : ''}
                                   </div>
 
+                                  {/* Itemized Areas inside Order */}
+                                  {items.length > 0 && (
+                                    <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-3 space-y-2">
+                                      <div className="text-[11px] font-semibold text-[#E8C966]">
+                                        Sipariş Alan Kalemleri ({items.length}) · Sabit 7 Gün
+                                      </div>
+                                      <div className="space-y-1.5">
+                                        {items.map((item) => {
+                                          const isWideItem =
+                                            item.area_key === 'top_banner' ||
+                                            item.area_key === 'left_sidebar' ||
+                                            item.area_key === 'right_sidebar';
+                                          return (
+                                            <div
+                                              key={item.id}
+                                              className="flex flex-wrap items-center justify-between gap-2 bg-[#101218] border border-white/[0.05] rounded px-2.5 py-2 text-[11px]"
+                                            >
+                                              <div className="min-w-0 space-y-0.5">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                  <span className="font-semibold text-[#F5F2EB]">
+                                                    {item.area_name_snapshot}
+                                                  </span>
+                                                  {isWideItem && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966] text-[10px]">
+                                                      Yan + Üst Paket (Birlikte)
+                                                    </span>
+                                                  )}
+                                                  <span className="text-[#9A958C]">
+                                                    7 Gün (Sabit) · {formatTL(item.unit_price_tl)}
+                                                  </span>
+                                                  <span
+                                                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                                      item.item_status === 'active'
+                                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                                        : item.item_status === 'paused'
+                                                          ? 'bg-amber-500/15 text-amber-300'
+                                                          : item.item_status === 'rejected'
+                                                            ? 'bg-rose-500/15 text-rose-300'
+                                                            : 'bg-white/10 text-[#9A958C]'
+                                                    }`}
+                                                  >
+                                                    {getStatusLabel(item.item_status)}
+                                                  </span>
+                                                </div>
+                                                <div className="font-mono-tabular text-[10px] text-[#9A958C]">
+                                                  Gösterim: {item.impressions ?? 0} · Tık: {item.clicks ?? 0} · CTR: %{item.ctr ?? 0}
+                                                  {item.starts_at && item.ends_at
+                                                    ? ` · ${formatDateTimeTr(item.starts_at)} – ${formatDateTimeTr(item.ends_at)}`
+                                                    : ''}
+                                                </div>
+                                              </div>
+
+                                              <div className="flex items-center gap-1.5 shrink-0">
+                                                {order.payment_status === 'paid' &&
+                                                  item.item_status !== 'active' &&
+                                                  item.item_status !== 'rejected' && (
+                                                    <button
+                                                      type="button"
+                                                      disabled={busy}
+                                                      onClick={() =>
+                                                        handleReviewAdOrderItem(
+                                                          order.id,
+                                                          item.id,
+                                                          'approve_and_activate'
+                                                        )
+                                                      }
+                                                      className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold cursor-pointer"
+                                                    >
+                                                      {isWideItem ? 'Paketi Yayına Al' : 'Alanı Yayına Al'}
+                                                    </button>
+                                                  )}
+                                                {item.item_status === 'active' && (
+                                                  <button
+                                                    type="button"
+                                                    disabled={busy}
+                                                    onClick={() =>
+                                                      handleReviewAdOrderItem(order.id, item.id, 'pause')
+                                                    }
+                                                    className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-semibold cursor-pointer"
+                                                  >
+                                                    {isWideItem ? 'Paketi Durdur' : 'Yayından Kaldır'}
+                                                  </button>
+                                                )}
+                                                {item.item_status !== 'rejected' &&
+                                                  item.item_status !== 'cancelled' && (
+                                                    <button
+                                                      type="button"
+                                                      disabled={busy}
+                                                      onClick={() =>
+                                                        handleReviewAdOrderItem(order.id, item.id, 'reject')
+                                                      }
+                                                      className="px-2 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-[10px] font-semibold cursor-pointer"
+                                                    >
+                                                      Reddet
+                                                    </button>
+                                                  )}
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {/* Schedule Start Override + Automatic Fixed 7-Day End */}
+                                  {(canConfirmPayment || canActivateWithPaid) && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 items-end">
+                                      <div>
+                                        <label className="block text-[10px] text-[#9A958C] mb-1">
+                                          Başlangıç Tarihi (Boş bırakılırsa onay anı)
+                                        </label>
+                                        <input
+                                          type="datetime-local"
+                                          value={draft.starts_at}
+                                          onChange={(e) =>
+                                            setOrderScheduleDrafts((prev) => ({
+                                              ...prev,
+                                              [order.id]: {
+                                                starts_at: e.target.value,
+                                              },
+                                            }))
+                                          }
+                                          className="w-full rounded bg-[#08090D] border border-white/[0.1] px-2.5 py-1.5 text-[11px] font-mono-tabular text-white"
+                                        />
+                                      </div>
+                                      <div className="rounded bg-[#08090D] border border-[#D4AF37]/25 px-3 py-1.5 text-[11px]">
+                                        <div className="text-[10px] text-[#9A958C]">
+                                          Otomatik Bitiş (Sabit +7 Gün)
+                                        </div>
+                                        <div className="font-mono-tabular font-semibold text-[#E8C966]">
+                                          {previewEndsIso
+                                            ? formatDateTimeTr(previewEndsIso)
+                                            : 'Onaylandığı andan itibaren +7 gün'}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  )}
+
                                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono-tabular text-[#9A958C]">
                                     <span>Oluşturma: {formatDateTimeTr(order.created_at)}</span>
                                     {(order.order_status === 'pending_payment' ||
@@ -2326,7 +2682,7 @@ export function AdminDashboardPage() {
                                       )}
                                     {order.starts_at && order.ends_at && (
                                       <span className="text-emerald-300">
-                                        Yayın (7 Gün): {formatDateTimeTr(order.starts_at)} –{' '}
+                                        Yayın ({order.duration_days} Gün): {formatDateTimeTr(order.starts_at)} –{' '}
                                         {formatDateTimeTr(order.ends_at)}
                                       </span>
                                     )}
@@ -2363,7 +2719,7 @@ export function AdminDashboardPage() {
                                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                                     >
                                       <PlayCircle className="w-3.5 h-3.5" />
-                                      <span>Ödemeyi Onayla ve 7 Gün Yayına Al</span>
+                                      <span>Ödemeyi Onayla ve Yayına Al</span>
                                     </button>
                                     <button
                                       type="button"
@@ -2390,7 +2746,7 @@ export function AdminDashboardPage() {
                                   >
                                     <PlayCircle className="w-3.5 h-3.5" />
                                     <span>
-                                      {order.order_status === 'paused' ? 'Tekrar Yayına Al' : '7 Gün Yayına Al'}
+                                      {order.order_status === 'paused' ? 'Tekrar Yayına Al' : 'Onayla ve Yayına Al'}
                                     </span>
                                   </button>
                                 )}
@@ -2403,7 +2759,7 @@ export function AdminDashboardPage() {
                                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                                   >
                                     <PauseCircle className="w-3.5 h-3.5" />
-                                    <span>Duraklat</span>
+                                    <span>Yayından Kaldır</span>
                                   </button>
                                 )}
 
@@ -2450,220 +2806,538 @@ export function AdminDashboardPage() {
               </div>
             )}
 
-            {/* TAB 7: REKLAM YERLEŞİMLERİ (OTOMATİK 7 GÜNLÜK SÜRELİ) */}
+            {/* TAB 7: REKLAM ÜRÜNLERİ YÖNETİMİ (5 ÜRÜN · SABİT 7 GÜN) */}
             {tab === 'placements' && (
               <div className="space-y-6">
                 <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 text-xs text-[#9A958C] space-y-1.5">
                   <div className="font-semibold text-[#F5F2EB]">
-                    Reklam Yerleşimleri Yönetimi (Otomatik 7 Günlük Yayın Süresi)
+                    Reklam Ürünleri Yönetimi (5 Satılabilir Ürün · Sabit 7 Günlük Yayın)
                   </div>
                   <p>
-                    Görseli yükleyin, başlık ve hedef bağlantıyı girin, ardından reklamı aktif
-                    edin. Aktif edilen her reklam sistem tarafından otomatik olarak{' '}
-                    <span className="text-[#E8C966] font-semibold">7 gün</span> yayında tutulur
-                    ve süre dolduğunda otomatik olarak pasife alınır.
+                    <strong className="text-[#E8C966]">Yan + Üst Reklam Paketi</strong> tek bir ürün
+                    olarak yönetilir ve Üst Banner, Sol Sidebar ile Sağ Sidebar alanlarını birlikte
+                    kontrol eder. Diğer 4 reklam ürünü bağımsız olarak yönetilir. Her ürünün sabit 7
+                    günlük TL fiyatını, aktif/satış durumunu, kapasitesini ve doğrudan banner
+                    yayınını buradan düzenleyebilirsiniz.
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                  {UNIFIED_PLACEMENT_ORDER.map((unifiedKey) => {
-                    const slot = placements.find((p) => p.slot_key === unifiedKey);
-                    if (!slot) return null;
-                    const cfg = AD_SLOT_CONFIGS[unifiedKey];
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                  {adProducts.map((product) => {
+                    const direct = product.direct_placement;
+                    const pk = product.product_key as SellableAdProductKey;
+                    const uiCfg = AD_PRODUCT_UI_CONFIGS[pk];
+                    const busy = placementSavingKey === product.product_key;
+                    const occupancy = product.active_ads_count + product.reserved_ads_count;
+                    const isWideBundle = pk === 'wide_package';
+
+                    const startMs = direct?.starts_at ? parseTimestampUtcMs(direct.starts_at) : null;
+                    const autoEndIso =
+                      direct?.ends_at ||
+                      (startMs !== null ? new Date(startMs + 7 * 86400000).toISOString() : null);
+
                     return (
                       <div
-                        key={slot.slot_key}
-                        className="rounded-xl bg-[#101218] border border-white/[0.08] p-5 space-y-4"
+                        key={product.product_key}
+                        className={`rounded-xl bg-[#101218] border p-5 space-y-4 ${
+                          !product.is_active
+                            ? 'border-rose-500/30 opacity-90'
+                            : isWideBundle
+                              ? 'border-[#D4AF37]/40 xl:col-span-2'
+                              : 'border-white/[0.08]'
+                        }`}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/[0.06]">
-                          <div className="flex items-center gap-2.5">
-                            <div className="flex items-center gap-1 text-[#E8C966]">
-                              <Monitor className="w-4 h-4" />
-                              <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                        {/* Header & Toggles */}
+                        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-white/[0.06]">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-display text-base font-bold text-[#F5F2EB]">
+                                {product.name}
+                              </span>
+                              {isWideBundle && (
+                                <span className="px-2 py-0.5 rounded bg-[#D4AF37]/20 text-[#E8C966] text-[10px] font-semibold">
+                                  3 Alan Birlikte Kontrol (Üst + Sol + Sağ)
+                                </span>
+                              )}
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                                  product.availability_status === 'Müsait'
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : product.availability_status === 'Dolu'
+                                      ? 'bg-rose-500/15 text-rose-300'
+                                      : 'bg-zinc-500/20 text-zinc-300'
+                                }`}
+                              >
+                                {product.availability_status} ({occupancy}/{product.max_concurrent_ads})
+                              </span>
                             </div>
-                            <div>
-                              <div className="font-display text-sm font-bold text-[#F5F2EB]">
-                                {cfg.label}
-                              </div>
-                              <div className="font-mono-tabular text-[11px] text-[#7D786F]">
-                                {cfg.recommendedSizeText}
-                              </div>
+                            <div className="font-mono-tabular text-[11px] text-[#7D786F]">
+                              {uiCfg?.locationSummary || product.product_key} · {product.dimensions_text} · Sabit 7 Gün
                             </div>
                           </div>
 
-                          <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={Boolean(slot.is_active)}
-                              disabled={placementSavingKey === slot.slot_key}
-                              onChange={(e) =>
-                                void handleTogglePlacementActive(slot, e.target.checked)
-                              }
-                            />
-                            <span
-                              className={
-                                slot.is_active ? 'text-emerald-400 font-semibold' : 'text-[#9A958C]'
-                              }
-                            >
-                              {placementSavingKey === slot.slot_key
-                                ? 'Kaydediliyor...'
-                                : slot.is_active
-                                  ? 'Aktif'
-                                  : 'Pasif'}
-                            </span>
-                          </label>
+                          <div className="flex flex-wrap items-center gap-3 text-xs">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(product.is_active)}
+                                disabled={busy}
+                                onChange={(e) => {
+                                  const next = e.target.checked;
+                                  updateLocalAdProduct(product.product_key, { is_active: next });
+                                  void handleSaveAdProduct(
+                                    product,
+                                    { is_active: next },
+                                    `${product.name} ${next ? 'aktif edildi' : 'pasif yapıldı'}.`
+                                  );
+                                }}
+                              />
+                              <span className={product.is_active ? 'text-emerald-400 font-semibold' : 'text-rose-400'}>
+                                {product.is_active ? 'Ürün Aktif' : 'Ürün Pasif'}
+                              </span>
+                            </label>
+
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(product.is_for_sale)}
+                                disabled={busy}
+                                onChange={(e) => {
+                                  const next = e.target.checked;
+                                  updateLocalAdProduct(product.product_key, { is_for_sale: next });
+                                  void handleSaveAdProduct(
+                                    product,
+                                    { is_for_sale: next },
+                                    `${product.name} ${next ? 'satışa açıldı' : 'satışa kapatıldı'}.`
+                                  );
+                                }}
+                              />
+                              <span className={product.is_for_sale ? 'text-[#E8C966] font-semibold' : 'text-[#9A958C]'}>
+                                {product.is_for_sale ? 'Satışa Açık' : 'Satış Kapalı'}
+                              </span>
+                            </label>
+                          </div>
                         </div>
 
-                        {placementCardStatus[slot.slot_key] && (
+                        {placementCardStatus[product.product_key] && (
                           <div
                             className={`rounded-lg px-3 py-2 text-[11px] border ${
-                              placementCardStatus[slot.slot_key].type === 'ok'
+                              placementCardStatus[product.product_key].type === 'ok'
                                 ? 'bg-emerald-950/35 border-emerald-500/35 text-emerald-300'
                                 : 'bg-rose-950/35 border-rose-500/35 text-rose-300'
                             }`}
                           >
-                            {placementCardStatus[slot.slot_key].text}
+                            {placementCardStatus[product.product_key].text}
                           </div>
                         )}
 
-                        {(slot.order_code || slot.reservation_status) && (
-                          <div className="rounded-lg bg-[#08090D] border border-[#D4AF37]/30 px-3 py-2 text-[11px] space-y-0.5">
+                        {/* Live Product Stats */}
+                        <div className="grid grid-cols-3 gap-2 text-xs">
+                          <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2">
+                            <div className="text-[10px] text-[#9A958C]">Gösterim</div>
+                            <div className="font-mono-tabular font-bold text-[#F5F2EB]">
+                              {product.stats.impressions}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2">
+                            <div className="text-[10px] text-[#9A958C]">Tıklama</div>
+                            <div className="font-mono-tabular font-bold text-[#F5F2EB]">
+                              {product.stats.clicks}
+                            </div>
+                          </div>
+                          <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2">
+                            <div className="text-[10px] text-[#9A958C]">CTR</div>
+                            <div className="font-mono-tabular font-bold text-[#E8C966]">
+                              %{product.stats.ctr}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Fixed 7-Day Price + Capacity */}
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                          <div>
+                            <label className="block text-[10px] text-[#9A958C] mb-1">
+                              7 Günlük Paket Fiyatı (TL)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              value={product.price_tl}
+                              onChange={(e) =>
+                                updateLocalAdProduct(product.product_key, {
+                                  price_tl: Number(e.target.value),
+                                })
+                              }
+                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-2.5 py-1.5 text-xs font-mono-tabular text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-[#9A958C] mb-1">
+                              Sabit Yayın Süresi
+                            </label>
+                            <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-2.5 py-1.5 text-xs font-mono-tabular text-[#E8C966]">
+                              7 Gün (Değiştirilemez)
+                            </div>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-[#9A958C] mb-1">
+                              Maks. Eşzamanlı Reklam
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={20}
+                              value={product.max_concurrent_ads}
+                              onChange={(e) =>
+                                updateLocalAdProduct(product.product_key, {
+                                  max_concurrent_ads: Math.max(1, Number(e.target.value) || 1),
+                                })
+                              }
+                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-2.5 py-1.5 text-xs font-mono-tabular text-white"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Active Order-backed Ads currently occupying this Product */}
+                        {product.active_ads.length > 0 && (
+                          <div className="rounded-lg bg-[#08090D] border border-[#D4AF37]/25 p-3 space-y-2">
+                            <div className="text-[11px] font-semibold text-[#E8C966]">
+                              Bu Üründeki Sipariş / Rezervasyonlar ({product.active_ads.length})
+                            </div>
+                            <div className="space-y-1.5">
+                              {product.active_ads.map((ad) => (
+                                <div
+                                  key={`${ad.source}-${ad.id}`}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded bg-[#101218] border border-white/[0.05] px-2.5 py-1.5 text-[11px]"
+                                >
+                                  <div className="min-w-0">
+                                    <span className="font-semibold text-[#F5F2EB]">
+                                      {ad.order_code ? `${ad.order_code} · ` : ''}
+                                      {ad.server_name || ad.title}
+                                    </span>
+                                    <span className="text-[#9A958C] ml-1.5">({ad.status})</span>
+                                    <div className="font-mono-tabular text-[10px] text-[#7D786F]">
+                                      {ad.impressions} göst. · {ad.clicks} tık · %{ad.ctr}
+                                      {ad.ends_at ? ` · Bitiş: ${formatDateTimeTr(ad.ends_at)}` : ''}
+                                    </div>
+                                  </div>
+                                  {ad.source === 'order_item' && ad.order_id && (
+                                    <div className="flex items-center gap-1.5">
+                                      {ad.status === 'active' ? (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleReviewAdOrderItem(ad.order_id!, ad.id, 'pause')
+                                          }
+                                          className="px-2 py-1 rounded bg-amber-600/20 border border-amber-500/40 text-amber-300 hover:bg-amber-600 hover:text-white text-[10px] font-semibold cursor-pointer"
+                                        >
+                                          Yayından Kaldır
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleReviewAdOrderItem(
+                                              ad.order_id!,
+                                              ad.id,
+                                              'approve_and_activate'
+                                            )
+                                          }
+                                          className="px-2 py-1 rounded bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600 hover:text-white text-[10px] font-semibold cursor-pointer"
+                                        >
+                                          Tekrar Yayına Al
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Direct Admin Banner & 7-Day Schedule Control */}
+                        {direct && (
+                          <div className="space-y-3 pt-2 border-t border-white/[0.06]">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-mono-tabular font-semibold text-[#E8C966]">
-                                Sipariş: {slot.order_code || '—'} · {slot.order_server_name || ''}
+                              <span className="text-xs font-semibold text-[#D1CCC2]">
+                                Doğrudan Yönetici Reklamı
+                                {isWideBundle ? ' (3 Alana Birlikte Uygulanır)' : ''}
                               </span>
-                              <span className="text-[#D1CCC2]">
-                                {slot.reservation_status === 'reserved'
-                                  ? '24s Ön Rezervasyon'
-                                  : 'Aktif Sipariş'}
-                                {slot.order_payment_status
-                                  ? ` · Ödeme: ${getStatusLabel(slot.order_payment_status)}`
-                                  : ''}
-                              </span>
-                            </div>
-                            <div className="text-[#9A958C]">
-                              Müşteri: @{slot.order_username || '—'} · İletişim:{' '}
-                              {slot.order_contact_info || '—'}
-                              {slot.reservation_status === 'reserved' && slot.reservation_expires_at
-                                ? ` · Rezervasyon sonu: ${formatDateTimeTr(slot.reservation_expires_at)}`
-                                : ''}
-                            </div>
-                          </div>
-                        )}
-
-                        <p className="text-[11px] text-[#9A958C]">{cfg.description}</p>
-
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between gap-2 text-[11px] text-[#9A958C]">
-                            <span>Reklam Görseli</span>
-                            <div className="flex items-center gap-2">
-                              {slot.image_url && (
+                              <div className="flex items-center gap-2">
+                                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(direct.is_active)}
+                                    onChange={(e) => {
+                                      const nextActive = e.target.checked;
+                                      updateLocalAdProductBanner(product.product_key, {
+                                        is_active: nextActive,
+                                        status: nextActive ? 'active' : 'inactive',
+                                      });
+                                    }}
+                                  />
+                                  <span className={direct.is_active ? 'text-emerald-400 font-semibold' : 'text-[#9A958C]'}>
+                                    {direct.is_active ? 'Banner Yayında' : 'Banner Pasif'}
+                                  </span>
+                                </label>
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    updateLocalPlacement(slot.slot_key, { image_url: '' })
-                                  }
-                                  className="px-2 py-1 rounded bg-[#161A24] border border-white/[0.08] text-rose-300 hover:border-rose-400/50 cursor-pointer"
-                                >
-                                  Görseli Kaldır
-                                </button>
-                              )}
-                              <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] cursor-pointer hover:border-[#D4AF37]">
-                                <ImagePlus className="w-3.5 h-3.5" />
-                                <span>
-                                  {placementUploadingKey === slot.slot_key
-                                    ? 'Yükleniyor...'
-                                    : slot.image_url
-                                      ? 'Görseli Değiştir'
-                                      : 'Görsel Yükle'}
-                                </span>
-                                <input
-                                  type="file"
-                                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
-                                  className="hidden"
-                                  onChange={(e) => {
-                                    const f = e.target.files?.[0] ?? null;
-                                    e.target.value = '';
-                                    void handlePlacementUpload(slot.slot_key, f);
+                                  disabled={busy}
+                                  onClick={() => {
+                                    const nextActive = !direct.is_active;
+                                    updateLocalAdProductBanner(product.product_key, {
+                                      is_active: nextActive,
+                                      status: nextActive ? 'active' : 'inactive',
+                                    });
+                                    void handleSaveAdProduct(
+                                      product,
+                                      {
+                                        banner_is_active: nextActive,
+                                        status: nextActive ? 'active' : 'inactive',
+                                        title: direct.title ?? '',
+                                        subtitle: direct.subtitle ?? '',
+                                        image_url: direct.image_url ?? '',
+                                        target_url: direct.target_url ?? '',
+                                      },
+                                      nextActive
+                                        ? `${product.name} 7 gün süreyle yayına alındı.`
+                                        : `${product.name} yayından kaldırıldı.`
+                                    );
                                   }}
+                                  className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                                    direct.is_active
+                                      ? 'bg-amber-600/20 border border-amber-500/40 text-amber-300 hover:bg-amber-600 hover:text-white'
+                                      : 'bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600 hover:text-white'
+                                  }`}
+                                >
+                                  {direct.is_active ? 'Yayından Kaldır' : 'Tekrar Yayına Al (7 Gün)'}
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* For wide_package show all 3 bundled area images; for single products show one image upload */}
+                            {isWideBundle && (product.direct_placements?.length ?? 0) > 0 ? (
+                              <div className="space-y-3">
+                                <div className="flex items-center justify-between gap-2 text-[11px] text-[#9A958C]">
+                                  <span>Pakete Dahil 3 Alan Görselleri (Üst Banner + Sol Sidebar + Sağ Sidebar)</span>
+                                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] cursor-pointer hover:border-[#D4AF37]">
+                                    <ImagePlus className="w-3.5 h-3.5" />
+                                    <span>
+                                      {placementUploadingKey === product.product_key
+                                        ? 'Yükleniyor...'
+                                        : 'Üç Alana Ortak Görsel Yükle'}
+                                    </span>
+                                    <input
+                                      type="file"
+                                      accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        const f = e.target.files?.[0] ?? null;
+                                        e.target.value = '';
+                                        void handleAdProductImageUpload(product, f);
+                                      }}
+                                    />
+                                  </label>
+                                </div>
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                  {(product.direct_placements || []).map((dp) => {
+                                    const ak = (dp.area_key || 'top_banner') as AdAreaKey;
+                                    const areaDetail = product.area_details?.find((a) => a.area_key === ak);
+                                    const upKey = `${product.product_key}:${ak}`;
+                                    return (
+                                      <div
+                                        key={dp.slot_key}
+                                        className="rounded-lg bg-[#08090D] border border-white/[0.08] p-3 space-y-2"
+                                      >
+                                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                                          <span className="font-semibold text-[#F5F2EB]">
+                                            {areaDetail?.name || dp.name}
+                                          </span>
+                                          <span className="font-mono-tabular text-[10px] text-[#9A958C]">
+                                            {areaDetail?.dimensions_text || ''}
+                                          </span>
+                                        </div>
+                                        {dp.image_url ? (
+                                          <div className="w-full h-24 rounded border border-white/[0.08] bg-[#101218] overflow-hidden p-1">
+                                            <ResilientImage
+                                              src={dp.image_url}
+                                              alt={areaDetail?.name || dp.name}
+                                              useBearerAuth
+                                              className="w-full h-full object-contain"
+                                            />
+                                          </div>
+                                        ) : (
+                                          <div className="w-full h-20 rounded border border-dashed border-white/[0.1] bg-[#101218] flex items-center justify-center text-[10px] text-[#7D786F]">
+                                            Görsel yok
+                                          </div>
+                                        )}
+                                        <div className="flex items-center justify-between gap-2">
+                                          <label className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[10px] text-[#E8C966] cursor-pointer">
+                                            <ImagePlus className="w-3 h-3" />
+                                            <span>
+                                              {placementUploadingKey === upKey
+                                                ? 'Yükleniyor...'
+                                                : dp.image_url
+                                                  ? 'Değiştir'
+                                                  : 'Görsel Yükle'}
+                                            </span>
+                                            <input
+                                              type="file"
+                                              accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                                              className="hidden"
+                                              onChange={(e) => {
+                                                const f = e.target.files?.[0] ?? null;
+                                                e.target.value = '';
+                                                void handleAdProductImageUpload(product, f, ak);
+                                              }}
+                                            />
+                                          </label>
+                                          {dp.image_url && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                updateLocalAdProductAreaImage(product.product_key, ak, '')
+                                              }
+                                              className="px-2 py-1 rounded bg-[#161A24] border border-white/[0.08] text-[10px] text-rose-300 cursor-pointer"
+                                            >
+                                              Kaldır
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="space-y-2">
+                                <div className="flex items-center justify-between gap-2 text-[11px] text-[#9A958C]">
+                                  <span>Reklam Görseli</span>
+                                  <div className="flex items-center gap-2">
+                                    {direct.image_url && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          updateLocalAdProductBanner(product.product_key, { image_url: '' })
+                                        }
+                                        className="px-2 py-1 rounded bg-[#161A24] border border-white/[0.08] text-rose-300 hover:border-rose-400/50 cursor-pointer"
+                                      >
+                                        Görseli Kaldır
+                                      </button>
+                                    )}
+                                    <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] cursor-pointer hover:border-[#D4AF37]">
+                                      <ImagePlus className="w-3.5 h-3.5" />
+                                      <span>
+                                        {placementUploadingKey === product.product_key
+                                          ? 'Yükleniyor...'
+                                          : direct.image_url
+                                            ? 'Görseli Değiştir'
+                                            : 'Görsel Yükle'}
+                                      </span>
+                                      <input
+                                        type="file"
+                                        accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                                        className="hidden"
+                                        onChange={(e) => {
+                                          const f = e.target.files?.[0] ?? null;
+                                          e.target.value = '';
+                                          void handleAdProductImageUpload(product, f);
+                                        }}
+                                      />
+                                    </label>
+                                  </div>
+                                </div>
+
+                                {direct.image_url ? (
+                                  <div className="w-full h-28 rounded-lg border border-white/[0.08] bg-[#0B0D13] overflow-hidden p-1.5">
+                                    <ResilientImage
+                                      src={direct.image_url}
+                                      alt={product.name}
+                                      useBearerAuth
+                                      className="w-full h-full object-contain"
+                                    />
+                                  </div>
+                                ) : (
+                                  <div className="w-full h-16 rounded-lg border border-dashed border-white/[0.1] bg-[#08090D] flex items-center justify-center text-[11px] text-[#7D786F]">
+                                    Doğrudan banner görseli yok.
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div>
+                                <label className="block text-[10px] text-[#9A958C] mb-1">
+                                  Başlık
+                                </label>
+                                <input
+                                  type="text"
+                                  value={direct.title}
+                                  onChange={(e) =>
+                                    updateLocalAdProductBanner(product.product_key, {
+                                      title: e.target.value,
+                                    })
+                                  }
+                                  placeholder="Örn: Sezon Açılışı"
+                                  className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-2.5 py-1.5 text-xs text-white"
                                 />
-                              </label>
+                              </div>
+                              <div>
+                                <label className="block text-[10px] text-[#9A958C] mb-1">
+                                  Yönlendirme URL
+                                </label>
+                                <input
+                                  type="text"
+                                  value={direct.target_url}
+                                  onChange={(e) =>
+                                    updateLocalAdProductBanner(product.product_key, {
+                                      target_url: e.target.value,
+                                    })
+                                  }
+                                  placeholder="https://..."
+                                  className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-2.5 py-1.5 text-xs text-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] text-[#9A958C] mb-1">
+                                  Başlangıç Tarihi
+                                </label>
+                                <input
+                                  type="datetime-local"
+                                  value={
+                                    direct.starts_at
+                                      ? toIstanbulDateTimeLocal(direct.starts_at)
+                                      : ''
+                                  }
+                                  onChange={(e) =>
+                                    updateLocalAdProductBanner(product.product_key, {
+                                      starts_at: e.target.value || null,
+                                    })
+                                  }
+                                  className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-2.5 py-1.5 text-[11px] font-mono-tabular text-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] text-[#9A958C] mb-1">
+                                  Otomatik Bitiş (Sabit +7 Gün)
+                                </label>
+                                <div className="rounded-lg bg-[#08090D] border border-white/[0.06] px-2.5 py-1.5 text-[11px] font-mono-tabular text-[#E8C966]">
+                                  {autoEndIso ? formatDateTimeTr(autoEndIso) : 'Yayına alındığında +7 gün'}
+                                </div>
+                              </div>
                             </div>
                           </div>
-                          {slot.image_url ? (
-                            <div className="w-full h-32 rounded-lg border border-white/[0.08] bg-[#0B0D13] overflow-hidden p-1.5">
-                              <ResilientImage
-                                src={slot.image_url}
-                                alt={cfg.label}
-                                useBearerAuth
-                                className="w-full h-full object-contain"
-                              />
-                            </div>
-                          ) : (
-                            <div className="w-full h-20 rounded-lg border border-dashed border-white/[0.1] bg-[#08090D] flex items-center justify-center text-[11px] text-[#7D786F]">
-                              Henüz görsel yüklenmedi.
-                            </div>
-                          )}
-                        </div>
+                        )}
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label className="block text-[11px] text-[#9A958C] mb-1">
-                              Reklam Başlığı
-                            </label>
-                            <input
-                              type="text"
-                              value={slot.title}
-                              onChange={(e) =>
-                                updateLocalPlacement(slot.slot_key, { title: e.target.value })
-                              }
-                              placeholder="Örn: Ejderha2 Sezon Açılışı"
-                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-[#9A958C] mb-1">
-                              Hedef Bağlantı URL&apos;si
-                            </label>
-                            <input
-                              type="text"
-                              value={slot.target_url}
-                              onChange={(e) =>
-                                updateLocalPlacement(slot.slot_key, { target_url: e.target.value })
-                              }
-                              placeholder="https://..."
-                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                            />
-                          </div>
-                        </div>
-
-                        <div>
-                          <label className="block text-[11px] text-[#9A958C] mb-1">
-                            Açıklama (Opsiyonel)
-                          </label>
-                          <input
-                            type="text"
-                            value={slot.subtitle}
-                            onChange={(e) =>
-                              updateLocalPlacement(slot.slot_key, { subtitle: e.target.value })
-                            }
-                            placeholder="Kısa tanıtım açıklaması"
-                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                          />
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                          <div className="text-[11px] text-[#9A958C]">
-                            {formatPlacementScheduleInfo(slot)}
-                          </div>
-
+                        <div className="flex items-center justify-end pt-2 border-t border-white/[0.06]">
                           <button
                             type="button"
-                            disabled={placementSavingKey === slot.slot_key}
-                            onClick={() => handleSavePlacement(slot)}
-                            className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                            disabled={busy}
+                            onClick={() => void handleSaveAdProduct(product)}
+                            className="px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer disabled:opacity-50"
                           >
-                            {placementSavingKey === slot.slot_key ? 'Kaydediliyor...' : 'Kaydet'}
+                            {busy ? 'Kaydediliyor...' : 'Ürün Ayarlarını Kaydet'}
                           </button>
                         </div>
                       </div>
@@ -3084,82 +3758,27 @@ export function AdminDashboardPage() {
                   </div>
                 </div>
 
-                {/* 3 Ana Reklam Satın Alma Ürünü (/reklam Banner Alanları) */}
-                <div className="pt-4 border-t border-white/[0.08] space-y-4">
-                  <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4 text-xs text-[#9A958C] flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <strong className="text-[#F5F2EB]">
-                        Görsel Banner Reklam Alanları (3 Ürün – Sabit 7 Gün)
-                      </strong>
-                      <p className="mt-1">
-                        Buradaki fiyatlar <span className="text-[#E8C966]">/reklam</span> sayfasındaki
-                        banner/pop-up/slider alanlarını yönetir. Fiyat değişiklikleri yalnızca yeni
-                        siparişlere uygulanır; mevcut siparişlerin kayıtlı fiyatları korunur.
+                {/* 5 Reklam Ürünü Kısayolu */}
+                <div className="pt-4 border-t border-white/[0.08]">
+                  <div className="rounded-xl bg-[#101218] border border-[#D4AF37]/30 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="font-display text-base font-bold text-[#F5F2EB]">
+                        Görsel Reklam Ürünleri (5 Ürün · Sabit 7 Gün Yayın)
+                      </div>
+                      <p className="text-xs text-[#9A958C]">
+                        Yan + Üst Reklam Paketi (Üst Banner, Sol Sidebar ve Sağ Sidebar birlikte),
+                        Giriş Popup, Orta Alan, Liste İçi ve Footer Üstü reklam ürünlerinin 7 günlük
+                        fiyatlarını, aktif/pasif durumlarını ve kapasitelerini Reklam Ürünleri
+                        Yönetimi sekmesinden yönetebilirsiniz.
                       </p>
                     </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    {adProducts.map((product) => (
-                      <div
-                        key={product.product_key}
-                        className={`rounded-xl bg-[#101218] border p-5 space-y-3 flex flex-col justify-between ${
-                          product.is_active ? 'border-white/[0.08]' : 'border-rose-500/30 opacity-75'
-                        }`}
-                      >
-                        <div className="space-y-2.5">
-                          <div className="flex items-start justify-between gap-2">
-                            <h3 className="font-display text-base font-bold text-[#F5F2EB]">
-                              {product.name}
-                            </h3>
-                            <span
-                              className={`text-[11px] font-semibold px-2 py-0.5 rounded shrink-0 ${
-                                product.is_available
-                                  ? 'bg-emerald-500/15 text-emerald-300'
-                                  : 'bg-rose-500/15 text-rose-300'
-                              }`}
-                            >
-                              {product.availability_status}
-                            </span>
-                          </div>
-
-                          <div className="flex items-center justify-between">
-                            <div className="font-mono-tabular text-2xl font-bold text-[#E8C966]">
-                              {formatTL(product.price_tl)}
-                            </div>
-                            <span className="text-[11px] font-mono-tabular text-[#9A958C]">
-                              {product.duration_days} Gün · {product.is_active ? 'Satışa Açık' : 'Pasif'}
-                            </span>
-                          </div>
-
-                          <p className="text-xs text-[#9A958C]">{product.description}</p>
-                          <div className="text-[11px] font-mono-tabular text-[#7D786F] pt-1 border-t border-white/[0.06]">
-                            Bağlı Slot(lar): {product.slot_keys.join(', ')}
-                          </div>
-                        </div>
-
-                        <div className="flex gap-2 pt-2">
-                          <button
-                            type="button"
-                            onClick={() => setEditingAdProduct({ ...product })}
-                            className="flex-1 py-2 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs font-medium text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer"
-                          >
-                            Fiyat / Bilgi Düzenle
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleToggleAdProductActive(product)}
-                            className={`px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                              product.is_active
-                                ? 'bg-[#161A24] border-white/[0.1] text-amber-300 hover:border-amber-400'
-                                : 'bg-emerald-600/20 border-emerald-500/30 text-emerald-300'
-                            }`}
-                          >
-                            {product.is_active ? 'Pasifleştir' : 'Aktifleştir'}
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setTab('placements')}
+                      className="px-4 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Reklam Ürünlerini Yönet
+                    </button>
                   </div>
                 </div>
 
@@ -3271,111 +3890,6 @@ export function AdminDashboardPage() {
                           className="px-5 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
                         >
                           Güncelle
-                        </button>
-                      </div>
-                    </form>
-                  </div>
-                )}
-
-                {/* Ad Product Editor Modal */}
-                {editingAdProduct && (
-                  <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-                    <form
-                      onSubmit={handleSaveAdProduct}
-                      className="max-w-md w-full rounded-xl bg-[#101218] border border-white/[0.12] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
-                    >
-                      <div className="flex items-center justify-between">
-                        <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
-                          Reklam Ürünü Düzenle
-                        </h3>
-                        <button
-                          type="button"
-                          onClick={() => setEditingAdProduct(null)}
-                          className="text-[#9A958C] hover:text-white cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                      <div className="text-[11px] font-mono-tabular text-[#7D786F]">
-                        Ürün Anahtarı: {editingAdProduct.product_key} · Slot(lar):{' '}
-                        {editingAdProduct.slot_keys.join(', ')}
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#9A958C] mb-1">Ürün Başlığı</label>
-                        <input
-                          type="text"
-                          required
-                          value={editingAdProduct.name}
-                          onChange={(e) =>
-                            setEditingAdProduct({ ...editingAdProduct, name: e.target.value })
-                          }
-                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 gap-3">
-                        <div>
-                          <label className="block text-xs text-[#9A958C] mb-1">Fiyat (TL)</label>
-                          <input
-                            type="number"
-                            min={1}
-                            required
-                            value={editingAdProduct.price_tl}
-                            onChange={(e) =>
-                              setEditingAdProduct({
-                                ...editingAdProduct,
-                                price_tl: Number(e.target.value),
-                              })
-                            }
-                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs font-mono-tabular text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-[#9A958C] mb-1">Yayın Süresi</label>
-                          <div className="w-full rounded-lg bg-[#08090D] border border-white/[0.06] px-3 py-2 text-xs font-mono-tabular text-[#E8C966]">
-                            7 Gün (Sabit)
-                          </div>
-                        </div>
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#9A958C] mb-1">Açıklama</label>
-                        <textarea
-                          rows={3}
-                          value={editingAdProduct.description}
-                          onChange={(e) =>
-                            setEditingAdProduct({
-                              ...editingAdProduct,
-                              description: e.target.value,
-                            })
-                          }
-                          className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                        />
-                      </div>
-                      <label className="inline-flex items-center gap-2 text-xs text-[#D1CCC2] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={editingAdProduct.is_active}
-                          onChange={(e) =>
-                            setEditingAdProduct({
-                              ...editingAdProduct,
-                              is_active: e.target.checked,
-                            })
-                          }
-                        />
-                        <span>Satın almaya açık (aktif)</span>
-                      </label>
-                      <div className="flex justify-end gap-2 pt-2">
-                        <button
-                          type="button"
-                          onClick={() => setEditingAdProduct(null)}
-                          className="px-4 py-2 rounded-lg bg-[#161A24] text-xs text-[#D1CCC2] cursor-pointer"
-                        >
-                          İptal
-                        </button>
-                        <button
-                          type="submit"
-                          className="px-5 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
-                        >
-                          Kaydet
                         </button>
                       </div>
                     </form>

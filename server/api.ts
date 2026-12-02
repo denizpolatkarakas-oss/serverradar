@@ -17,10 +17,16 @@ import {
   type AdMediaStorageAdapter,
 } from './storage-shared.ts';
 import type {
-  AdProductKey,
+  AdAreaKey,
   AdminAdOrderReviewAction,
+  AdminAdProductBannerCreativeInput,
+  AdProductKey,
   AuthUserRecord,
+  CreateAdOrderCreativeInput,
+  CreateAdOrderItemInput,
+  CreateAdOrderProductInput,
   DataStore,
+  SellableAdProductKey,
   ServerPackageTier,
 } from './store-types.ts';
 import { registerSupportRoutes } from './support-routes.ts';
@@ -537,6 +543,12 @@ export function createApiApp(
     return c.json({ settings });
   });
 
+  app.get('/api/ads/spaces', requireStore, async (c) => {
+    const spaces = await getStoreOrThrow(c).listPublicAdSpaces();
+    c.header('Cache-Control', 'no-store');
+    return c.json({ spaces });
+  });
+
   app.get('/api/ads/placements', requireStore, async (c) => {
     const rawDev = String(c.req.query('device') || 'all');
     const device = rawDev === 'desktop' || rawDev === 'mobile' ? rawDev : 'all';
@@ -669,20 +681,37 @@ export function createApiApp(
       return c.json({ error: 'Geçersiz reklam etkinliği.' }, 400);
     }
 
-    const campId = body.campaign_id != null ? Number(body.campaign_id) : 0;
+    const campId =
+      body.campaign_id != null && Number.isInteger(Number(body.campaign_id)) && Number(body.campaign_id) > 0
+        ? Number(body.campaign_id)
+        : null;
+    const orderId =
+      body.order_id != null && Number.isInteger(Number(body.order_id)) && Number(body.order_id) > 0
+        ? Number(body.order_id)
+        : null;
+    const orderItemId =
+      body.order_item_id != null &&
+      Number.isInteger(Number(body.order_item_id)) &&
+      Number(body.order_item_id) > 0
+        ? Number(body.order_item_id)
+        : null;
+    const areaKey =
+      typeof body.area_key === 'string' && body.area_key.trim()
+        ? body.area_key.trim().slice(0, 48)
+        : null;
     const placementSlot =
-      typeof body.placement_slot === 'string' ? body.placement_slot.trim().slice(0, 48) : null;
+      typeof body.placement_slot === 'string' && body.placement_slot.trim()
+        ? body.placement_slot.trim().slice(0, 48)
+        : null;
     const deviceType = body.device_type === 'mobile' ? 'mobile' : 'desktop';
 
-    if (!Number.isInteger(campId) || campId <= 0) {
-      if (placementSlot) {
-        return c.json({ recorded: false, ignored: 'standalone_placement' });
-      }
+    if (!campId && !orderItemId && !orderId && !areaKey && !placementSlot) {
       return c.json({ error: 'Geçersiz reklam etkinliği.' }, 400);
     }
 
     const visitorHash = hashVisitorIdentifier(runtime.clientIp, ua || 'browser');
-    const dedupeKey = `${visitorHash}:${campId}:${eventType}:${deviceType}:${placementSlot || ''}`;
+    const entityKey = `camp=${campId || 0}:item=${orderItemId || 0}:order=${orderId || 0}:area=${areaKey || ''}:slot=${placementSlot || ''}`;
+    const dedupeKey = `${visitorHash}:${entityKey}:${eventType}:${deviceType}`;
     const windowMs = eventType === 'impression' ? 30 * 60 * 1000 : 10 * 1000;
     const lastSeen = adEventCooldowns.get(dedupeKey) || 0;
     if (Date.now() - lastSeen < windowMs) {
@@ -691,13 +720,16 @@ export function createApiApp(
 
     const ok = await getStoreOrThrow(c).recordAdEvent({
       campaign_id: campId,
+      order_id: orderId,
+      order_item_id: orderItemId,
+      area_key: areaKey,
       event_type: eventType,
       visitor_hash: visitorHash,
       device_type: deviceType,
       placement_slot: placementSlot,
     });
     if (!ok) {
-      return c.json({ error: 'Kampanya bulunamadı.' }, 404);
+      return c.json({ recorded: false, ignored: 'not_found' });
     }
 
     if (adEventCooldowns.size > 10000) {
@@ -1086,56 +1118,271 @@ export function createApiApp(
     return c.json({ orders });
   });
 
+  const VALID_AD_AREAS = new Set<AdAreaKey>([
+    'top_banner',
+    'right_sidebar',
+    'left_sidebar',
+    'entry_popup',
+    'center_area',
+    'in_list',
+    'above_footer',
+  ]);
+  const WIDE_BUNDLE_AREAS = new Set<AdAreaKey>(['top_banner', 'right_sidebar', 'left_sidebar']);
+  const VALID_SELLABLE_PRODUCTS = new Set<SellableAdProductKey>([
+    'wide_package',
+    'popup_ad',
+    'slider_ad',
+    'in_list',
+    'above_footer',
+  ]);
+
   app.post('/api/user/ad-orders', requireStore, requireAuth, async (c) => {
     const user = c.get('user')!;
     const store = getStoreOrThrow(c);
     const body = await readBody(c);
 
-    const rawProductKey = String(body.product_key || '').trim();
-    if (
-      rawProductKey !== 'wide_package' &&
-      rawProductKey !== 'popup_ad' &&
-      rawProductKey !== 'slider_ad'
-    ) {
-      return c.json({ error: 'Geçersiz reklam ürünü seçimi.' }, 400);
+    // Enforce fixed 7-day broadcast duration
+    if (body.duration_type !== undefined && String(body.duration_type).trim() !== 'weekly') {
+      return c.json({ error: 'Tüm reklam ürünleri için yayın süresi sabit 7 gündür.' }, 400);
     }
-    const productKey = rawProductKey as AdProductKey;
+    if (body.duration_days !== undefined && Number(body.duration_days) !== 7) {
+      return c.json({ error: 'Tüm reklam ürünleri için yayın süresi sabit 7 gündür.' }, 400);
+    }
 
     const serverName = String(body.server_name || '').trim();
     const contactName = String(body.contact_name || user.full_name || '').trim();
     const contactInfo = String(body.contact_info || '').trim();
     const adTitle = String(body.ad_title || '').trim();
     const adDescription = String(body.ad_description || '').trim();
-    const targetUrl = sanitizeSafeUrl(String(body.target_url || ''));
+    const targetUrl = sanitizeSafeTargetUrl(String(body.target_url || ''));
     const senderName = String(body.sender_name || contactName || user.full_name).trim();
     const paymentMethod = body.payment_method === 'eft' ? 'eft' : 'bank_transfer';
 
-    let imageAssetId: number | null = null;
-    let imageUrl = sanitizeSafeUrl(String(body.image_url || ''), true);
+    const resolveCreativeAsset = async (
+      rawAssetId: unknown,
+      rawImageUrl: unknown
+    ): Promise<{ ok: true; assetId: number | null; imageUrl: string } | { ok: false; status: 400 | 403; error: string }> => {
+      let resolvedId: number | null = null;
+      let resolvedUrl =
+        rawImageUrl !== undefined ? sanitizeSafeUrl(String(rawImageUrl || ''), true) || '' : '';
+      if (
+        rawAssetId != null &&
+        Number.isInteger(Number(rawAssetId)) &&
+        Number(rawAssetId) > 0
+      ) {
+        resolvedId = Number(rawAssetId);
+        const asset = await store.getAdMediaAssetById(resolvedId);
+        if (!asset) {
+          return { ok: false, status: 400, error: 'Yüklenen reklam görseli bulunamadı.' };
+        }
+        if (asset.user_id != null && String(asset.user_id) !== String(user.id) && user.role !== 'admin') {
+          return { ok: false, status: 403, error: 'Bu reklam görselini kullanma yetkiniz yok.' };
+        }
+        resolvedUrl = `/api/ads/media/${asset.storage_key}`;
+      }
+      return { ok: true, assetId: resolvedId, imageUrl: resolvedUrl };
+    };
 
-    if (
-      body.image_asset_id != null &&
-      Number.isInteger(Number(body.image_asset_id)) &&
-      Number(body.image_asset_id) > 0
-    ) {
-      imageAssetId = Number(body.image_asset_id);
-      const asset = await store.getAdMediaAssetById(imageAssetId);
-      if (!asset) {
-        return c.json({ error: 'Yüklenen reklam görseli bulunamadı.' }, 400);
+    const parseAreaCreatives = async (
+      rawMap: unknown
+    ): Promise<
+      | { ok: true; value: Partial<Record<AdAreaKey, CreateAdOrderCreativeInput>> | undefined }
+      | { ok: false; status: 400 | 403; error: string }
+    > => {
+      if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+        return { ok: true, value: undefined };
       }
-      if (asset.user_id != null && String(asset.user_id) !== String(user.id) && user.role !== 'admin') {
-        return c.json({ error: 'Bu reklam görselini kullanma yetkiniz yok.' }, 403);
+      const out: Partial<Record<AdAreaKey, CreateAdOrderCreativeInput>> = {};
+      for (const [k, rawVal] of Object.entries(rawMap as Record<string, unknown>)) {
+        const ak = k.trim() as AdAreaKey;
+        if (!VALID_AD_AREAS.has(ak) || !rawVal || typeof rawVal !== 'object') continue;
+        const rec = rawVal as Record<string, unknown>;
+        const media = await resolveCreativeAsset(rec.image_asset_id, rec.image_url);
+        if (!media.ok) return media;
+        out[ak] = {
+          ad_title: rec.ad_title != null ? String(rec.ad_title).trim().slice(0, 140) : undefined,
+          ad_description:
+            rec.ad_description != null ? String(rec.ad_description).trim().slice(0, 260) : undefined,
+          image_url: media.imageUrl || undefined,
+          image_asset_id: media.assetId ?? undefined,
+          target_url:
+            rec.target_url !== undefined
+              ? sanitizeSafeTargetUrl(String(rec.target_url || '')) || undefined
+              : undefined,
+        };
       }
-      imageUrl = `/api/ads/media/${asset.storage_key}`;
+      return { ok: true, value: Object.keys(out).length > 0 ? out : undefined };
+    };
+
+    const topMedia = await resolveCreativeAsset(body.image_asset_id, body.image_url);
+    if (!topMedia.ok) {
+      return c.json({ error: topMedia.error }, topMedia.status);
     }
+    const imageAssetId = topMedia.assetId;
+    const imageUrl = topMedia.imageUrl;
+
+    const topAreaCreativesRes = await parseAreaCreatives(body.area_creatives);
+    if (!topAreaCreativesRes.ok) {
+      return c.json({ error: topAreaCreativesRes.error }, topAreaCreativesRes.status);
+    }
+
+    let products: CreateAdOrderProductInput[] | undefined;
+    if (Array.isArray(body.products) && body.products.length > 0) {
+      products = [];
+      for (const rawProd of body.products) {
+        if (!rawProd || typeof rawProd !== 'object') {
+          return c.json({ error: 'Geçersiz reklam ürünü kalemi.' }, 400);
+        }
+        const rec = rawProd as Record<string, unknown>;
+        const pk = String(rec.product_key || '').trim() as SellableAdProductKey;
+        if (!VALID_SELLABLE_PRODUCTS.has(pk)) {
+          return c.json(
+            {
+              error:
+                'Geçersiz reklam ürünü seçimi. Üst Banner, Sol Sidebar ve Sağ Sidebar yalnızca Yan + Üst Reklam Paketi olarak satın alınabilir.',
+            },
+            400
+          );
+        }
+        if (rec.duration_type !== undefined && String(rec.duration_type).trim() !== 'weekly') {
+          return c.json({ error: 'Tüm reklam ürünleri için yayın süresi sabit 7 gündür.' }, 400);
+        }
+        if (rec.duration_days !== undefined && Number(rec.duration_days) !== 7) {
+          return c.json({ error: 'Tüm reklam ürünleri için yayın süresi sabit 7 gündür.' }, 400);
+        }
+        const media = await resolveCreativeAsset(rec.image_asset_id, rec.image_url);
+        if (!media.ok) {
+          return c.json({ error: media.error }, media.status);
+        }
+        const acRes = await parseAreaCreatives(rec.area_creatives);
+        if (!acRes.ok) {
+          return c.json({ error: acRes.error }, acRes.status);
+        }
+        products.push({
+          product_key: pk,
+          ad_title: rec.ad_title != null ? String(rec.ad_title).trim().slice(0, 140) : undefined,
+          ad_description:
+            rec.ad_description != null ? String(rec.ad_description).trim().slice(0, 260) : undefined,
+          image_url: media.imageUrl || undefined,
+          image_asset_id: media.assetId ?? undefined,
+          target_url:
+            rec.target_url !== undefined
+              ? sanitizeSafeTargetUrl(String(rec.target_url || '')) || undefined
+              : undefined,
+          area_creatives: acRes.value,
+        });
+      }
+    }
+
+    let productKeys: SellableAdProductKey[] | undefined;
+    if (!products && Array.isArray(body.product_keys) && body.product_keys.length > 0) {
+      productKeys = [];
+      for (const rawKey of body.product_keys) {
+        const pk = String(rawKey || '').trim() as SellableAdProductKey;
+        if (!VALID_SELLABLE_PRODUCTS.has(pk)) {
+          return c.json(
+            {
+              error:
+                'Geçersiz reklam ürünü seçimi. Üst Banner, Sol Sidebar ve Sağ Sidebar yalnızca Yan + Üst Reklam Paketi olarak satın alınabilir.',
+            },
+            400
+          );
+        }
+        productKeys.push(pk);
+      }
+    }
+
+    let items: CreateAdOrderItemInput[] | undefined;
+    if (!products && !productKeys && Array.isArray(body.items) && body.items.length > 0) {
+      items = [];
+      for (const rawItem of body.items) {
+        if (!rawItem || typeof rawItem !== 'object') {
+          return c.json({ error: 'Geçersiz reklam alanı kalemi.' }, 400);
+        }
+        const rec = rawItem as Record<string, unknown>;
+        const areaKey = String(rec.area_key || '').trim() as AdAreaKey;
+        if (!VALID_AD_AREAS.has(areaKey)) {
+          return c.json({ error: `Geçersiz reklam alanı: ${areaKey}` }, 400);
+        }
+        if (WIDE_BUNDLE_AREAS.has(areaKey)) {
+          return c.json(
+            {
+              error:
+                'Üst Banner, Sol Sidebar ve Sağ Sidebar alanları ayrı ayrı satın alınamaz; Yan + Üst Reklam Paketi olarak satılmaktadır.',
+            },
+            400
+          );
+        }
+        const rawDur = String(rec.duration_type || 'weekly').trim();
+        if (rawDur !== 'weekly') {
+          return c.json({ error: 'Tüm reklam ürünleri için yayın süresi sabit 7 gündür.' }, 400);
+        }
+
+        const media = await resolveCreativeAsset(rec.image_asset_id, rec.image_url);
+        if (!media.ok) {
+          return c.json({ error: media.error }, media.status);
+        }
+        const itemTargetUrl =
+          rec.target_url !== undefined
+            ? sanitizeSafeTargetUrl(String(rec.target_url || '')) || undefined
+            : undefined;
+
+        items.push({
+          area_key: areaKey,
+          duration_type: 'weekly',
+          ad_title: rec.ad_title != null ? String(rec.ad_title).trim().slice(0, 140) : undefined,
+          ad_description: rec.ad_description != null ? String(rec.ad_description).trim().slice(0, 260) : undefined,
+          image_url: media.imageUrl || undefined,
+          image_asset_id: media.assetId ?? undefined,
+          target_url: itemTargetUrl,
+        });
+      }
+    }
+
+    const rawProductKey = String(body.product_key || '').trim();
+    if (!products && !productKeys && !items && WIDE_BUNDLE_AREAS.has(rawProductKey as AdAreaKey)) {
+      return c.json(
+        {
+          error:
+            'Üst Banner, Sol Sidebar ve Sağ Sidebar alanları ayrı ayrı satın alınamaz; Yan + Üst Reklam Paketi olarak satılmaktadır.',
+        },
+        400
+      );
+    }
+
+    const productKey =
+      !products &&
+      !productKeys &&
+      !items &&
+      (VALID_SELLABLE_PRODUCTS.has(rawProductKey as SellableAdProductKey) ||
+        rawProductKey === 'entry_popup' ||
+        rawProductKey === 'center_area')
+        ? (rawProductKey as AdProductKey)
+        : undefined;
+
+    if (!products && !productKeys && !items && !productKey) {
+      return c.json({ error: 'En az bir reklam ürünü seçmelisiniz.' }, 400);
+    }
+
+    const firstProdCreativeImg =
+      products?.[0]?.image_url ||
+      (products?.[0]?.area_creatives
+        ? Object.values(products[0].area_creatives).find((v) => v?.image_url)?.image_url
+        : undefined) ||
+      (topAreaCreativesRes.value
+        ? Object.values(topAreaCreativesRes.value).find((v) => v?.image_url)?.image_url
+        : undefined);
+
+    const effectiveFallbackImg = imageUrl || firstProdCreativeImg || items?.[0]?.image_url || '';
+    const effectiveFallbackTarget = targetUrl || products?.[0]?.target_url || items?.[0]?.target_url || '';
 
     if (
       serverName.length < 2 ||
       contactName.length < 2 ||
       contactInfo.length < 3 ||
       adTitle.length < 3 ||
-      !targetUrl ||
-      !imageUrl ||
+      !effectiveFallbackTarget ||
+      !effectiveFallbackImg ||
       senderName.length < 2
     ) {
       return c.json(
@@ -1149,14 +1396,18 @@ export function createApiApp(
 
     const result = await store.createUserAdOrder(user.id, {
       product_key: productKey,
+      product_keys: productKeys,
+      products,
+      items,
+      area_creatives: topAreaCreativesRes.value,
       server_name: serverName.slice(0, 120),
       contact_name: contactName.slice(0, 120),
       contact_info: contactInfo.slice(0, 160),
       ad_title: adTitle.slice(0, 140),
       ad_description: adDescription.slice(0, 260),
-      image_url: imageUrl,
+      image_url: effectiveFallbackImg,
       image_asset_id: imageAssetId,
-      target_url: targetUrl,
+      target_url: effectiveFallbackTarget,
       payment_method: paymentMethod,
       sender_name: senderName.slice(0, 120),
     });
@@ -1171,7 +1422,7 @@ export function createApiApp(
       {
         order: result.order,
         message:
-          'Reklam siparişiniz oluşturuldu ve seçilen alan 24 saat boyunca sizin adınıza rezerve edildi. Ödemeniz yönetici tarafından doğrulandığında reklamınız 7 gün boyunca yayına alınacaktır.',
+          'Reklam siparişiniz oluşturuldu ve seçilen alanlar 7 günlük yayın paketi olarak rezerve edildi. Ödemeniz yönetici tarafından doğrulandığında reklamınız yayına alınacaktır.',
       },
       201
     );
@@ -1516,22 +1767,86 @@ export function createApiApp(
     return c.json({ package: updated });
   });
 
-  // Admin 3-Product Pricing & Ad Order Management
+  // Admin 5-Product Advertising Management, Spaces & Orders
   app.get('/api/admin/ad-products', requireStore, requireAuth, requireAdmin, async (c) => {
     const products = await getStoreOrThrow(c).listAdminAdProducts();
     c.header('Cache-Control', 'no-store');
     return c.json({ products });
   });
 
-  app.put('/api/admin/ad-products/:keyOrId', requireStore, requireAuth, requireAdmin, async (c) => {
+  const handleUpdateAdminAdProduct = async (c: Context<ApiAppEnv>) => {
     const keyOrId = String(c.req.param('keyOrId') || '').trim();
     if (!keyOrId) {
       return c.json({ error: 'Geçersiz reklam ürünü kimliği.' }, 400);
     }
     const body = await readBody(c);
-    const priceTl = body.price_tl !== undefined ? Number(body.price_tl) : undefined;
-    if (priceTl !== undefined && (!Number.isFinite(priceTl) || priceTl < 0)) {
-      return c.json({ error: 'Geçerli bir TL fiyatı giriniz.' }, 400);
+    const priceTl =
+      body.price_tl !== undefined
+        ? (() => {
+            const n = Number(body.price_tl);
+            return Number.isFinite(n) && n >= 0 ? n : NaN;
+          })()
+        : undefined;
+    if (priceTl !== undefined && Number.isNaN(priceTl)) {
+      return c.json({ error: '7 günlük fiyat 0 veya daha büyük geçerli bir sayı olmalıdır.' }, 400);
+    }
+
+    const maxConcurrent =
+      body.max_concurrent_ads !== undefined ? Number(body.max_concurrent_ads) : undefined;
+    if (
+      maxConcurrent !== undefined &&
+      (!Number.isFinite(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 20)
+    ) {
+      return c.json({ error: 'Maksimum eşzamanlı reklam kapasitesi 1 ile 20 arasında olmalıdır.' }, 400);
+    }
+
+    const imageUrl =
+      body.image_url !== undefined
+        ? body.image_url === ''
+          ? ''
+          : sanitizeSafeUrl(String(body.image_url), true) ?? ''
+        : undefined;
+    const targetUrl =
+      body.target_url !== undefined
+        ? body.target_url === ''
+          ? ''
+          : sanitizeSafeTargetUrl(String(body.target_url)) ?? ''
+        : undefined;
+
+    const parseDateOpt = (val: unknown): string | null | undefined => {
+      if (val === undefined) return undefined;
+      if (val === null || val === '') return null;
+      return parseIstanbulInputToUtcIso(String(val).trim()) || String(val).trim();
+    };
+
+    const rawStatus = ['active', 'inactive', 'expired'].includes(String(body.status))
+      ? (String(body.status) as 'active' | 'inactive' | 'expired')
+      : undefined;
+
+    let areaCreatives: Partial<Record<AdAreaKey, AdminAdProductBannerCreativeInput>> | undefined;
+    if (body.area_creatives && typeof body.area_creatives === 'object' && !Array.isArray(body.area_creatives)) {
+      areaCreatives = {};
+      for (const [k, rawVal] of Object.entries(body.area_creatives as Record<string, unknown>)) {
+        const ak = k.trim() as AdAreaKey;
+        if (!VALID_AD_AREAS.has(ak) || !rawVal || typeof rawVal !== 'object') continue;
+        const rec = rawVal as Record<string, unknown>;
+        areaCreatives[ak] = {
+          title: rec.title !== undefined ? String(rec.title).trim() : undefined,
+          subtitle: rec.subtitle !== undefined ? String(rec.subtitle).trim() : undefined,
+          image_url:
+            rec.image_url !== undefined
+              ? rec.image_url === ''
+                ? ''
+                : sanitizeSafeUrl(String(rec.image_url), true) ?? ''
+              : undefined,
+          target_url:
+            rec.target_url !== undefined
+              ? rec.target_url === ''
+                ? ''
+                : sanitizeSafeTargetUrl(String(rec.target_url)) ?? ''
+              : undefined,
+        };
+      }
     }
 
     const updated = await getStoreOrThrow(c).updateAdminAdProduct(keyOrId, {
@@ -1539,12 +1854,126 @@ export function createApiApp(
       description: body.description !== undefined ? String(body.description).trim() : undefined,
       price_tl: priceTl,
       is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+      is_for_sale: body.is_for_sale !== undefined ? Boolean(body.is_for_sale) : undefined,
+      max_concurrent_ads: maxConcurrent !== undefined ? Math.round(maxConcurrent) : undefined,
+      banner_is_active:
+        body.banner_is_active !== undefined ? Boolean(body.banner_is_active) : undefined,
+      status: rawStatus,
+      title: body.title !== undefined ? String(body.title).trim() : undefined,
+      subtitle: body.subtitle !== undefined ? String(body.subtitle).trim() : undefined,
+      image_url: imageUrl,
+      target_url: targetUrl,
+      starts_at: parseDateOpt(body.starts_at),
+      ends_at: parseDateOpt(body.ends_at),
+      popup_cooldown_hours:
+        body.popup_cooldown_hours !== undefined ? Number(body.popup_cooldown_hours) : undefined,
+      area_creatives: areaCreatives,
     });
+
     if (!updated) {
       return c.json({ error: 'Reklam ürünü bulunamadı.' }, 404);
     }
-    return c.json({ product: updated, message: 'Reklam ürünü güncellendi.' });
+    c.header('Cache-Control', 'no-store');
+    return c.json({ product: updated, message: 'Reklam ürünü ayarları güncellendi.' });
+  };
+
+  app.put('/api/admin/ad-products/:keyOrId', requireStore, requireAuth, requireAdmin, handleUpdateAdminAdProduct);
+  app.patch('/api/admin/ad-products/:keyOrId', requireStore, requireAuth, requireAdmin, handleUpdateAdminAdProduct);
+
+  app.get('/api/admin/ad-spaces', requireStore, requireAuth, requireAdmin, async (c) => {
+    const spaces = await getStoreOrThrow(c).listAdminAdSpaces();
+    c.header('Cache-Control', 'no-store');
+    return c.json({ spaces });
   });
+
+  const handleUpdateAdminAdSpace = async (c: Context<ApiAppEnv>) => {
+    const areaOrSlot = String(c.req.param('areaOrSlot') || '').trim();
+    if (!areaOrSlot) {
+      return c.json({ error: 'Geçersiz reklam alanı kimliği.' }, 400);
+    }
+    const body = await readBody(c);
+    const parsePrice = (v: unknown): number | undefined => {
+      if (v === undefined) return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : NaN;
+    };
+    const dailyPrice = parsePrice(body.daily_price_tl);
+    const weeklyPrice = parsePrice(body.weekly_price_tl);
+    const monthlyPrice = parsePrice(body.monthly_price_tl);
+    if (
+      (dailyPrice !== undefined && Number.isNaN(dailyPrice)) ||
+      (weeklyPrice !== undefined && Number.isNaN(weeklyPrice)) ||
+      (monthlyPrice !== undefined && Number.isNaN(monthlyPrice))
+    ) {
+      return c.json({ error: 'Fiyatlar 0 veya daha büyük geçerli sayılar olmalıdır.' }, 400);
+    }
+
+    const maxConcurrent =
+      body.max_concurrent_ads !== undefined ? Number(body.max_concurrent_ads) : undefined;
+    if (
+      maxConcurrent !== undefined &&
+      (!Number.isFinite(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 20)
+    ) {
+      return c.json({ error: 'Maksimum eşzamanlı reklam kapasitesi 1 ile 20 arasında olmalıdır.' }, 400);
+    }
+
+    const imageUrl =
+      body.image_url !== undefined
+        ? body.image_url === ''
+          ? ''
+          : sanitizeSafeUrl(String(body.image_url), true) ?? ''
+        : undefined;
+    const targetUrl =
+      body.target_url !== undefined
+        ? body.target_url === ''
+          ? ''
+          : sanitizeSafeTargetUrl(String(body.target_url)) ?? ''
+        : undefined;
+
+    const parseDateOpt = (val: unknown): string | null | undefined => {
+      if (val === undefined) return undefined;
+      if (val === null || val === '') return null;
+      return parseIstanbulInputToUtcIso(String(val).trim()) || String(val).trim();
+    };
+
+    const rawStatus = ['active', 'inactive', 'expired'].includes(String(body.status))
+      ? (String(body.status) as 'active' | 'inactive' | 'expired')
+      : undefined;
+
+    const updated = await getStoreOrThrow(c).updateAdminAdSpace(areaOrSlot, {
+      name: body.name !== undefined ? String(body.name).trim() : undefined,
+      description: body.description !== undefined ? String(body.description).trim() : undefined,
+      dimensions_text:
+        body.dimensions_text !== undefined ? String(body.dimensions_text).trim() : undefined,
+      supported_ratios:
+        body.supported_ratios !== undefined ? String(body.supported_ratios).trim() : undefined,
+      daily_price_tl: dailyPrice,
+      weekly_price_tl: weeklyPrice,
+      monthly_price_tl: monthlyPrice,
+      area_is_active: body.area_is_active !== undefined ? Boolean(body.area_is_active) : undefined,
+      is_for_sale: body.is_for_sale !== undefined ? Boolean(body.is_for_sale) : undefined,
+      max_concurrent_ads: maxConcurrent !== undefined ? Math.round(maxConcurrent) : undefined,
+      is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+      status: rawStatus,
+      title: body.title !== undefined ? String(body.title).trim() : undefined,
+      subtitle: body.subtitle !== undefined ? String(body.subtitle).trim() : undefined,
+      image_url: imageUrl,
+      target_url: targetUrl,
+      starts_at: parseDateOpt(body.starts_at),
+      ends_at: parseDateOpt(body.ends_at),
+      popup_cooldown_hours:
+        body.popup_cooldown_hours !== undefined ? Number(body.popup_cooldown_hours) : undefined,
+    });
+
+    if (!updated) {
+      return c.json({ error: 'Reklam alanı bulunamadı.' }, 404);
+    }
+    c.header('Cache-Control', 'no-store');
+    return c.json({ space: updated, message: 'Reklam alanı ayarları güncellendi.' });
+  };
+
+  app.put('/api/admin/ad-spaces/:areaOrSlot', requireStore, requireAuth, requireAdmin, handleUpdateAdminAdSpace);
+  app.patch('/api/admin/ad-spaces/:areaOrSlot', requireStore, requireAuth, requireAdmin, handleUpdateAdminAdSpace);
 
   app.get('/api/admin/ad-orders', requireStore, requireAuth, requireAdmin, async (c) => {
     const orders = await getStoreOrThrow(c).listAdminAdOrders();
@@ -1572,11 +2001,17 @@ export function createApiApp(
     const reason = body.reason != null ? String(body.reason).trim() : null;
     const adminNote = body.admin_note != null ? String(body.admin_note).trim() : null;
     const confirmPayment = body.confirm_payment === true;
+    const startsAt =
+      typeof body.starts_at === 'string' && body.starts_at.trim()
+        ? parseIstanbulInputToUtcIso(body.starts_at.trim()) || body.starts_at.trim()
+        : null;
 
     const result = await getStoreOrThrow(c).reviewAdminAdOrder(id, c.get('user')!.id, action, {
       reason,
       admin_note: adminNote,
       confirm_payment: confirmPayment,
+      starts_at: startsAt,
+      ends_at: null,
     });
 
     if (!result.ok) {
@@ -1590,15 +2025,66 @@ export function createApiApp(
     }
 
     const messages: Record<AdminAdOrderReviewAction, string> = {
-      confirm_payment: 'Ödeme onaylandı. Sipariş yayına alınmaya hazır.',
-      approve_and_activate: 'Sipariş onaylandı ve reklam alanları 7 gün boyunca yayına alındı.',
-      pause: 'Reklam siparişi duraklatıldı ve yerleşim alanları pasife çekildi.',
+      confirm_payment: 'Ödeme onaylandı. Sipariş 7 günlük yayın onayı için hazır.',
+      approve_and_activate: 'Sipariş onaylandı ve seçilen reklam alanları 7 gün süreyle yayına alındı.',
+      pause: 'Reklam siparişi manuel olarak yayından kaldırıldı.',
       reject: 'Reklam siparişi reddedildi ve ayrılan alanlar serbest bırakıldı.',
       cancel: 'Reklam siparişi iptal edildi ve ayrılan alanlar serbest bırakıldı.',
       fail_payment: 'Ödeme başarısız olarak işaretlendi ve ayrılan alanlar serbest bırakıldı.',
     };
 
     return c.json({ ok: true, order: result.order, message: messages[action] });
+  });
+
+  app.post('/api/admin/ad-orders/:id/items/:itemId/review', requireStore, requireAuth, requireAdmin, async (c) => {
+    const orderId = Number(c.req.param('id'));
+    const itemId = Number(c.req.param('itemId'));
+    const body = await readBody(c);
+    const rawAction = String(body.action || '').trim();
+    if (
+      !Number.isInteger(orderId) ||
+      orderId <= 0 ||
+      !Number.isInteger(itemId) ||
+      itemId <= 0 ||
+      (rawAction !== 'approve_and_activate' &&
+        rawAction !== 'pause' &&
+        rawAction !== 'unpublish' &&
+        rawAction !== 'reject')
+    ) {
+      return c.json({ error: 'Geçersiz alan inceleme işlemi.' }, 400);
+    }
+
+    const startsAt =
+      typeof body.starts_at === 'string' && body.starts_at.trim()
+        ? parseIstanbulInputToUtcIso(body.starts_at.trim()) || body.starts_at.trim()
+        : null;
+    const reason = body.reason != null ? String(body.reason).trim() : null;
+
+    const result = await getStoreOrThrow(c).reviewAdminAdOrderItem(
+      orderId,
+      itemId,
+      c.get('user')!.id,
+      rawAction,
+      { reason, starts_at: startsAt, ends_at: null }
+    );
+
+    if (!result.ok) {
+      const status =
+        result.code === 'NOT_FOUND'
+          ? 404
+          : result.code === 'CONFLICT'
+            ? 409
+            : 400;
+      return c.json({ error: result.error }, status);
+    }
+
+    const msg =
+      rawAction === 'approve_and_activate'
+        ? 'Reklam kalemi (paket alanlarıyla birlikte) 7 gün süreyle yayına alındı.'
+        : rawAction === 'reject'
+          ? 'Reklam kalemi reddedildi.'
+          : 'Reklam kalemi manuel olarak yayından kaldırıldı.';
+    return c.json({ ok: true, order: result.order, message: msg });
   });
 
   // Admin Image Upload for Banners & Placements
@@ -1875,6 +2361,8 @@ export function createApiApp(
 
     const updated = await getStoreOrThrow(c).updateAdPlacement(slotOrId, {
       is_active: resolvedIsActive,
+      area_is_active: parsePlacementBoolean(body.area_is_active),
+      is_for_sale: parsePlacementBoolean(body.is_for_sale),
       campaign_id:
         body.campaign_id !== undefined
           ? body.campaign_id === null || body.campaign_id === ''

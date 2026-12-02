@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AboveFooterAd,
   AdPopupModal,
   DesktopSideRailAd,
   TopPlacementBanner,
@@ -68,7 +69,10 @@ function AppRoutes() {
           mobileInlinePlacement={legacyMobileInline}
           leftPlacement={unified.mobileSides.left}
           rightPlacement={unified.mobileSides.right}
-          sliderPlacements={unified.homeSlider}
+          leftAds={unified.leftSidebars}
+          rightAds={unified.rightSidebars}
+          sliderPlacements={unified.centerAds}
+          inListAds={unified.inListAds}
         />
       );
     }
@@ -78,6 +82,9 @@ function AppRoutes() {
           mobileInlinePlacement={legacyMobileInline}
           leftPlacement={unified.mobileSides.left}
           rightPlacement={unified.mobileSides.right}
+          leftAds={unified.leftSidebars}
+          rightAds={unified.rightSidebars}
+          inListAds={unified.inListAds}
         />
       );
     }
@@ -91,6 +98,9 @@ function AppRoutes() {
           mobileInlinePlacement={legacyMobileInline}
           leftPlacement={unified.mobileSides.left}
           rightPlacement={unified.mobileSides.right}
+          leftAds={unified.leftSidebars}
+          rightAds={unified.rightSidebars}
+          inListAds={unified.inListAds}
         />
       );
     }
@@ -129,7 +139,10 @@ function AppRoutes() {
         mobileInlinePlacement={legacyMobileInline}
         leftPlacement={unified.mobileSides.left}
         rightPlacement={unified.mobileSides.right}
-        sliderPlacements={unified.homeSlider}
+        leftAds={unified.leftSidebars}
+        rightAds={unified.rightSidebars}
+        sliderPlacements={unified.centerAds}
+        inListAds={unified.inListAds}
       />
     );
   };
@@ -139,27 +152,30 @@ function AppRoutes() {
       <Navbar />
 
       {showPublicAds ? (
-        <div className="flex-1 w-full max-w-[1720px] mx-auto flex justify-center gap-4 2xl:gap-6 xl:px-4 2xl:px-6">
-          <DesktopSideRailAd placement={unified.left} side="left" />
+        <div className="flex-1 w-full max-w-[1720px] mx-auto flex justify-center gap-3 xl:gap-4 2xl:gap-6 lg:px-3 xl:px-4 2xl:px-6">
+          <DesktopSideRailAd placement={unified.left} ads={unified.leftSidebars} side="left" />
           <div className="flex-1 min-w-0">
             <TopPlacementBanner
               desktopPlacement={unified.topDesktop}
               mobilePlacement={unified.topMobile}
+              ads={unified.topBanners}
             />
             {renderPage()}
           </div>
-          <DesktopSideRailAd placement={unified.right} side="right" />
+          <DesktopSideRailAd placement={unified.right} ads={unified.rightSidebars} side="right" />
         </div>
       ) : (
         <div className="flex-1">{renderPage()}</div>
       )}
 
+      {showPublicAds && <AboveFooterAd ads={unified.aboveFooterAds} />}
       {!isAdminRoute && <Footer />}
       {!isAdminRoute && <LiveSupportWidget />}
       {showPublicAds && (
         <AdPopupModal
           desktopPlacement={unified.popupDesktop}
           mobilePlacement={unified.popupMobile}
+          ads={unified.entryPopups}
         />
       )}
     </div>
