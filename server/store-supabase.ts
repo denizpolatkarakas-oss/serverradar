@@ -5950,7 +5950,7 @@ export function createSupabaseStore(
         product_name_snapshot: productNameSnapshot,
         allocated_slots: allocatedSlots,
         server_name: input.server_name.trim(),
-        contact_name: input.contact_name.trim(),
+        contact_name: (input.contact_name || '').trim(),
         contact_info: input.contact_info.trim(),
         ad_title: input.ad_title.trim(),
         ad_description: (input.ad_description || '').trim(),

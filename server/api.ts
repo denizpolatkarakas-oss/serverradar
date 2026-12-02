@@ -1180,13 +1180,12 @@ export function createApiApp(
         .trim();
 
     const serverName = cleanText(body.server_name);
-    const contactName = cleanText(body.contact_name) || cleanText(user.full_name);
+    const contactName = cleanText(body.contact_name);
     const contactInfo = cleanText(body.contact_info);
     const adTitle = cleanText(body.ad_title);
     const adDescription = cleanText(body.ad_description);
     const targetUrl = sanitizeSafeTargetUrl(cleanText(body.target_url));
-    const senderName =
-      cleanText(body.sender_name) || contactName || cleanText(user.full_name);
+    const senderName = cleanText(body.sender_name) || cleanText(user.full_name);
     const paymentMethod = body.payment_method === 'eft' ? 'eft' : 'bank_transfer';
 
     const resolveCreativeAsset = async (
@@ -1449,7 +1448,6 @@ export function createApiApp(
 
     const missingOrInvalidFields: string[] = [];
     if (serverName.length < 2) missingOrInvalidFields.push('Sunucu adı');
-    if (contactName.length < 2) missingOrInvalidFields.push('Yetkili adı');
     if (contactInfo.length < 3) missingOrInvalidFields.push('İletişim bilgisi');
     if (adTitle.length < 3) missingOrInvalidFields.push('Reklam başlığı');
     if (!effectiveFallbackImg) missingOrInvalidFields.push('Reklam görseli');
@@ -1459,7 +1457,7 @@ export function createApiApp(
     if (missingOrInvalidFields.length > 0) {
       return c.json(
         {
-          error: `Sunucu adı, yetkili adı, iletişim bilgisi, reklam başlığı, reklam görseli, geçerli hedef bağlantı (https://) ve ödemeyi yapan ad soyad zorunludur. (Eksik/geçersiz: ${missingOrInvalidFields.join(', ')})`,
+          error: `Sunucu adı, iletişim bilgisi, reklam başlığı, reklam görseli, geçerli hedef bağlantı (https://) ve ödemeyi yapan ad soyad zorunludur. (Eksik/geçersiz: ${missingOrInvalidFields.join(', ')})`,
         },
         400
       );

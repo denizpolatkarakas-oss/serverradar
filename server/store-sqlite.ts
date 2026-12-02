@@ -4242,7 +4242,7 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
             productNameSnapshot,
             JSON.stringify(allocatedSlots),
             input.server_name.trim(),
-            input.contact_name.trim(),
+            (input.contact_name || '').trim(),
             input.contact_info.trim(),
             input.ad_title.trim(),
             (input.ad_description || '').trim(),

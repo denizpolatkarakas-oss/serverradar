@@ -1429,7 +1429,14 @@ export function UserDashboardPage() {
                                     Ödeme: <span className="text-[#D1CCC2]">{order.payment_method === 'eft' ? 'EFT' : 'Banka Havalesi'}</span> · Gönderen: <span className="text-[#D1CCC2]">{order.sender_name}</span>
                                   </div>
                                   <div>
-                                    İletişim: <span className="text-[#D1CCC2]">{order.contact_name}</span> ({order.contact_info})
+                                    İletişim:{' '}
+                                    {order.contact_name ? (
+                                      <>
+                                        <span className="text-[#D1CCC2]">{order.contact_name}</span> ({order.contact_info})
+                                      </>
+                                    ) : (
+                                      <span className="text-[#D1CCC2]">{order.contact_info}</span>
+                                    )}
                                   </div>
                                   <div>
                                     Oluşturulma: <span className="font-mono-tabular text-[#D1CCC2]">{formatDateTimeTr(order.created_at)}</span>

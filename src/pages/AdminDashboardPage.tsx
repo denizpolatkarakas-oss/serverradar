@@ -2514,7 +2514,13 @@ export function AdminDashboardPage() {
                                       {order.user_email ? `(${order.user_email})` : ''}
                                     </div>
                                     <div>
-                                      İletişim: <span className="text-[#E8E6E1]">{order.contact_name}</span> · {order.contact_info}
+                                      İletişim:{' '}
+                                      {order.contact_name ? (
+                                        <>
+                                          <span className="text-[#E8E6E1]">{order.contact_name}</span> ·{' '}
+                                        </>
+                                      ) : null}
+                                      <span className="text-[#E8E6E1]">{order.contact_info}</span>
                                     </div>
                                     <div>
                                       Ödeme / Gönderen:{' '}

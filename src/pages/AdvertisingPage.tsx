@@ -9,6 +9,7 @@ import {
   ImagePlus,
   Info,
   Layers,
+  MapPin,
   Megaphone,
   RefreshCw,
   ShieldCheck,
@@ -53,107 +54,6 @@ function mapQueryParamToProductKey(raw: string | null): SellableAdProductKey | n
   return null;
 }
 
-function SitePositionWireframe({ zones }: { zones: AdAreaKey[] }) {
-  const isTop = zones.includes('top_banner');
-  const isLeft = zones.includes('left_sidebar');
-  const isRight = zones.includes('right_sidebar');
-  const isPopup = zones.includes('entry_popup');
-  const isCenter = zones.includes('center_area');
-  const isInList = zones.includes('in_list');
-  const isAboveFooter = zones.includes('above_footer');
-
-  const activeCls =
-    'bg-[#D4AF37]/30 border border-[#D4AF37] text-[#F4E3A1] font-semibold shadow-[0_0_10px_rgba(212,175,55,0.22)]';
-  const mutedCls = 'bg-white/[0.03] border border-white/[0.06] text-[#6B665E]';
-
-  return (
-    <div
-      aria-hidden="true"
-      className="relative w-full h-36 rounded-lg bg-[#08090D] border border-white/[0.08] p-2 flex flex-col gap-1 overflow-hidden"
-    >
-      {/* Header Bar */}
-      <div className="h-2 w-full rounded bg-white/[0.06] flex items-center px-1.5 gap-1">
-        <span className="w-4 h-1 rounded bg-[#D4AF37]/40" />
-        <span className="w-8 h-1 rounded bg-white/10" />
-      </div>
-
-      {/* Top Banner */}
-      <div
-        className={`h-3.5 w-full rounded flex items-center justify-center text-[8px] tracking-wide ${
-          isTop ? activeCls : mutedCls
-        }`}
-      >
-        {isTop ? 'ÜST BANNER ALANI' : 'Üst Banner'}
-      </div>
-
-      {/* Main 3-Column Body */}
-      <div className="flex-1 grid grid-cols-6 gap-1 min-h-0">
-        <div
-          className={`col-span-1 rounded flex items-center justify-center text-[7px] text-center leading-tight px-0.5 ${
-            isLeft ? activeCls : mutedCls
-          }`}
-        >
-          {isLeft ? 'SOL' : 'Sol'}
-        </div>
-
-        <div className="col-span-4 flex flex-col gap-1 min-h-0">
-          <div
-            className={`h-6 rounded flex items-center justify-center text-[8px] ${
-              isCenter ? activeCls : mutedCls
-            }`}
-          >
-            {isCenter ? 'ORTA ALAN VİTRİN' : 'Orta Alan'}
-          </div>
-
-          <div className="h-2.5 rounded bg-white/[0.03] border border-white/[0.05] px-1 flex items-center">
-            <span className="w-1/2 h-1 rounded bg-white/10" />
-          </div>
-
-          <div
-            className={`h-3.5 rounded flex items-center justify-center text-[8px] ${
-              isInList ? activeCls : mutedCls
-            }`}
-          >
-            {isInList ? 'LİSTE İÇİ REKLAM' : 'Liste İçi'}
-          </div>
-
-          <div className="flex-1 rounded bg-white/[0.03] border border-white/[0.05]" />
-        </div>
-
-        <div
-          className={`col-span-1 rounded flex items-center justify-center text-[7px] text-center leading-tight px-0.5 ${
-            isRight ? activeCls : mutedCls
-          }`}
-        >
-          {isRight ? 'SAĞ' : 'Sağ'}
-        </div>
-      </div>
-
-      {/* Above Footer Banner */}
-      <div
-        className={`h-3 w-full rounded flex items-center justify-center text-[8px] ${
-          isAboveFooter ? activeCls : mutedCls
-        }`}
-      >
-        {isAboveFooter ? 'FOOTER ÜSTÜ REKLAM' : 'Footer Üstü'}
-      </div>
-
-      {/* Footer Strip */}
-      <div className="h-1.5 w-full rounded bg-white/[0.05]" />
-
-      {/* Entry Popup Overlay */}
-      {isPopup && (
-        <div className="absolute inset-0 bg-black/60 flex items-center justify-center p-3">
-          <div className="w-3/4 h-20 rounded-lg bg-[#141824] border border-[#D4AF37] shadow-lg flex flex-col items-center justify-center gap-0.5 px-2 text-center">
-            <span className="text-[10px] font-bold text-[#F4E3A1]">GİRİŞ POPUP REKLAMI</span>
-            <span className="text-[9px] text-[#9A958C]">Site açılışında tek modal vitrin</span>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 interface CustomAreaCreative {
   assetId: number | null;
   imageUrl: string;
@@ -183,11 +83,10 @@ export function AdvertisingPage() {
     Partial<Record<AdAreaKey, CustomAreaCreative>>
   >({});
 
-  const didPrefillRef = useRef({ contactName: false, senderName: false, contactInfo: false });
+  const didPrefillRef = useRef({ senderName: false, contactInfo: false });
 
   // Order details form
   const [serverName, setServerName] = useState('');
-  const [contactName, setContactName] = useState(user?.full_name || '');
   const [contactInfo, setContactInfo] = useState('');
   const [adTitle, setAdTitle] = useState('');
   const [adDescription, setAdDescription] = useState('');
@@ -259,10 +158,6 @@ export function AdvertisingPage() {
 
   useEffect(() => {
     if (!user) return;
-    if (user.full_name && !didPrefillRef.current.contactName) {
-      didPrefillRef.current.contactName = true;
-      setContactName((prev) => prev || user.full_name);
-    }
     if (user.full_name && !didPrefillRef.current.senderName) {
       didPrefillRef.current.senderName = true;
       setSenderName((prev) => prev || user.full_name);
@@ -521,12 +416,11 @@ export function AdvertisingPage() {
 
     const cleanField = (val: string) => val.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
     const cleanServerName = cleanField(serverName);
-    const cleanContactName = cleanField(contactName) || cleanField(user.full_name || '');
     const cleanContactInfo = cleanField(contactInfo);
     const cleanAdTitle = cleanField(adTitle);
     const cleanAdDescription = cleanField(adDescription);
     const cleanTargetUrl = cleanField(targetUrl);
-    const cleanSenderName = cleanField(senderName) || cleanContactName || cleanField(user.full_name || '');
+    const cleanSenderName = cleanField(senderName) || cleanField(user.full_name || '');
 
     let hasValidTargetUrl = false;
     try {
@@ -538,10 +432,6 @@ export function AdvertisingPage() {
 
     if (cleanServerName.length < 2) {
       setFeedback({ type: 'err', text: 'Sunucu adı en az 2 karakter olmalıdır.' });
-      return;
-    }
-    if (cleanContactName.length < 2) {
-      setFeedback({ type: 'err', text: 'Yetkili ad soyad en az 2 karakter olmalıdır.' });
       return;
     }
     if (cleanContactInfo.length < 3) {
@@ -646,7 +536,6 @@ export function AdvertisingPage() {
         body: JSON.stringify({
           products: productsPayload,
           server_name: cleanServerName,
-          contact_name: cleanContactName,
           contact_info: cleanContactInfo,
           ad_title: cleanAdTitle,
           ad_description: cleanAdDescription,
@@ -841,13 +730,13 @@ export function AdvertisingPage() {
           </div>
 
           {loading ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            <div className="space-y-3">
               {[1, 2, 3, 4, 5].map((n) => (
-                <div key={n} className="h-[440px] rounded-xl bg-[#101218] animate-pulse" />
+                <div key={n} className="h-24 rounded-xl bg-[#101218] animate-pulse" />
               ))}
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+            <div className="space-y-3">
               {orderedProducts.map((product) => {
                 const pk = product.product_key as SellableAdProductKey;
                 const uiCfg = AD_PRODUCT_UI_CONFIGS[pk];
@@ -855,119 +744,104 @@ export function AdvertisingPage() {
                 const canSelect = product.is_available && product.is_active && product.is_for_sale;
                 const isWideBundle = pk === 'wide_package';
 
-                const statusBadge =
+                const statusInfo =
                   !product.is_active || !product.is_for_sale || product.availability_status === 'Pasif'
-                    ? { text: 'Pasif', cls: 'bg-zinc-500/20 text-zinc-300 border-zinc-500/30' }
+                    ? { text: 'Pasif', textCls: 'text-zinc-400' }
                     : product.availability_status === 'Dolu' || !product.is_available
-                      ? { text: 'Dolu', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/30' }
-                      : {
-                          text: 'Müsait',
-                          cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-                        };
+                      ? { text: 'Dolu', textCls: 'text-rose-300' }
+                      : { text: 'Müsait', textCls: 'text-emerald-300' };
+
+                const placementTitle = isWideBundle
+                  ? '3 Alan Birlikte Yayınlanır'
+                  : uiCfg?.locationSummary || product.area_details?.[0]?.name || 'Reklam Alanı';
 
                 return (
                   <article
                     key={product.product_key}
-                    className={`rounded-xl bg-[#101218] p-5 sm:p-6 flex flex-col justify-between border transition-all ${
+                    onClick={() => {
+                      if (canSelect) handleToggleProductSelection(product);
+                    }}
+                    className={`rounded-xl border transition-all duration-150 p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center gap-4 lg:gap-6 ${
                       !canSelect
-                        ? 'border-white/[0.06] opacity-75'
+                        ? 'border-white/[0.06] bg-[#101218] opacity-70'
                         : isSelected
-                          ? 'border-[#D4AF37] bg-[#141824] shadow-[0_10px_30px_rgba(212,175,55,0.12)]'
+                          ? 'border-[#D4AF37] bg-[#141824] shadow-[0_8px_24px_rgba(212,175,55,0.12)] cursor-pointer'
                           : isWideBundle
-                            ? 'border-[#D4AF37]/35 hover:border-[#D4AF37]/70'
-                            : 'border-white/[0.08] hover:border-white/25'
+                            ? 'border-[#D4AF37]/30 bg-[#101218] hover:border-[#D4AF37]/65 cursor-pointer'
+                            : 'border-white/[0.08] bg-[#101218] hover:border-[#D4AF37]/50 cursor-pointer'
                     }`}
                   >
-                    <div className="space-y-4">
-                      {/* Visual Wireframe Preview (Wide package highlights top + left + right simultaneously) */}
-                      <SitePositionWireframe zones={product.area_keys} />
-
-                      {/* Status & Product Badge Row */}
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-mono-tabular text-[11px] text-[#E8C966]">
-                          {uiCfg?.badgeText || product.product_key}
+                    {/* Left: Product Name & Short Description */}
+                    <div className="lg:w-[38%] min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                        <span className={`font-semibold ${statusInfo.textCls}`}>
+                          {statusInfo.text}
                         </span>
-                        <span
-                          className={`px-2 py-0.5 rounded border text-[11px] font-semibold shrink-0 ${statusBadge.cls}`}
-                        >
-                          {statusBadge.text}
+                        <span className="text-[#6B665E]" aria-hidden="true">·</span>
+                        <span className="font-mono-tabular text-[#D1CCC2]">Sabit 7 Gün</span>
+                        <span className="text-[#6B665E]" aria-hidden="true">·</span>
+                        <span className="font-mono-tabular text-[#9A958C]">
+                          {product.active_ads_count + product.reserved_ads_count}/{product.max_concurrent_ads} doluluk
                         </span>
                       </div>
 
-                      {/* Name & Description */}
-                      <div>
-                        <h3 className="font-display text-lg font-bold text-[#F5F2EB] leading-snug">
-                          {product.name}
-                        </h3>
-                        <p className="mt-1.5 text-xs text-[#A8A298] leading-relaxed">
-                          {product.description}
-                        </p>
-                      </div>
-
-                      {/* Dimensions, Bundled Areas & Capacity */}
-                      <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-3 space-y-1.5 text-[11px]">
-                        {isWideBundle && product.area_details?.length > 0 && (
-                          <div className="pb-1.5 mb-1.5 border-b border-white/[0.06] space-y-1">
-                            <div className="text-[10px] font-semibold text-[#E8C966]">
-                              Pakete Dahil 3 Alan (Birlikte Yayınlanır):
-                            </div>
-                            {product.area_details.map((ad) => (
-                              <div
-                                key={ad.area_key}
-                                className="flex items-center justify-between gap-2 text-[11px]"
-                              >
-                                <span className="text-[#F5F2EB]">{ad.name}</span>
-                                <span className="font-mono-tabular text-[#9A958C]">
-                                  {ad.dimensions_text}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[#9A958C]">Ölçüler:</span>
-                          <span className="font-mono-tabular font-semibold text-[#E8E6E1] text-right">
-                            {product.dimensions_text}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[#9A958C]">Görsel Oranı:</span>
-                          <span className="text-[#D1CCC2] text-right">
-                            {product.supported_ratios}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.05]">
-                          <span className="text-[#9A958C]">Kapasite / Doluluk:</span>
-                          <span className="font-mono-tabular text-[#E8C966]">
-                            {product.active_ads_count + product.reserved_ads_count} /{' '}
-                            {product.max_concurrent_ads}
-                          </span>
-                        </div>
-                      </div>
-
-                      {/* Fixed 7-Day Duration Notice */}
-                      <div className="rounded-lg bg-[#08090D] border border-[#D4AF37]/25 px-3 py-2 flex items-center justify-between text-xs">
-                        <span className="text-[#D1CCC2] font-medium">Sabit Yayın Süresi</span>
-                        <span className="font-mono-tabular font-bold text-[#E8C966]">
-                          7 Gün (Otomatik Bitiş)
-                        </span>
-                      </div>
+                      <h3 className="font-display text-base sm:text-lg font-bold text-[#F5F2EB] leading-snug">
+                        {product.name}
+                      </h3>
+                      <p className="text-xs sm:text-[13px] text-[#A8A298] leading-relaxed">
+                        {product.description}
+                      </p>
                     </div>
 
-                    {/* Fixed 7-Day Price & Select Button */}
-                    <div className="pt-5 mt-5 border-t border-white/[0.06] space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs text-[#9A958C]">7 Günlük Paket Fiyatı</span>
-                        <span className="font-mono-tabular text-xl font-bold text-[#E8C966]">
+                    {/* Center: Placement Area(s) & Dimensions */}
+                    <div className="lg:flex-1 min-w-0 lg:border-x lg:border-white/[0.06] lg:px-5 space-y-1.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#E8C966]">
+                        <MapPin className="w-3.5 h-3.5 shrink-0" />
+                        <span>{placementTitle}</span>
+                      </div>
+
+                      {isWideBundle && product.area_details?.length > 0 ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3 gap-x-3 gap-y-1 text-xs">
+                          {product.area_details.map((ad) => (
+                            <div key={ad.area_key} className="min-w-0">
+                              <div className="font-medium text-[#F5F2EB] truncate">{ad.name}</div>
+                              <div className="font-mono-tabular text-[11px] text-[#9A958C]">
+                                {ad.dimensions_text}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="space-y-0.5 text-xs">
+                          <div className="text-[#D1CCC2]">
+                            {product.area_details?.[0]?.description || uiCfg?.locationSummary}
+                          </div>
+                          <div className="font-mono-tabular text-[11px] text-[#9A958C]">
+                            Ölçü: {product.dimensions_text} · Oran: {product.supported_ratios}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Right: Price & Checkbox Selection Button */}
+                    <div className="lg:w-[228px] shrink-0 flex items-center justify-between lg:justify-end gap-4 pt-3 lg:pt-0 border-t lg:border-t-0 border-white/[0.06]">
+                      <div className="text-left lg:text-right">
+                        <div className="font-mono-tabular text-lg sm:text-xl font-bold text-[#E8C966] leading-tight">
                           {formatTL(product.price_tl)}
-                        </span>
+                        </div>
+                        <div className="text-[11px] text-[#9A958C]">7 günlük yayın</div>
                       </div>
 
                       <button
                         type="button"
+                        role="checkbox"
+                        aria-checked={isSelected}
                         disabled={!canSelect}
-                        onClick={() => handleToggleProductSelection(product)}
-                        className={`w-full py-2.5 px-4 rounded-lg text-xs font-semibold transition-colors flex items-center justify-center gap-2 ${
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleProductSelection(product);
+                        }}
+                        className={`min-h-[42px] px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D4AF37] ${
                           !canSelect
                             ? 'bg-[#161A24] border border-white/[0.06] text-[#6B665E] cursor-not-allowed'
                             : isSelected
@@ -976,18 +850,22 @@ export function AdvertisingPage() {
                         }`}
                       >
                         {!product.is_active || !product.is_for_sale ? (
-                          <span>Pasif · Satışa Kapalı</span>
+                          <span>Pasif</span>
                         ) : !product.is_available ? (
-                          <span>Dolu · Kapasite Doldu</span>
-                        ) : isSelected ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Seçildi (Kaldırmak İçin Tıklayın)</span>
-                          </>
+                          <span>Dolu</span>
                         ) : (
                           <>
-                            <span>{isWideBundle ? 'Paketi Seç' : 'Reklam Alanını Seç'}</span>
-                            <ArrowRight className="w-3.5 h-3.5" />
+                            <span
+                              aria-hidden="true"
+                              className={`w-4 h-4 rounded border flex items-center justify-center ${
+                                isSelected
+                                  ? 'border-[#08090D]/50 bg-[#08090D]/15 text-[#08090D]'
+                                  : 'border-current/60 bg-transparent'
+                              }`}
+                            >
+                              {isSelected && <Check className="w-3 h-3 stroke-[2.5]" />}
+                            </span>
+                            <span>{isSelected ? 'Seçildi' : 'Seç'}</span>
                           </>
                         )}
                       </button>
@@ -1148,23 +1026,6 @@ export function AdvertisingPage() {
 
                   <div>
                     <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
-                      Yetkili Ad Soyad *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={2}
-                      value={contactName}
-                      onChange={(e) => setContactName(e.target.value)}
-                      placeholder="Adınız Soyadınız"
-                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB] placeholder-[#6B665E] focus:outline-none focus:border-[#D4AF37]"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
                       İletişim Bilgisi (Discord / Telefon / E-posta) *
                     </label>
                     <input
@@ -1174,20 +1035,6 @@ export function AdvertisingPage() {
                       value={contactInfo}
                       onChange={(e) => setContactInfo(e.target.value)}
                       placeholder="Örn: Discord: kullanici#0000"
-                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB] placeholder-[#6B665E] focus:outline-none focus:border-[#D4AF37]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
-                      Hedef Bağlantı URL (https://) *
-                    </label>
-                    <input
-                      type="url"
-                      required
-                      value={targetUrl}
-                      onChange={(e) => setTargetUrl(e.target.value)}
-                      placeholder="https://sunucunuz.com"
                       className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB] placeholder-[#6B665E] focus:outline-none focus:border-[#D4AF37]"
                     />
                   </div>
@@ -1211,16 +1058,30 @@ export function AdvertisingPage() {
 
                   <div>
                     <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
-                      Reklam Açıklaması
+                      Hedef Bağlantı URL (https://) *
                     </label>
                     <input
-                      type="text"
-                      value={adDescription}
-                      onChange={(e) => setAdDescription(e.target.value)}
-                      placeholder="Örn: 1-105 Orta Emek • 100.000 TL Ödül Havuzu"
+                      type="url"
+                      required
+                      value={targetUrl}
+                      onChange={(e) => setTargetUrl(e.target.value)}
+                      placeholder="https://sunucunuz.com"
                       className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB] placeholder-[#6B665E] focus:outline-none focus:border-[#D4AF37]"
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#D1CCC2] mb-1.5">
+                    Reklam Açıklaması (Opsiyonel)
+                  </label>
+                  <input
+                    type="text"
+                    value={adDescription}
+                    onChange={(e) => setAdDescription(e.target.value)}
+                    placeholder="Örn: 1-105 Orta Emek • 100.000 TL Ödül Havuzu"
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3.5 py-2.5 text-sm text-[#F5F2EB] placeholder-[#6B665E] focus:outline-none focus:border-[#D4AF37]"
+                  />
                 </div>
 
                 {/* Primary Creative Image Upload */}

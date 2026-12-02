@@ -345,7 +345,7 @@ export interface CreateAdOrderInput {
   items?: CreateAdOrderItemInput[];
   area_creatives?: Partial<Record<AdAreaKey, CreateAdOrderCreativeInput>>;
   server_name: string;
-  contact_name: string;
+  contact_name?: string;
   contact_info: string;
   ad_title: string;
   ad_description: string;
