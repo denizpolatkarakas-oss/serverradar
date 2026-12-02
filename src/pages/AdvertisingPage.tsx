@@ -183,6 +183,8 @@ export function AdvertisingPage() {
     Partial<Record<AdAreaKey, CustomAreaCreative>>
   >({});
 
+  const didPrefillRef = useRef({ contactName: false, senderName: false, contactInfo: false });
+
   // Order details form
   const [serverName, setServerName] = useState('');
   const [contactName, setContactName] = useState(user?.full_name || '');
@@ -256,14 +258,20 @@ export function AdvertisingPage() {
   }, [setSeoMeta, loadProductsAndBank, search]);
 
   useEffect(() => {
-    if (user?.full_name) {
-      if (!contactName) setContactName(user.full_name);
-      if (!senderName) setSenderName(user.full_name);
+    if (!user) return;
+    if (user.full_name && !didPrefillRef.current.contactName) {
+      didPrefillRef.current.contactName = true;
+      setContactName((prev) => prev || user.full_name);
     }
-    if (user?.discord_tag && !contactInfo) {
-      setContactInfo(user.discord_tag);
+    if (user.full_name && !didPrefillRef.current.senderName) {
+      didPrefillRef.current.senderName = true;
+      setSenderName((prev) => prev || user.full_name);
     }
-  }, [user, contactName, senderName, contactInfo]);
+    if (user.discord_tag && !didPrefillRef.current.contactInfo) {
+      didPrefillRef.current.contactInfo = true;
+      setContactInfo((prev) => prev || user.discord_tag || '');
+    }
+  }, [user]);
 
   useEffect(() => {
     return () => {
@@ -373,11 +381,17 @@ export function AdvertisingPage() {
 
     try {
       const res = await apiUploadFile<{
-        asset: { id: number; storage_key: string; url: string; original_filename: string };
+        asset: { id: number; storage_key: string; url?: string; original_filename: string };
       }>('/api/user/ad-uploads', file);
 
-      setUploadedAssetId(res.asset.id);
-      setUploadedUrl(res.asset.url);
+      const resolvedAssetUrl =
+        res.asset?.url?.trim() ||
+        (res.asset?.storage_key ? `/api/ads/media/${res.asset.storage_key}` : '');
+      if (!resolvedAssetUrl) {
+        throw new Error('Görsel yüklendi ancak geçerli görsel adresi alınamadı.');
+      }
+      setUploadedAssetId(res.asset.id ?? null);
+      setUploadedUrl(resolvedAssetUrl);
       setUploadedFilename(file.name);
     } catch (err) {
       URL.revokeObjectURL(localObjUrl);
@@ -433,14 +447,21 @@ export function AdvertisingPage() {
 
     try {
       const res = await apiUploadFile<{
-        asset: { id: number; storage_key: string; url: string; original_filename: string };
+        asset: { id: number; storage_key: string; url?: string; original_filename: string };
       }>('/api/user/ad-uploads', file);
+
+      const resolvedAreaUrl =
+        res.asset?.url?.trim() ||
+        (res.asset?.storage_key ? `/api/ads/media/${res.asset.storage_key}` : '');
+      if (!resolvedAreaUrl) {
+        throw new Error('Alan görseli yüklendi ancak geçerli görsel adresi alınamadı.');
+      }
 
       setPerAreaCreatives((prev) => ({
         ...prev,
         [areaKey]: {
-          assetId: res.asset.id,
-          imageUrl: res.asset.url,
+          assetId: res.asset.id ?? null,
+          imageUrl: resolvedAreaUrl,
           previewUrl,
           filename: file.name,
           uploading: false,
@@ -475,6 +496,8 @@ export function AdvertisingPage() {
     }
   };
 
+  const anyAreaUploading = Object.values(perAreaCreatives).some((c) => Boolean(c?.uploading));
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!user) {
@@ -488,12 +511,67 @@ export function AdvertisingPage() {
       });
       return;
     }
+    if (uploadingImage || anyAreaUploading) {
+      setFeedback({
+        type: 'err',
+        text: 'Görsel yüklemesi devam ediyor, lütfen yükleme tamamlanana kadar bekleyin.',
+      });
+      return;
+    }
+
+    const cleanField = (val: string) => val.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    const cleanServerName = cleanField(serverName);
+    const cleanContactName = cleanField(contactName) || cleanField(user.full_name || '');
+    const cleanContactInfo = cleanField(contactInfo);
+    const cleanAdTitle = cleanField(adTitle);
+    const cleanAdDescription = cleanField(adDescription);
+    const cleanTargetUrl = cleanField(targetUrl);
+    const cleanSenderName = cleanField(senderName) || cleanContactName || cleanField(user.full_name || '');
+
+    let hasValidTargetUrl = false;
+    try {
+      const parsedTarget = new URL(cleanTargetUrl);
+      hasValidTargetUrl = parsedTarget.protocol === 'https:' || parsedTarget.protocol === 'http:';
+    } catch {
+      hasValidTargetUrl = false;
+    }
+
+    if (cleanServerName.length < 2) {
+      setFeedback({ type: 'err', text: 'Sunucu adı en az 2 karakter olmalıdır.' });
+      return;
+    }
+    if (cleanContactName.length < 2) {
+      setFeedback({ type: 'err', text: 'Yetkili ad soyad en az 2 karakter olmalıdır.' });
+      return;
+    }
+    if (cleanContactInfo.length < 3) {
+      setFeedback({ type: 'err', text: 'İletişim bilgisi en az 3 karakter olmalıdır.' });
+      return;
+    }
+    if (cleanAdTitle.length < 3) {
+      setFeedback({ type: 'err', text: 'Reklam başlığı en az 3 karakter olmalıdır.' });
+      return;
+    }
+    if (!hasValidTargetUrl) {
+      setFeedback({
+        type: 'err',
+        text: 'Geçerli bir hedef bağlantı URL adresi girin (https:// ile başlamalıdır).',
+      });
+      return;
+    }
+    if (cleanSenderName.length < 2) {
+      setFeedback({
+        type: 'err',
+        text: 'Ödemeyi yapan ad soyad alanı en az 2 karakter olmalıdır.',
+      });
+      return;
+    }
 
     // Check every selected physical area either uses the main uploaded creative OR has its own custom creative
     const allAreasHaveCreative = selectedAreaDetails.every((area) => {
       const custom = perAreaCreatives[area.area_key];
-      const hasCustom = Boolean(custom?.assetId && custom?.imageUrl);
-      const hasMain = Boolean(uploadedAssetId && uploadedUrl);
+      const hasCustom = Boolean(custom?.imageUrl || custom?.assetId);
+      const hasMain = Boolean(uploadedUrl || uploadedAssetId);
       return hasCustom || hasMain;
     });
 
@@ -524,13 +602,13 @@ export function AdvertisingPage() {
           const custom = perAreaCreatives[area.area_key];
           if (
             custom &&
-            (custom.assetId || custom.adTitle?.trim() || custom.targetUrl?.trim())
+            (custom.imageUrl || custom.assetId || custom.adTitle?.trim() || custom.targetUrl?.trim())
           ) {
             areaCreatives[area.area_key] = {
-              ad_title: custom.adTitle?.trim() || undefined,
+              ad_title: custom.adTitle ? cleanField(custom.adTitle) || undefined : undefined,
               image_url: custom.imageUrl || undefined,
               image_asset_id: custom.assetId ?? undefined,
-              target_url: custom.targetUrl?.trim() || undefined,
+              target_url: custom.targetUrl ? cleanField(custom.targetUrl) || undefined : undefined,
             };
           }
         }
@@ -545,29 +623,38 @@ export function AdvertisingPage() {
         uploadedUrl ||
         selectedAreaDetails
           .map((a) => perAreaCreatives[a.area_key]?.imageUrl)
-          .find(Boolean) ||
+          .find((url): url is string => Boolean(url && url.trim())) ||
         '';
       const firstFallbackAssetId =
         uploadedAssetId ??
         selectedAreaDetails
           .map((a) => perAreaCreatives[a.area_key]?.assetId)
-          .find((id): id is number => typeof id === 'number') ??
+          .find((id): id is number => typeof id === 'number' && id > 0) ??
         undefined;
+
+      if (!firstFallbackImg && firstFallbackAssetId == null) {
+        setFeedback({
+          type: 'err',
+          text: 'Yüklenen reklam görseli bilgisi alınamadı, lütfen görseli yeniden yükleyin.',
+        });
+        setSubmitting(false);
+        return;
+      }
 
       const res = await apiRequest<{ order: UserAdOrder; message: string }>('/api/user/ad-orders', {
         method: 'POST',
         body: JSON.stringify({
           products: productsPayload,
-          server_name: serverName,
-          contact_name: contactName,
-          contact_info: contactInfo,
-          ad_title: adTitle,
-          ad_description: adDescription,
+          server_name: cleanServerName,
+          contact_name: cleanContactName,
+          contact_info: cleanContactInfo,
+          ad_title: cleanAdTitle,
+          ad_description: cleanAdDescription,
           image_url: firstFallbackImg,
           image_asset_id: firstFallbackAssetId,
-          target_url: targetUrl,
+          target_url: cleanTargetUrl,
           payment_method: paymentMethod,
-          sender_name: senderName,
+          sender_name: cleanSenderName,
         }),
       });
       setCreatedOrder(res.order);
@@ -1328,7 +1415,7 @@ export function AdvertisingPage() {
 
                 <button
                   type="submit"
-                  disabled={submitting || uploadingImage || selectedProducts.length === 0}
+                  disabled={submitting || uploadingImage || anyAreaUploading || selectedProducts.length === 0}
                   className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3 rounded-lg bg-[#D4AF37] text-[#08090D] text-sm font-semibold hover:bg-[#E8C966] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <ShieldCheck className="w-4 h-4" />

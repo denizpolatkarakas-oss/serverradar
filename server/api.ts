@@ -1149,13 +1149,19 @@ export function createApiApp(
       return c.json({ error: 'Tüm reklam ürünleri için yayın süresi sabit 7 gündür.' }, 400);
     }
 
-    const serverName = String(body.server_name || '').trim();
-    const contactName = String(body.contact_name || user.full_name || '').trim();
-    const contactInfo = String(body.contact_info || '').trim();
-    const adTitle = String(body.ad_title || '').trim();
-    const adDescription = String(body.ad_description || '').trim();
-    const targetUrl = sanitizeSafeTargetUrl(String(body.target_url || ''));
-    const senderName = String(body.sender_name || contactName || user.full_name).trim();
+    const cleanText = (val: unknown) =>
+      String(val ?? '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .trim();
+
+    const serverName = cleanText(body.server_name);
+    const contactName = cleanText(body.contact_name) || cleanText(user.full_name);
+    const contactInfo = cleanText(body.contact_info);
+    const adTitle = cleanText(body.ad_title);
+    const adDescription = cleanText(body.ad_description);
+    const targetUrl = sanitizeSafeTargetUrl(cleanText(body.target_url));
+    const senderName =
+      cleanText(body.sender_name) || contactName || cleanText(user.full_name);
     const paymentMethod = body.payment_method === 'eft' ? 'eft' : 'bank_transfer';
 
     const resolveCreativeAsset = async (
@@ -1365,30 +1371,70 @@ export function createApiApp(
     }
 
     const firstProdCreativeImg =
-      products?.[0]?.image_url ||
-      (products?.[0]?.area_creatives
-        ? Object.values(products[0].area_creatives).find((v) => v?.image_url)?.image_url
-        : undefined) ||
+      products
+        ?.map(
+          (p) =>
+            p.image_url ||
+            (p.area_creatives
+              ? Object.values(p.area_creatives).find((v) => v?.image_url)?.image_url
+              : undefined)
+        )
+        .find(Boolean) ||
       (topAreaCreativesRes.value
         ? Object.values(topAreaCreativesRes.value).find((v) => v?.image_url)?.image_url
         : undefined);
 
-    const effectiveFallbackImg = imageUrl || firstProdCreativeImg || items?.[0]?.image_url || '';
-    const effectiveFallbackTarget = targetUrl || products?.[0]?.target_url || items?.[0]?.target_url || '';
+    const firstProdAssetId =
+      products
+        ?.map(
+          (p) =>
+            p.image_asset_id ??
+            (p.area_creatives
+              ? Object.values(p.area_creatives).find((v) => v?.image_asset_id != null)
+                  ?.image_asset_id
+              : undefined)
+        )
+        .find((id): id is number => typeof id === 'number' && id > 0) ??
+      (topAreaCreativesRes.value
+        ? Object.values(topAreaCreativesRes.value).find((v) => v?.image_asset_id != null)
+            ?.image_asset_id
+        : undefined) ??
+      items?.map((i) => i.image_asset_id).find((id): id is number => typeof id === 'number' && id > 0) ??
+      null;
 
-    if (
-      serverName.length < 2 ||
-      contactName.length < 2 ||
-      contactInfo.length < 3 ||
-      adTitle.length < 3 ||
-      !effectiveFallbackTarget ||
-      !effectiveFallbackImg ||
-      senderName.length < 2
-    ) {
+    const effectiveFallbackImg =
+      imageUrl ||
+      firstProdCreativeImg ||
+      items?.map((i) => i.image_url).find(Boolean) ||
+      '';
+    const effectiveFallbackAssetId = imageAssetId ?? firstProdAssetId;
+    const effectiveFallbackTarget =
+      targetUrl ||
+      products
+        ?.map(
+          (p) =>
+            p.target_url ||
+            (p.area_creatives
+              ? Object.values(p.area_creatives).find((v) => v?.target_url)?.target_url
+              : undefined)
+        )
+        .find(Boolean) ||
+      items?.map((i) => i.target_url).find(Boolean) ||
+      '';
+
+    const missingOrInvalidFields: string[] = [];
+    if (serverName.length < 2) missingOrInvalidFields.push('Sunucu adı');
+    if (contactName.length < 2) missingOrInvalidFields.push('Yetkili adı');
+    if (contactInfo.length < 3) missingOrInvalidFields.push('İletişim bilgisi');
+    if (adTitle.length < 3) missingOrInvalidFields.push('Reklam başlığı');
+    if (!effectiveFallbackImg) missingOrInvalidFields.push('Reklam görseli');
+    if (!effectiveFallbackTarget) missingOrInvalidFields.push('Geçerli hedef bağlantı (https://)');
+    if (senderName.length < 2) missingOrInvalidFields.push('Ödemeyi yapan ad soyad');
+
+    if (missingOrInvalidFields.length > 0) {
       return c.json(
         {
-          error:
-            'Sunucu adı, yetkili adı, iletişim bilgisi, reklam başlığı, reklam görseli, geçerli hedef bağlantı (https://) ve ödemeyi yapan ad soyad zorunludur.',
+          error: `Sunucu adı, yetkili adı, iletişim bilgisi, reklam başlığı, reklam görseli, geçerli hedef bağlantı (https://) ve ödemeyi yapan ad soyad zorunludur. (Eksik/geçersiz: ${missingOrInvalidFields.join(', ')})`,
         },
         400
       );
@@ -1406,7 +1452,7 @@ export function createApiApp(
       ad_title: adTitle.slice(0, 140),
       ad_description: adDescription.slice(0, 260),
       image_url: effectiveFallbackImg,
-      image_asset_id: imageAssetId,
+      image_asset_id: effectiveFallbackAssetId,
       target_url: effectiveFallbackTarget,
       payment_method: paymentMethod,
       sender_name: senderName.slice(0, 120),
