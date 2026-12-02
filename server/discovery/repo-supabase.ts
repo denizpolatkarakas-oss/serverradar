@@ -1,4 +1,5 @@
 import { parseIstanbulInputToUtcIso } from '../../shared/timezone.ts';
+import { isAutoMetricsEnabled } from '../auto-metrics.ts';
 import { slugifyTr } from '../auth.ts';
 import type { EntityId } from '../store-types.ts';
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from '../supabase.ts';
@@ -247,8 +248,12 @@ function mapSettings(row: Record<string, unknown>): DiscoverySettings {
   };
 }
 
-export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv): DiscoveryStore {
+export function createSupabaseDiscoveryStore(
+  getEnv?: () => SupabaseRuntimeEnv,
+  options?: { autoMetricsEnabled?: boolean }
+): DiscoveryStore {
   const client = () => getSupabaseServerClient(getEnv?.());
+  const resolveAutoEnabled = () => options?.autoMetricsEnabled ?? isAutoMetricsEnabled();
 
   return {
     async checkSchemaReady() {
@@ -933,35 +938,43 @@ export function createSupabaseDiscoveryStore(getEnv?: () => SupabaseRuntimeEnv):
         catRows.find((c) => serverType.toLowerCase().includes(c.name.toLowerCase())) ||
         null;
 
-      const inserted = assertOk(
-        await sb
-          .from('servers')
-          .insert({
-            owner_id: String(adminId),
-            category_id: matchedCat ? Number(matchedCat.id) : null,
-            name,
-            slug: uniqueSlug,
-            short_description: shortDesc,
-            description,
-            server_type: serverType,
-            level_range: levelRange,
-            rates: { exp: '%100', drop: '%100', yang: '%100' },
-            opening_date: openingDateIso,
-            status,
-            is_featured: Boolean(overrides?.is_featured),
-            is_sponsored: false,
-            cover_image: coverImage,
-            logo_variant: 'dragon',
-            screenshots: [coverImage],
-            website_url: websiteUrl,
-            discord_url: discordUrl,
-            social_links: {},
-            is_demo: false,
-          })
-          .select('id, slug')
-          .single(),
-        'publish:insertServer'
-      ) as { id: number; slug: string };
+      const initialStage = resolveAutoEnabled() ? 0 : -1;
+      const insertPayload: Record<string, unknown> = {
+        owner_id: String(adminId),
+        category_id: matchedCat ? Number(matchedCat.id) : null,
+        name,
+        slug: uniqueSlug,
+        short_description: shortDesc,
+        description,
+        server_type: serverType,
+        level_range: levelRange,
+        rates: { exp: '%100', drop: '%100', yang: '%100' },
+        opening_date: openingDateIso,
+        status,
+        is_featured: Boolean(overrides?.is_featured),
+        is_sponsored: false,
+        cover_image: coverImage,
+        logo_variant: 'dragon',
+        screenshots: [coverImage],
+        website_url: websiteUrl,
+        discord_url: discordUrl,
+        social_links: {},
+        auto_boost_stage: initialStage,
+        auto_votes: 0,
+        auto_views: 0,
+        is_demo: false,
+      };
+      let insRes = await sb.from('servers').insert(insertPayload).select('id, slug').single();
+      if (insRes.error && (insRes.error.code === '42703' || insRes.error.code === 'PGRST204')) {
+        const {
+          auto_boost_stage: _abs,
+          auto_votes: _av,
+          auto_views: _avw,
+          ...fallbackPayload
+        } = insertPayload;
+        insRes = await sb.from('servers').insert(fallbackPayload).select('id, slug').single();
+      }
+      const inserted = assertOk(insRes, 'publish:insertServer') as { id: number; slug: string };
 
       const nowIso = new Date().toISOString();
       assertOk(

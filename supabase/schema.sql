@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS public.servers (
   social_links JSONB NOT NULL DEFAULT '{}'::jsonb,
   votes INT NOT NULL DEFAULT 0,
   detail_views INT NOT NULL DEFAULT 0,
+  auto_boost_stage INT NOT NULL DEFAULT 0,
+  auto_votes INT NOT NULL DEFAULT 0,
+  auto_views INT NOT NULL DEFAULT 0,
   is_demo BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

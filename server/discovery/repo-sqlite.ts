@@ -1,4 +1,5 @@
 import { parseIstanbulInputToUtcIso } from '../../shared/timezone.ts';
+import { isAutoMetricsEnabled } from '../auto-metrics.ts';
 import { slugifyTr } from '../auth.ts';
 import { db } from '../db.ts';
 import type { EntityId } from '../store-types.ts';
@@ -241,7 +242,10 @@ function mapSettings(row: Record<string, unknown>): DiscoverySettings {
   };
 }
 
-export function createSqliteDiscoveryStore(): DiscoveryStore {
+export function createSqliteDiscoveryStore(options?: {
+  autoMetricsEnabled?: boolean;
+}): DiscoveryStore {
+  const resolveAutoEnabled = () => options?.autoMetricsEnabled ?? isAutoMetricsEnabled();
   return {
     async checkSchemaReady() {
       return { ready: true };
@@ -898,13 +902,15 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
         catRows.find((c) => serverType.toLowerCase().includes(c.name.toLowerCase())) ||
         null;
 
+      const initialStage = resolveAutoEnabled() ? 0 : -1;
       const res = db
         .prepare(`
           INSERT INTO servers (
             owner_id, category_id, name, slug, short_description, description,
             server_type, level_range, rates, opening_date, status, is_featured, is_sponsored,
-            cover_image, logo_variant, screenshots, website_url, discord_url, social_links, is_demo
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'dragon', ?, ?, ?, '{}', 0)
+            cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
+            auto_boost_stage, auto_votes, auto_views, is_demo
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'dragon', ?, ?, ?, '{}', ?, 0, 0, 0)
         `)
         .run(
           Number(adminId),
@@ -922,7 +928,8 @@ export function createSqliteDiscoveryStore(): DiscoveryStore {
           coverImage,
           JSON.stringify([coverImage]),
           websiteUrl,
-          discordUrl
+          discordUrl,
+          initialStage
         );
 
       const serverId = Number(res.lastInsertRowid);

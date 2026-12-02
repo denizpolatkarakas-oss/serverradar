@@ -1,5 +1,6 @@
 import type { ExecutionContext } from 'hono';
 import { createApiApp } from './server/api.ts';
+import { isAutoMetricsEnabled } from './server/auto-metrics.ts';
 import { resolveSessionSecret } from './server/auth.ts';
 import { runCronDiscoveryScan } from './server/discovery/engine.ts';
 import { createSupabaseDiscoveryStore } from './server/discovery/repo-supabase.ts';
@@ -18,6 +19,7 @@ export interface WorkerEnv extends SupabaseRuntimeEnv {
   AD_BANNERS_BUCKET?: R2BucketLike;
   SESSION_SECRET?: string;
   ADMIN_PASSCODE?: string;
+  AUTO_METRICS_ENABLED?: string;
   GROQ_API_KEY?: string;
   NODE_ENV?: string;
 }
@@ -56,6 +58,7 @@ const apiApp = createApiApp((c) => {
   const supabaseEnv = resolveSupabaseEnv(env);
   const configured = isSupabaseConfigured(supabaseEnv);
   const groqApiKey = readEnvValue(env, 'GROQ_API_KEY');
+  const autoMetricsEnabled = isAutoMetricsEnabled(readEnvValue(env, 'AUTO_METRICS_ENABLED'));
   const clientIp =
     c.req.header('cf-connecting-ip') ||
     c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
@@ -85,10 +88,15 @@ const apiApp = createApiApp((c) => {
       : null;
 
   return {
-    store: configured ? createSupabaseStore(() => supabaseEnv) : null,
-    discoveryStore: configured ? createSupabaseDiscoveryStore(() => supabaseEnv) : null,
+    store: configured
+      ? createSupabaseStore(() => supabaseEnv, { autoMetricsEnabled })
+      : null,
+    discoveryStore: configured
+      ? createSupabaseDiscoveryStore(() => supabaseEnv, { autoMetricsEnabled })
+      : null,
     mediaStorage,
     supabaseConfigured: configured,
+    autoMetricsEnabled,
     sessionSecret: resolveSessionSecret(
       readEnvValue(env, 'SESSION_SECRET'),
       supabaseEnv.SUPABASE_SECRET_KEY
@@ -130,12 +138,13 @@ export default {
     if (!isSupabaseConfigured(supabaseEnv)) {
       return;
     }
-    const discoveryStore = createSupabaseDiscoveryStore(() => supabaseEnv);
-    const dataStore = createSupabaseStore(() => supabaseEnv);
+    const autoMetricsEnabled = isAutoMetricsEnabled(readEnvValue(env, 'AUTO_METRICS_ENABLED'));
+    const discoveryStore = createSupabaseDiscoveryStore(() => supabaseEnv, { autoMetricsEnabled });
+    const dataStore = createSupabaseStore(() => supabaseEnv, { autoMetricsEnabled });
     const tasks: Array<Promise<unknown>> = [
       dataStore.expireEndedAds().catch((err) => {
         console.error(
-          'Zamanlanmış reklam süresi sonlandırma hatası:',
+          'Zamanlanmış reklam süresi ve otomatik metrik kontrol hatası:',
           err instanceof Error ? err.message : String(err)
         );
       }),

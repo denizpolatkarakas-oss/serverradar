@@ -37,6 +37,7 @@ export interface ApiRuntimeContext {
   discoveryStore?: DiscoveryStore | null;
   mediaStorage?: AdMediaStorageAdapter | null;
   supabaseConfigured: boolean;
+  autoMetricsEnabled?: boolean;
   sessionSecret?: string;
   adminPasscode?: string;
   groqApiKey?: string;

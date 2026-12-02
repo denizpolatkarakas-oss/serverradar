@@ -5,6 +5,12 @@ import {
   getIstanbulMonthKey,
   parseTimestampUtcMs,
 } from '../shared/timezone.ts';
+import {
+  computeAutoMetricsStep,
+  getDueStageNumber,
+  isAutoMetricsEnabled,
+  MAX_AUTO_METRICS_STAGE,
+} from './auto-metrics.ts';
 import { slugifyTr } from './auth.ts';
 import { isSafeStorageKey } from './storage-shared.ts';
 import type {
@@ -339,6 +345,18 @@ function isSchemaNotMigratedError(err: PgErrorLike | null | undefined): boolean 
   );
 }
 
+function isMissingRpcFunctionError(err: PgErrorLike | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42883' ||
+    code === 'PGRST202' ||
+    msg.includes('could not find the function') ||
+    msg.includes('function public.apply_server_auto_boost_stage')
+  );
+}
+
 function assertOk<T>(
   result: { data: T; error: PgErrorLike | null; status?: number },
   context: string
@@ -450,6 +468,20 @@ function formatServerRow(row: Record<string, unknown>) {
     detail_views: Number(row.detail_views || 0),
     is_demo: Boolean(row.is_demo),
     created_at: String(row.created_at),
+  };
+}
+
+function formatAdminServerRow(row: Record<string, unknown>) {
+  const base = formatServerRow(row);
+  const autoVotes = Math.max(0, Number(row.auto_votes || 0));
+  const autoViews = Math.max(0, Number(row.auto_views || 0));
+  return {
+    ...base,
+    auto_boost_stage: Number(row.auto_boost_stage ?? 0),
+    auto_votes: autoVotes,
+    auto_views: autoViews,
+    real_votes: Math.max(0, base.votes - autoVotes),
+    real_views: Math.max(0, base.detail_views - autoViews),
   };
 }
 
@@ -721,8 +753,12 @@ function getIsoWeekKey(date: Date): string {
   return getIstanbulIsoWeekKey(date);
 }
 
-export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStore {
+export function createSupabaseStore(
+  getEnv?: () => SupabaseRuntimeEnv,
+  options?: { autoMetricsEnabled?: boolean }
+): DataStore {
   const client = () => getSupabaseServerClient(getEnv?.());
+  const resolveAutoEnabled = () => options?.autoMetricsEnabled ?? isAutoMetricsEnabled();
 
   async function getUniqueSlug(baseName: string, table: 'servers' | 'categories'): Promise<string> {
     const supabase = client();
@@ -820,10 +856,164 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     }
   }
 
+  async function advanceDueSupabaseServerAutoMetrics(
+    targetServerId?: number
+  ): Promise<{ processedServers: number; appliedStages: number }> {
+    if (!resolveAutoEnabled()) {
+      return { processedServers: 0, appliedStages: 0 };
+    }
+
+    const supabase = client();
+    const nowMs = Date.now();
+    let candQuery = supabase
+      .from('servers')
+      .select('id, created_at, auto_boost_stage, auto_votes, auto_views, votes, detail_views')
+      .gte('auto_boost_stage', 0)
+      .lt('auto_boost_stage', MAX_AUTO_METRICS_STAGE);
+
+    if (targetServerId && Number.isInteger(targetServerId) && targetServerId > 0) {
+      candQuery = candQuery.eq('id', targetServerId);
+    } else {
+      candQuery = candQuery.order('id', { ascending: true });
+    }
+
+    const candRes = await candQuery;
+    if (isSchemaNotMigratedError(candRes.error)) {
+      return { processedServers: 0, appliedStages: 0 };
+    }
+    if (candRes.error) {
+      throw new Error(formatPgError(candRes.error, 'autoMetrics:candidates', candRes.status));
+    }
+
+    const candidates = (candRes.data || []) as Array<Record<string, unknown>>;
+    if (candidates.length === 0) {
+      return { processedServers: 0, appliedStages: 0 };
+    }
+
+    const avoidVotes = new Set<number>();
+    const avoidViews = new Set<number>();
+    const existingAutoRes = await supabase
+      .from('servers')
+      .select('auto_votes, auto_views')
+      .gte('auto_boost_stage', 1)
+      .order('id', { ascending: false })
+      .limit(200);
+    if (!existingAutoRes.error && Array.isArray(existingAutoRes.data)) {
+      for (const r of existingAutoRes.data as Array<Record<string, unknown>>) {
+        if (Number(r.auto_votes) > 0) avoidVotes.add(Number(r.auto_votes));
+        if (Number(r.auto_views) > 0) avoidViews.add(Number(r.auto_views));
+      }
+    }
+
+    let processedServers = 0;
+    let appliedStages = 0;
+
+    for (const cand of candidates) {
+      const serverId = Number(cand.id);
+      const dueStage = getDueStageNumber(cand.created_at as string | null | undefined, nowMs);
+      let curStage = Number(cand.auto_boost_stage ?? 0);
+      let prevAutoVotes = Math.max(0, Number(cand.auto_votes || 0));
+      let prevAutoViews = Math.max(0, Number(cand.auto_views || 0));
+      let currentVotes = Math.max(0, Number(cand.votes || 0));
+      let currentViews = Math.max(0, Number(cand.detail_views || 0));
+
+      if (curStage < 0 || curStage >= MAX_AUTO_METRICS_STAGE || dueStage <= curStage) {
+        continue;
+      }
+
+      let touched = false;
+      while (curStage < dueStage && curStage < MAX_AUTO_METRICS_STAGE) {
+        const nextStage = curStage + 1;
+        const step = computeAutoMetricsStep(
+          nextStage,
+          prevAutoVotes,
+          prevAutoViews,
+          avoidVotes,
+          avoidViews
+        );
+        if (!step) break;
+
+        let casWonRow: Record<string, unknown> | null = null;
+        const rpcRes = await supabase.rpc('apply_server_auto_boost_stage', {
+          p_server_id: serverId,
+          p_expected_stage: curStage,
+          p_next_stage: step.stage,
+          p_next_auto_votes: step.nextAutoVotes,
+          p_next_auto_views: step.nextAutoViews,
+        });
+
+        if (!rpcRes.error) {
+          const rows = Array.isArray(rpcRes.data)
+            ? (rpcRes.data as Array<Record<string, unknown>>)
+            : rpcRes.data
+              ? [rpcRes.data as Record<string, unknown>]
+              : [];
+          casWonRow = rows[0] || null;
+        } else if (isMissingRpcFunctionError(rpcRes.error)) {
+          const fallbackUpd = await supabase
+            .from('servers')
+            .update({
+              auto_boost_stage: step.stage,
+              auto_votes: step.nextAutoVotes,
+              auto_views: step.nextAutoViews,
+              votes: currentVotes + step.voteDelta,
+              detail_views: currentViews + step.viewDelta,
+            })
+            .eq('id', serverId)
+            .eq('auto_boost_stage', curStage)
+            .select('id, auto_boost_stage, auto_votes, auto_views, votes, detail_views');
+
+          if (isSchemaNotMigratedError(fallbackUpd.error)) {
+            return { processedServers, appliedStages };
+          }
+          if (fallbackUpd.error) {
+            throw new Error(formatPgError(fallbackUpd.error, 'autoMetrics:cas', fallbackUpd.status));
+          }
+          const rows = (fallbackUpd.data || []) as Array<Record<string, unknown>>;
+          casWonRow = rows[0] || null;
+        } else if (isSchemaNotMigratedError(rpcRes.error)) {
+          return { processedServers, appliedStages };
+        } else {
+          throw new Error(formatPgError(rpcRes.error, 'autoMetrics:rpc', rpcRes.status));
+        }
+
+        if (casWonRow) {
+          curStage = Number(casWonRow.auto_boost_stage ?? step.stage);
+          prevAutoVotes = Math.max(0, Number(casWonRow.auto_votes ?? step.nextAutoVotes));
+          prevAutoViews = Math.max(0, Number(casWonRow.auto_views ?? step.nextAutoViews));
+          currentVotes = Math.max(0, Number(casWonRow.votes ?? currentVotes + step.voteDelta));
+          currentViews = Math.max(0, Number(casWonRow.detail_views ?? currentViews + step.viewDelta));
+          appliedStages += 1;
+          touched = true;
+        } else {
+          const latestRes = await supabase
+            .from('servers')
+            .select('id, auto_boost_stage, auto_votes, auto_views, votes, detail_views')
+            .eq('id', serverId)
+            .maybeSingle();
+          const latest = latestRes.data as Record<string, unknown> | null;
+          if (!latest || Number(latest.auto_boost_stage) < 0) {
+            break;
+          }
+          curStage = Number(latest.auto_boost_stage);
+          prevAutoVotes = Math.max(0, Number(latest.auto_votes || 0));
+          prevAutoViews = Math.max(0, Number(latest.auto_views || 0));
+          currentVotes = Math.max(0, Number(latest.votes || 0));
+          currentViews = Math.max(0, Number(latest.detail_views || 0));
+        }
+      }
+
+      if (touched) processedServers += 1;
+    }
+
+    return { processedServers, appliedStages };
+  }
+
   async function expireEndedSupabaseAds(): Promise<{
     expiredCampaigns: number;
     expiredPlacements: number;
   }> {
+    await advanceDueSupabaseServerAutoMetrics();
     const supabase = client();
     const nowIso = new Date().toISOString();
     let campRes = await supabase
@@ -2081,6 +2271,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     async voteServer(serverId) {
       const idNum = toPositiveInt(serverId);
       if (!idNum) return null;
+      await advanceDueSupabaseServerAutoMetrics(idNum);
       const supabase = client();
       const existing = assertOk(
         await supabase.from('servers').select('id, votes').eq('id', idNum).maybeSingle(),
@@ -2136,6 +2327,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       if (server_id != null) {
         srvId = toPositiveInt(server_id);
         if (!srvId) return { found: false, recorded: false };
+        await advanceDueSupabaseServerAutoMetrics(srvId);
         const existing = assertOk(
           await supabase.from('servers').select('id, detail_views').eq('id', srvId).maybeSingle(),
           'recordPageView:server'
@@ -3610,35 +3802,43 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         let approvedServerId = sub.approved_server_id ? Number(sub.approved_server_id) : null;
         if (!approvedServerId) {
           const uniqueSlug = await getUniqueSlug(String(sub.name), 'servers');
-          const inserted = assertSingle(
-            await supabase
-              .from('servers')
-              .insert({
-                owner_id: String(sub.user_id),
-                category_id: sub.category_id != null ? Number(sub.category_id) : null,
-                name: String(sub.name),
-                slug: uniqueSlug,
-                short_description: String(sub.short_description),
-                description: String(sub.description),
-                server_type: String(sub.server_type),
-                level_range: String(sub.level_range),
-                rates: parseJsonSafe(sub.rates, { exp: '%100', drop: '%100', yang: '%100' }),
-                opening_date: String(sub.opening_date),
-                status: String(sub.status),
-                is_featured: false,
-                is_sponsored: false,
-                cover_image: String(sub.cover_image),
-                logo_variant: String(sub.logo_variant || 'dragon'),
-                screenshots: parseJsonSafe<string[]>(sub.screenshots, []),
-                website_url: String(sub.website_url),
-                discord_url: String(sub.discord_url),
-                social_links: parseJsonSafe(sub.social_links, {}),
-                is_demo: false,
-              })
-              .select('id')
-              .single(),
-            'reviewSubmission:insertServer'
-          );
+          const initialStage = resolveAutoEnabled() ? 0 : -1;
+          const subInsertPayload: Record<string, unknown> = {
+            owner_id: String(sub.user_id),
+            category_id: sub.category_id != null ? Number(sub.category_id) : null,
+            name: String(sub.name),
+            slug: uniqueSlug,
+            short_description: String(sub.short_description),
+            description: String(sub.description),
+            server_type: String(sub.server_type),
+            level_range: String(sub.level_range),
+            rates: parseJsonSafe(sub.rates, { exp: '%100', drop: '%100', yang: '%100' }),
+            opening_date: String(sub.opening_date),
+            status: String(sub.status),
+            is_featured: false,
+            is_sponsored: false,
+            cover_image: String(sub.cover_image),
+            logo_variant: String(sub.logo_variant || 'dragon'),
+            screenshots: parseJsonSafe<string[]>(sub.screenshots, []),
+            website_url: String(sub.website_url),
+            discord_url: String(sub.discord_url),
+            social_links: parseJsonSafe(sub.social_links, {}),
+            auto_boost_stage: initialStage,
+            auto_votes: 0,
+            auto_views: 0,
+            is_demo: false,
+          };
+          let subInsRes = await supabase.from('servers').insert(subInsertPayload).select('id').single();
+          if (isSchemaNotMigratedError(subInsRes.error)) {
+            const {
+              auto_boost_stage: _abs,
+              auto_votes: _av,
+              auto_views: _avw,
+              ...fallbackPayload
+            } = subInsertPayload;
+            subInsRes = await supabase.from('servers').insert(fallbackPayload).select('id').single();
+          }
+          const inserted = assertSingle(subInsRes, 'reviewSubmission:insertServer');
           approvedServerId = Number(inserted.id);
         }
 
@@ -3689,7 +3889,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
             .order('created_at', { ascending: false }),
           'listAdminServers'
         ) || [];
-      return rows.map((r) => formatServerRow(r as Record<string, unknown>));
+      return rows.map((r) => formatAdminServerRow(r as Record<string, unknown>));
     },
 
     async createAdminServer(adminId, input) {
@@ -3724,6 +3924,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
               ? new Date(Date.now() + durationDays * 86400000).toISOString()
               : null;
 
+      const initialStage = resolveAutoEnabled() ? 0 : -1;
       const insertPayload: Record<string, unknown> = {
         owner_id: String(adminId),
         category_id: catRow ? Number(catRow.id) : null,
@@ -3747,6 +3948,9 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         website_url: input.website_url,
         discord_url: input.discord_url,
         social_links: input.social_links || {},
+        auto_boost_stage: initialStage,
+        auto_votes: 0,
+        auto_views: 0,
         is_demo: false,
       };
 
@@ -3756,12 +3960,15 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           package_tier: _pt,
           package_starts_at: _ps,
           package_ends_at: _pe,
+          auto_boost_stage: _abs,
+          auto_votes: _av,
+          auto_views: _avw,
           ...fallbackPayload
         } = insertPayload;
         insRes = await supabase.from('servers').insert(fallbackPayload).select('*').single();
       }
       const created = assertOk(insRes, 'createAdminServer:insert');
-      return formatServerRow(created as Record<string, unknown>);
+      return formatAdminServerRow(created as Record<string, unknown>);
     },
 
     async updateAdminServer(id, input) {
@@ -3851,7 +4058,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       }
       const updated = assertOk(updRes, 'updateAdminServer:update');
 
-      return formatServerRow(updated as Record<string, unknown>);
+      return formatAdminServerRow(updated as Record<string, unknown>);
     },
 
     async deleteServer(id) {

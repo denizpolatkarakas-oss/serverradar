@@ -66,6 +66,11 @@ export interface ServerItem {
   social_links: ServerSocialLinks;
   votes: number;
   detail_views: number;
+  auto_boost_stage?: number;
+  auto_votes?: number;
+  auto_views?: number;
+  real_votes?: number;
+  real_views?: number;
   is_demo: boolean;
   has_standard_package?: boolean;
   created_at: string;

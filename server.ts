@@ -3,6 +3,7 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './server/api.ts';
+import { isAutoMetricsEnabled } from './server/auto-metrics.ts';
 import { resolveSessionSecret } from './server/auth.ts';
 import { createSqliteDiscoveryStore } from './server/discovery/repo-sqlite.ts';
 import { createSupabaseDiscoveryStore } from './server/discovery/repo-supabase.ts';
@@ -31,6 +32,7 @@ const apiApp = createApiApp((c) => {
     discoveryStore,
     mediaStorage,
     supabaseConfigured: isSupabaseConfigured(),
+    autoMetricsEnabled: isAutoMetricsEnabled(process.env.AUTO_METRICS_ENABLED),
     sessionSecret: resolveSessionSecret(
       process.env.SESSION_SECRET,
       process.env.SUPABASE_SECRET_KEY

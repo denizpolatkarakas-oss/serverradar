@@ -5,6 +5,12 @@ import {
   getIstanbulIsoWeekKey,
   parseTimestampUtcMs,
 } from '../shared/timezone.ts';
+import {
+  computeAutoMetricsStep,
+  getDueStageNumber,
+  isAutoMetricsEnabled,
+  MAX_AUTO_METRICS_STAGE,
+} from './auto-metrics.ts';
 import { slugifyTr } from './auth.ts';
 import { db } from './db.ts';
 import { isSafeStorageKey } from './storage-shared.ts';
@@ -1153,6 +1159,20 @@ function formatServerRow(row: Record<string, unknown>) {
   };
 }
 
+function formatAdminServerRow(row: Record<string, unknown>) {
+  const base = formatServerRow(row);
+  const autoVotes = Math.max(0, Number(row.auto_votes || 0));
+  const autoViews = Math.max(0, Number(row.auto_views || 0));
+  return {
+    ...base,
+    auto_boost_stage: Number(row.auto_boost_stage ?? 0),
+    auto_votes: autoVotes,
+    auto_views: autoViews,
+    real_votes: Math.max(0, base.votes - autoVotes),
+    real_views: Math.max(0, base.detail_views - autoViews),
+  };
+}
+
 function formatSubmissionRow(row: Record<string, unknown>) {
   return {
     id: Number(row.id),
@@ -1198,7 +1218,137 @@ function getUniqueSlug(baseName: string, table: 'servers' | 'categories'): strin
   }
 }
 
-export function createSqliteStore(): DataStore {
+export function advanceDueSqliteServerAutoMetrics(options?: {
+  nowMs?: number;
+  enabled?: boolean;
+  serverId?: number;
+}): { processedServers: number; appliedStages: number } {
+  const enabled = options?.enabled ?? isAutoMetricsEnabled();
+  if (!enabled) {
+    return { processedServers: 0, appliedStages: 0 };
+  }
+
+  const nowMs = options?.nowMs ?? Date.now();
+  const candidates = (
+    options?.serverId
+      ? db
+          .prepare(
+            `SELECT id, created_at, auto_boost_stage, auto_votes, auto_views
+             FROM servers
+             WHERE id = ? AND auto_boost_stage >= 0 AND auto_boost_stage < ?`
+          )
+          .all(Number(options.serverId), MAX_AUTO_METRICS_STAGE)
+      : db
+          .prepare(
+            `SELECT id, created_at, auto_boost_stage, auto_votes, auto_views
+             FROM servers
+             WHERE auto_boost_stage >= 0 AND auto_boost_stage < ?
+             ORDER BY id ASC`
+          )
+          .all(MAX_AUTO_METRICS_STAGE)
+  ) as Array<{
+    id: number;
+    created_at: string;
+    auto_boost_stage: number;
+    auto_votes: number;
+    auto_views: number;
+  }>;
+
+  if (candidates.length === 0) {
+    return { processedServers: 0, appliedStages: 0 };
+  }
+
+  const existingAutoRows = db
+    .prepare(
+      'SELECT auto_votes, auto_views FROM servers WHERE auto_boost_stage >= 1 ORDER BY id DESC LIMIT 200'
+    )
+    .all() as Array<{ auto_votes: number; auto_views: number }>;
+
+  const avoidVotes = new Set<number>();
+  const avoidViews = new Set<number>();
+  for (const r of existingAutoRows) {
+    if (Number(r.auto_votes) > 0) avoidVotes.add(Number(r.auto_votes));
+    if (Number(r.auto_views) > 0) avoidViews.add(Number(r.auto_views));
+  }
+
+  const updateStageStmt = db.prepare(`
+    UPDATE servers
+    SET auto_boost_stage = ?,
+        auto_votes = ?,
+        auto_views = ?,
+        votes = votes + ?,
+        detail_views = detail_views + ?
+    WHERE id = ?
+      AND auto_boost_stage = ?
+  `);
+
+  const readCurrentStmt = db.prepare(
+    'SELECT auto_boost_stage, auto_votes, auto_views FROM servers WHERE id = ?'
+  );
+
+  let processedServers = 0;
+  let appliedStages = 0;
+
+  for (const cand of candidates) {
+    const serverId = Number(cand.id);
+    const dueStage = getDueStageNumber(cand.created_at, nowMs);
+    let curStage = Number(cand.auto_boost_stage ?? 0);
+    let prevAutoVotes = Math.max(0, Number(cand.auto_votes ?? 0));
+    let prevAutoViews = Math.max(0, Number(cand.auto_views ?? 0));
+
+    if (curStage < 0 || curStage >= MAX_AUTO_METRICS_STAGE || dueStage <= curStage) {
+      continue;
+    }
+
+    let touched = false;
+    while (curStage < dueStage && curStage < MAX_AUTO_METRICS_STAGE) {
+      const nextStage = curStage + 1;
+      const step = computeAutoMetricsStep(
+        nextStage,
+        prevAutoVotes,
+        prevAutoViews,
+        avoidVotes,
+        avoidViews
+      );
+      if (!step) break;
+
+      const res = updateStageStmt.run(
+        step.stage,
+        step.nextAutoVotes,
+        step.nextAutoViews,
+        step.voteDelta,
+        step.viewDelta,
+        serverId,
+        curStage
+      );
+
+      if (Number(res.changes || 0) === 1) {
+        curStage = step.stage;
+        prevAutoVotes = step.nextAutoVotes;
+        prevAutoViews = step.nextAutoViews;
+        appliedStages += 1;
+        touched = true;
+      } else {
+        const latest = readCurrentStmt.get(serverId) as
+          | { auto_boost_stage: number; auto_votes: number; auto_views: number }
+          | undefined;
+        if (!latest || Number(latest.auto_boost_stage) < 0) {
+          break;
+        }
+        curStage = Number(latest.auto_boost_stage);
+        prevAutoVotes = Math.max(0, Number(latest.auto_votes || 0));
+        prevAutoViews = Math.max(0, Number(latest.auto_views || 0));
+      }
+    }
+
+    if (touched) processedServers += 1;
+  }
+
+  return { processedServers, appliedStages };
+}
+
+export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): DataStore {
+  const resolveAutoEnabled = () => options?.autoMetricsEnabled ?? isAutoMetricsEnabled();
   return {
     mode: 'local_sqlite',
 
@@ -1302,6 +1452,7 @@ export function createSqliteStore(): DataStore {
 
     async getHomeData() {
       expireEndedSqliteAds();
+      advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
       const nowIso = new Date().toISOString();
 
       const activeStandartRows = db
@@ -1446,6 +1597,7 @@ export function createSqliteStore(): DataStore {
 
     async listServers({ q, type, status, dateFilter, sort, page, limit }) {
       expireEndedSqliteAds();
+      advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
       const where: string[] = ['1=1'];
       const params: (string | number)[] = [];
 
@@ -1504,6 +1656,7 @@ export function createSqliteStore(): DataStore {
 
     async getServerBySlug(slug) {
       expireEndedSqliteAds();
+      advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
       const row = db.prepare('SELECT * FROM servers WHERE slug = ?').get(slug) as
         | Record<string, unknown>
         | undefined;
@@ -1526,6 +1679,7 @@ export function createSqliteStore(): DataStore {
       expireEndedSqliteAds();
       const idNum = Number(id);
       if (!Number.isInteger(idNum) || idNum <= 0) return null;
+      advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled(), serverId: idNum });
       const row = db.prepare('SELECT * FROM servers WHERE id = ?').get(idNum) as
         | Record<string, unknown>
         | undefined;
@@ -1537,6 +1691,7 @@ export function createSqliteStore(): DataStore {
       if (!Number.isInteger(idNum) || idNum <= 0) return null;
       const existing = db.prepare('SELECT id FROM servers WHERE id = ?').get(idNum);
       if (!existing) return null;
+      advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled(), serverId: idNum });
       db.prepare('UPDATE servers SET votes = votes + 1 WHERE id = ?').run(idNum);
       const updated = db.prepare('SELECT votes FROM servers WHERE id = ?').get(idNum) as {
         votes: number;
@@ -1571,6 +1726,7 @@ export function createSqliteStore(): DataStore {
     async recordPageView({ path, page_type, server_id, visitor_hash }) {
       const srvId = server_id != null ? Number(server_id) : null;
       if (srvId !== null) {
+        advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled(), serverId: srvId });
         const existing = db
           .prepare('SELECT id, detail_views FROM servers WHERE id = ?')
           .get(srvId) as { id: number; detail_views: number } | undefined;
@@ -2158,7 +2314,9 @@ export function createSqliteStore(): DataStore {
     },
 
     async expireEndedAds() {
-      return expireEndedSqliteAds();
+      const expired = expireEndedSqliteAds();
+      advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
+      return expired;
     },
 
     async listPublicPlacements(deviceType = 'all') {
@@ -2506,6 +2664,7 @@ export function createSqliteStore(): DataStore {
 
     async getAdminAnalytics() {
       expireEndedSqliteAds();
+      advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
       const dailyVisitors = (
         db
           .prepare(
@@ -2785,13 +2944,15 @@ export function createSqliteStore(): DataStore {
         let approvedServerId = sub.approved_server_id ? Number(sub.approved_server_id) : null;
         if (!approvedServerId) {
           const uniqueSlug = getUniqueSlug(String(sub.name), 'servers');
+          const initialStage = resolveAutoEnabled() ? 0 : -1;
           const info = db
             .prepare(`
               INSERT INTO servers (
                 owner_id, category_id, name, slug, short_description, description, server_type,
                 level_range, rates, opening_date, status, is_featured, is_sponsored,
-                cover_image, logo_variant, screenshots, website_url, discord_url, social_links, is_demo
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, 0)
+                cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
+                auto_boost_stage, auto_votes, auto_views, is_demo
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
             `)
             .run(
               Number(sub.user_id),
@@ -2810,7 +2971,8 @@ export function createSqliteStore(): DataStore {
               String(sub.screenshots),
               String(sub.website_url),
               String(sub.discord_url),
-              String(sub.social_links)
+              String(sub.social_links),
+              initialStage
             );
           approvedServerId = Number(info.lastInsertRowid);
         }
@@ -2837,10 +2999,11 @@ export function createSqliteStore(): DataStore {
 
     async listAdminServers() {
       expireEndedSqliteAds();
+      advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
       return db
         .prepare('SELECT * FROM servers ORDER BY is_demo ASC, created_at DESC')
         .all()
-        .map((r) => formatServerRow(r as Record<string, unknown>));
+        .map((r) => formatAdminServerRow(r as Record<string, unknown>));
     },
 
     async createAdminServer(adminId, input) {
@@ -2873,14 +3036,16 @@ export function createSqliteStore(): DataStore {
               ? new Date(Date.now() + durationDays * 86400000).toISOString()
               : null;
 
+      const initialStage = resolveAutoEnabled() ? 0 : -1;
       const info = db
         .prepare(`
           INSERT INTO servers (
             owner_id, category_id, name, slug, short_description, description, server_type,
             level_range, rates, opening_date, status, is_featured, is_sponsored,
             package_tier, package_starts_at, package_ends_at,
-            cover_image, logo_variant, screenshots, website_url, discord_url, social_links, is_demo
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0)
+            cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
+            auto_boost_stage, auto_votes, auto_views, is_demo
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, 0, 0, 0)
         `)
         .run(
           Number(adminId),
@@ -2903,13 +3068,14 @@ export function createSqliteStore(): DataStore {
           input.logo_variant,
           JSON.stringify(input.screenshots),
           input.website_url,
-          input.discord_url
+          input.discord_url,
+          initialStage
         );
 
       const created = db
         .prepare('SELECT * FROM servers WHERE id = ?')
         .get(Number(info.lastInsertRowid)) as Record<string, unknown>;
-      return formatServerRow(created);
+      return formatAdminServerRow(created);
     },
 
     async updateAdminServer(id, input) {
@@ -2997,7 +3163,7 @@ export function createSqliteStore(): DataStore {
         string,
         unknown
       >;
-      return formatServerRow(updated);
+      return formatAdminServerRow(updated);
     },
 
     async deleteServer(id) {

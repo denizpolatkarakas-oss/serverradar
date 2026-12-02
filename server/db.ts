@@ -64,6 +64,9 @@ export function initializeDatabase(): void {
       social_links TEXT NOT NULL DEFAULT '{}',
       votes INTEGER NOT NULL DEFAULT 0,
       detail_views INTEGER NOT NULL DEFAULT 0,
+      auto_boost_stage INTEGER NOT NULL DEFAULT 0,
+      auto_votes INTEGER NOT NULL DEFAULT 0,
+      auto_views INTEGER NOT NULL DEFAULT 0,
       is_demo INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -426,6 +429,7 @@ export function initializeDatabase(): void {
   migrateSqliteAdProductsV5();
   seedInitialData();
   migrateSqliteServerInitialMetrics();
+  migrateSqliteServerAutoMetricsV2();
 }
 
 function migrateSqliteDiscoveryV2Columns(): void {
@@ -2242,6 +2246,49 @@ function migrateSqliteServerInitialMetrics(): void {
     db.exec('COMMIT;');
   } catch (err) {
     db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+export function migrateSqliteServerAutoMetricsV2(targetDb: DatabaseSync = db): void {
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      key TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  const srvCols = targetDb.prepare('PRAGMA table_info(servers)').all() as Array<{ name: string }>;
+  const srvSet = new Set(srvCols.map((c) => c.name));
+  const additions: Array<[string, string]> = [
+    ['auto_boost_stage', 'INTEGER NOT NULL DEFAULT 0'],
+    ['auto_votes', 'INTEGER NOT NULL DEFAULT 0'],
+    ['auto_views', 'INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for (const [colName, colDef] of additions) {
+    if (!srvSet.has(colName)) {
+      targetDb.exec(`ALTER TABLE servers ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+
+  targetDb.exec(
+    'CREATE INDEX IF NOT EXISTS idx_servers_auto_boost ON servers(auto_boost_stage, created_at);'
+  );
+
+  const alreadyApplied = targetDb
+    .prepare("SELECT key FROM schema_migrations WHERE key = 'server_auto_metrics_v2'")
+    .get() as { key: string } | undefined;
+  if (alreadyApplied) return;
+
+  targetDb.exec('BEGIN;');
+  try {
+    // Mevcut tüm sunucular yeni 24 saatlik otomatik artış sistemine dahil edilmez;
+    // mevcut oy ve gösterim sayıları korunur.
+    targetDb.exec('UPDATE servers SET auto_boost_stage = -1 WHERE auto_boost_stage = 0;');
+    targetDb.prepare("INSERT INTO schema_migrations (key) VALUES ('server_auto_metrics_v2')").run();
+    targetDb.exec('COMMIT;');
+  } catch (err) {
+    targetDb.exec('ROLLBACK;');
     throw err;
   }
 }
