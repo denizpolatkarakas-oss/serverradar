@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -424,6 +425,7 @@ export function initializeDatabase(): void {
   migrateSqliteAdSpacesV4();
   migrateSqliteAdProductsV5();
   seedInitialData();
+  migrateSqliteServerInitialMetrics();
 }
 
 function migrateSqliteDiscoveryV2Columns(): void {
@@ -2121,5 +2123,125 @@ function seedInitialData(): void {
     for (const s of realSources) {
       insSrc.run(s[0], s[1], s[2], s[3], s[4]);
     }
+  }
+}
+
+function pickDistinctNaturalMetric(
+  minVal: number,
+  maxVal: number,
+  usedValues: Set<number>,
+  minGap: number,
+  existingRealOffset = 0
+): number {
+  const safeMin = Math.max(0, Math.floor(minVal));
+  const safeMax = Math.max(safeMin + 20, Math.floor(maxVal));
+
+  const isSpaced = (candidate: number) => {
+    for (const existing of usedValues) {
+      if (Math.abs(existing - candidate) < minGap) return false;
+    }
+    return true;
+  };
+
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const base = crypto.randomInt(safeMin, safeMax + 1);
+    const candidate = base + existingRealOffset;
+    if (candidate % 50 === 0) continue;
+    if (!usedValues.has(candidate) && isSpaced(candidate)) {
+      usedValues.add(candidate);
+      return candidate;
+    }
+  }
+
+  for (let attempt = 0; attempt < 300; attempt += 1) {
+    const candidate = crypto.randomInt(safeMin, safeMax + 1) + existingRealOffset;
+    if (!usedValues.has(candidate)) {
+      usedValues.add(candidate);
+      return candidate;
+    }
+  }
+
+  let cursor = safeMin + existingRealOffset;
+  while (usedValues.has(cursor)) {
+    cursor += 1;
+  }
+  usedValues.add(cursor);
+  return cursor;
+}
+
+function migrateSqliteServerInitialMetrics(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      key TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  const alreadyApplied = db
+    .prepare("SELECT key FROM schema_migrations WHERE key = 'server_initial_votes_views_v1'")
+    .get() as { key: string } | undefined;
+  if (alreadyApplied) return;
+
+  const MIN_INITIAL_VOTES = 496;
+  const MAX_INITIAL_VOTES = 1380;
+  const MIN_INITIAL_VIEWS = 1554;
+  const MAX_INITIAL_VIEWS = 4850;
+
+  const rows = db
+    .prepare('SELECT id, votes, detail_views FROM servers ORDER BY id ASC')
+    .all() as Array<{ id: number; votes: number | null; detail_views: number | null }>;
+
+  const usedVotes = new Set<number>();
+  const usedViews = new Set<number>();
+
+  for (const row of rows) {
+    const curVotes = Number(row.votes || 0);
+    const curViews = Number(row.detail_views || 0);
+    if (curVotes >= MIN_INITIAL_VOTES) usedVotes.add(curVotes);
+    if (curViews >= MIN_INITIAL_VIEWS) usedViews.add(curViews);
+  }
+
+  const updateStmt = db.prepare('UPDATE servers SET votes = ?, detail_views = ? WHERE id = ?');
+
+  db.exec('BEGIN;');
+  try {
+    for (const row of rows) {
+      const id = Number(row.id);
+      const curVotes = Math.max(0, Math.floor(Number(row.votes || 0)));
+      const curViews = Math.max(0, Math.floor(Number(row.detail_views || 0)));
+
+      const nextVotes =
+        curVotes >= MIN_INITIAL_VOTES
+          ? curVotes
+          : pickDistinctNaturalMetric(
+              MIN_INITIAL_VOTES,
+              MAX_INITIAL_VOTES,
+              usedVotes,
+              32,
+              curVotes
+            );
+
+      const minViewsForServer = Math.max(MIN_INITIAL_VIEWS, Math.min(3400, nextVotes * 2 + 180));
+      const nextViews =
+        curViews >= MIN_INITIAL_VIEWS
+          ? curViews
+          : pickDistinctNaturalMetric(
+              minViewsForServer,
+              Math.max(MAX_INITIAL_VIEWS, minViewsForServer + 900),
+              usedViews,
+              95,
+              curViews
+            );
+
+      if (nextVotes !== curVotes || nextViews !== curViews) {
+        updateStmt.run(nextVotes, nextViews, id);
+      }
+    }
+
+    db.prepare("INSERT INTO schema_migrations (key) VALUES ('server_initial_votes_views_v1')").run();
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
   }
 }

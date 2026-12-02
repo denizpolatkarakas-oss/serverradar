@@ -526,7 +526,12 @@ export interface DataStore {
     page_type: string;
     server_id: EntityId | null;
     visitor_hash: string;
-  }): Promise<boolean>;
+  }): Promise<{
+    found: boolean;
+    recorded: boolean;
+    deduped?: boolean;
+    detail_views?: number;
+  }>;
   recordAdEvent(input: {
     campaign_id?: EntityId | null;
     order_id?: EntityId | null;

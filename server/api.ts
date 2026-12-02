@@ -83,6 +83,9 @@ export function createApiApp(
 
   // Track vote cooldowns in memory per visitor hash + server id
   const voteCooldowns = new Map<string, number>();
+  // Track server detail view dedupe windows per visitor hash + server id
+  const serverDetailViewCooldowns = new Map<string, number>();
+  const SERVER_DETAIL_VIEW_COOLDOWN_MS = 60 * 60 * 1000;
   // Track ad event dedupe windows per visitor + campaign + event + device + slot
   const adEventCooldowns = new Map<string, number>();
 
@@ -640,6 +643,11 @@ export function createApiApp(
 
   app.post('/api/analytics/pageview', requireStore, async (c) => {
     const runtime = c.get('runtime');
+    const ua = String(c.req.header('user-agent') || '');
+    if (!ua || BOT_USER_AGENT_RE.test(ua)) {
+      return c.json({ recorded: false, ignored: 'bot' });
+    }
+
     const body = await readBody(c);
     const cleanPath = String(body.path || '/').slice(0, 200);
     const cleanType = String(body.page_type || 'static').slice(0, 40);
@@ -649,23 +657,39 @@ export function createApiApp(
       Number(body.server_id) > 0
         ? Number(body.server_id)
         : null;
-    const visitorHash = hashVisitorIdentifier(
-      runtime.clientIp,
-      String(c.req.header('user-agent') || 'browser')
-    );
+    const visitorHash = hashVisitorIdentifier(runtime.clientIp, ua || 'browser');
 
-    const ok = await getStoreOrThrow(c).recordPageView({
+    if (srvId !== null) {
+      const dedupeKey = `${visitorHash}:${srvId}`;
+      const lastViewed = serverDetailViewCooldowns.get(dedupeKey) || 0;
+      if (Date.now() - lastViewed < SERVER_DETAIL_VIEW_COOLDOWN_MS) {
+        return c.json({ recorded: false, deduped: true });
+      }
+    }
+
+    const result = await getStoreOrThrow(c).recordPageView({
       path: cleanPath,
       page_type: cleanType,
       server_id: srvId,
       visitor_hash: visitorHash,
     });
 
-    if (!ok) {
+    if (!result.found) {
       return c.json({ error: 'Sunucu bulunamadı.' }, 404);
     }
 
-    return c.json({ recorded: true });
+    if (srvId !== null) {
+      if (serverDetailViewCooldowns.size > 10000) {
+        serverDetailViewCooldowns.clear();
+      }
+      serverDetailViewCooldowns.set(`${visitorHash}:${srvId}`, Date.now());
+    }
+
+    return c.json({
+      recorded: result.recorded,
+      ...(result.deduped ? { deduped: true } : {}),
+      ...(typeof result.detail_views === 'number' ? { detail_views: result.detail_views } : {}),
+    });
   });
 
   app.post('/api/analytics/ad-event', requireStore, async (c) => {

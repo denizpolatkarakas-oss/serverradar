@@ -38,7 +38,7 @@ export function ServerDetailPage({ slug }: { slug: string }) {
     setError(null);
     setVoteFeedback(null);
 
-    apiRequest<DetailResponse>(`/api/servers/${encodeURIComponent(slug)}`)
+    apiRequest<DetailResponse>(`/api/servers/${encodeURIComponent(slug)}`, { cache: 'no-store' })
       .then((res) => {
         if (!mounted) return;
         setData(res);
@@ -46,15 +46,25 @@ export function ServerDetailPage({ slug }: { slug: string }) {
           `${res.server.name} (${res.server.server_type}) – ServerRadar`,
           res.server.short_description
         );
-        // Record genuine server detail view
-        apiRequest('/api/analytics/pageview', {
+        // Record genuine server detail view (deduped server-side per visitor)
+        apiRequest<{ recorded: boolean; detail_views?: number }>('/api/analytics/pageview', {
           method: 'POST',
           body: JSON.stringify({
             path: `/sunucular/${res.server.slug}`,
             page_type: 'server_detail',
             server_id: res.server.id,
           }),
-        }).catch(() => {});
+        })
+          .then((pvRes) => {
+            if (mounted && typeof pvRes.detail_views === 'number') {
+              setData((prev) =>
+                prev && prev.server.id === res.server.id
+                  ? { ...prev, server: { ...prev.server, detail_views: pvRes.detail_views! } }
+                  : prev
+              );
+            }
+          })
+          .catch(() => {});
       })
       .catch((err) => {
         if (mounted) setError(err instanceof Error ? err.message : 'Sunucu bilgisi alınamadı.');
@@ -188,7 +198,9 @@ export function ServerDetailPage({ slug }: { slug: string }) {
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold hover:bg-[#E8C966] transition-colors cursor-pointer disabled:opacity-60"
               >
                 <ThumbsUp className="w-4 h-4" />
-                <span className="tabular-nums">Oy Ver ({server.votes})</span>
+                <span className="tabular-nums">
+                  Oy Ver ({new Intl.NumberFormat('tr-TR').format(server.votes)})
+                </span>
               </button>
               {safeWeb && (
                 <a
@@ -316,7 +328,9 @@ export function ServerDetailPage({ slug }: { slug: string }) {
                     <Eye className="w-3.5 h-3.5" />
                     <span>İnceleme</span>
                   </dt>
-                  <dd className="font-mono-tabular text-[#F5F2EB]">{server.detail_views}</dd>
+                  <dd className="font-mono-tabular text-[#F5F2EB]">
+                    {new Intl.NumberFormat('tr-TR').format(server.detail_views)}
+                  </dd>
                 </div>
               </dl>
 

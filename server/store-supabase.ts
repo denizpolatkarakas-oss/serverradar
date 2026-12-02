@@ -2135,19 +2135,53 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       let srvId: number | null = null;
       if (server_id != null) {
         srvId = toPositiveInt(server_id);
-        if (!srvId) return false;
+        if (!srvId) return { found: false, recorded: false };
         const existing = assertOk(
           await supabase.from('servers').select('id, detail_views').eq('id', srvId).maybeSingle(),
           'recordPageView:server'
         );
-        if (!existing) return false;
+        if (!existing) return { found: false, recorded: false };
+
+        const cutoffIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+        const recent = assertOk(
+          await supabase
+            .from('page_views')
+            .select('id')
+            .eq('server_id', srvId)
+            .eq('visitor_hash', visitor_hash)
+            .gt('created_at', cutoffIso)
+            .limit(1)
+            .maybeSingle(),
+          'recordPageView:dedupe'
+        );
+        if (recent) {
+          return {
+            found: true,
+            recorded: false,
+            deduped: true,
+            detail_views: Number(existing.detail_views || 0),
+          };
+        }
+
+        const nextDetailViews = Number(existing.detail_views || 0) + 1;
         assertOk(
           await supabase
             .from('servers')
-            .update({ detail_views: Number(existing.detail_views || 0) + 1 })
+            .update({ detail_views: nextDetailViews })
             .eq('id', srvId),
           'recordPageView:increment'
         );
+
+        assertOk(
+          await supabase.from('page_views').insert({
+            path,
+            page_type,
+            server_id: srvId,
+            visitor_hash,
+          }),
+          'recordPageView:insert'
+        );
+        return { found: true, recorded: true, detail_views: nextDetailViews };
       }
 
       assertOk(
@@ -2159,7 +2193,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
         }),
         'recordPageView:insert'
       );
-      return true;
+      return { found: true, recorded: true };
     },
 
     async recordAdEvent({

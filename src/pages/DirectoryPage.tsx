@@ -85,7 +85,9 @@ export function DirectoryPage({
         page: String(page),
         limit: '9',
       });
-      const res = await apiRequest<DirectoryResponse>(`/api/servers?${qs.toString()}`);
+      const res = await apiRequest<DirectoryResponse>(`/api/servers?${qs.toString()}`, {
+        cache: 'no-store',
+      });
       setServers(res.servers);
       setPagination(res.pagination);
     } catch (err) {

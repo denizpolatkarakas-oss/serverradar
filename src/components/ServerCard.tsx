@@ -3,6 +3,7 @@ import {
   Calendar,
   Crown,
   ExternalLink,
+  Eye,
   MessageSquare,
   Sparkles,
   ThumbsUp,
@@ -12,6 +13,10 @@ import { formatDateTr, getStatusLabel, safeExternalUrl } from '../lib/api.ts';
 import type { ServerItem, ServerPackageTier } from '../types/index.ts';
 import { ResilientImage } from './ResilientImage.tsx';
 import { ServerEmblem } from './ServerEmblem.tsx';
+
+function formatCount(value: number | undefined | null): string {
+  return new Intl.NumberFormat('tr-TR').format(Math.max(0, Math.round(Number(value) || 0)));
+}
 
 interface ServerCardProps {
   server: ServerItem;
@@ -112,32 +117,43 @@ export function ServerCard({
 
           {/* Center Server Details */}
           <div className="flex-1 min-w-0 p-4 sm:p-5 flex flex-col justify-between gap-3">
-            <div className="flex items-start gap-3.5 min-w-0">
-              <ServerEmblem variant={server.logo_variant} size="md" />
-              <div className="min-w-0 flex-1">
-                <button
-                  type="button"
-                  onClick={() => navigate(`/sunucular/${server.slug}`)}
-                  className="text-left w-full cursor-pointer"
-                >
-                  <h3
-                    className={`font-display text-lg sm:text-xl font-bold truncate transition-colors ${
-                      isPremium
-                        ? 'text-[#F8F3E3] group-hover:text-[#F4E3A1]'
-                        : 'text-[#F5F2EB] group-hover:text-[#E8C966]'
-                    }`}
+            <div className="flex items-start justify-between gap-2.5 min-w-0">
+              <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                <ServerEmblem variant={server.logo_variant} size="md" />
+                <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/sunucular/${server.slug}`)}
+                    className="text-left w-full cursor-pointer"
                   >
-                    {server.name}
-                  </h3>
-                </button>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#B5AFA5]">
-                  <span className="font-medium text-[#E2DDD3]">{server.server_type}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{server.level_range}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className={statusColor}>{getStatusLabel(server.status)}</span>
+                    <h3
+                      className={`font-display text-lg sm:text-xl font-bold truncate transition-colors ${
+                        isPremium
+                          ? 'text-[#F8F3E3] group-hover:text-[#F4E3A1]'
+                          : 'text-[#F5F2EB] group-hover:text-[#E8C966]'
+                      }`}
+                    >
+                      {server.name}
+                    </h3>
+                  </button>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#B5AFA5]">
+                    <span className="font-medium text-[#E2DDD3]">{server.server_type}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">{server.level_range}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className={statusColor}>{getStatusLabel(server.status)}</span>
+                  </div>
                 </div>
               </div>
+
+              <span
+                title="Gösterim sayısı"
+                aria-label={`${formatCount(server.detail_views)} gösterim`}
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.03] border border-white/[0.06] text-[11px] font-mono-tabular text-[#9A958C] shrink-0"
+              >
+                <Eye className="w-3.5 h-3.5 text-[#9A958C]/85 shrink-0" />
+                <span>{formatCount(server.detail_views)}</span>
+              </span>
             </div>
 
             <p className="text-sm text-[#A8A298] leading-relaxed line-clamp-2">
@@ -165,7 +181,7 @@ export function ServerCard({
               <div className="flex items-center gap-3 shrink-0">
                 <span className="inline-flex items-center gap-1.5 tabular-nums text-[#C9C3B8]">
                   <ThumbsUp className="w-3.5 h-3.5 text-[#D4AF37]/80 shrink-0" />
-                  <span>{server.votes ?? 0} Oy</span>
+                  <span>{formatCount(server.votes)} Oy</span>
                 </span>
                 {server.is_demo && (
                   <span className="text-[11px] text-[#7D786F]">Örnek Vitrin</span>
@@ -302,14 +318,31 @@ export function ServerCard({
           {server.short_description}
         </p>
 
-        <div className="mt-auto pt-3 border-t border-white/[0.06] flex items-center justify-between gap-2 text-xs text-[#9A958C]">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Calendar className="w-3.5 h-3.5 text-[#D4AF37]/80 shrink-0" />
-            <span className="truncate tabular-nums">{formatDateTr(server.opening_date)}</span>
+        <div className="mt-auto pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs text-[#9A958C]">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <Calendar className="w-3.5 h-3.5 text-[#D4AF37]/80 shrink-0" />
+              <span className="truncate tabular-nums">{formatDateTr(server.opening_date)}</span>
+            </span>
+            {server.is_demo && (
+              <span className="text-[11px] text-[#7D786F] shrink-0">Örnek Vitrin</span>
+            )}
           </div>
-          {server.is_demo && (
-            <span className="text-[11px] text-[#7D786F] shrink-0">Örnek Vitrin</span>
-          )}
+
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="inline-flex items-center gap-1.5 tabular-nums text-[#C9C3B8]">
+              <ThumbsUp className="w-3.5 h-3.5 text-[#D4AF37]/80 shrink-0" />
+              <span>{formatCount(server.votes)} Oy</span>
+            </span>
+            <span
+              title="Gösterim sayısı"
+              aria-label={`${formatCount(server.detail_views)} gösterim`}
+              className="inline-flex items-center gap-1.5 font-mono-tabular text-[#9A958C]"
+            >
+              <Eye className="w-3.5 h-3.5 text-[#9A958C]/85 shrink-0" />
+              <span>{formatCount(server.detail_views)}</span>
+            </span>
+          </div>
         </div>
 
         {/* Actions */}

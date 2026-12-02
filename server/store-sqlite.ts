@@ -1571,14 +1571,47 @@ export function createSqliteStore(): DataStore {
     async recordPageView({ path, page_type, server_id, visitor_hash }) {
       const srvId = server_id != null ? Number(server_id) : null;
       if (srvId !== null) {
-        const exists = db.prepare('SELECT id FROM servers WHERE id = ?').get(srvId);
-        if (!exists) return false;
+        const existing = db
+          .prepare('SELECT id, detail_views FROM servers WHERE id = ?')
+          .get(srvId) as { id: number; detail_views: number } | undefined;
+        if (!existing) return { found: false, recorded: false };
+
+        const recentView = db
+          .prepare(
+            `SELECT id FROM page_views
+             WHERE server_id = ?
+               AND visitor_hash = ?
+               AND datetime(created_at) > datetime('now', '-60 minutes')
+             LIMIT 1`
+          )
+          .get(srvId, visitor_hash) as { id: number } | undefined;
+
+        if (recentView) {
+          return {
+            found: true,
+            recorded: false,
+            deduped: true,
+            detail_views: Number(existing.detail_views || 0),
+          };
+        }
+
         db.prepare('UPDATE servers SET detail_views = detail_views + 1 WHERE id = ?').run(srvId);
+        db.prepare(
+          'INSERT INTO page_views (path, page_type, server_id, visitor_hash) VALUES (?, ?, ?, ?)'
+        ).run(path, page_type, srvId, visitor_hash);
+        const updated = db
+          .prepare('SELECT detail_views FROM servers WHERE id = ?')
+          .get(srvId) as { detail_views: number } | undefined;
+        return {
+          found: true,
+          recorded: true,
+          detail_views: Number(updated?.detail_views ?? Number(existing.detail_views || 0) + 1),
+        };
       }
       db.prepare(
         'INSERT INTO page_views (path, page_type, server_id, visitor_hash) VALUES (?, ?, ?, ?)'
       ).run(path, page_type, srvId, visitor_hash);
-      return true;
+      return { found: true, recorded: true };
     },
 
     async recordAdEvent({
