@@ -3977,21 +3977,33 @@ export function createSqliteStore(): DataStore {
               duration_type: 'weekly',
               duration_days: FIXED_AD_DURATION_DAYS,
               unit_price_tl: unitPrice,
-              ad_title: (ac?.ad_title ?? reqProd.ad_title ?? input.ad_title).trim(),
+              ad_title: (
+                ac?.ad_title?.trim() ||
+                reqProd.ad_title.trim() ||
+                input.ad_title.trim()
+              ),
               ad_description: (
                 ac?.ad_description ??
                 reqProd.ad_description ??
                 input.ad_description ??
                 ''
               ).trim(),
-              image_url: (ac?.image_url ?? reqProd.image_url ?? input.image_url).trim(),
+              image_url: (
+                ac?.image_url?.trim() ||
+                reqProd.image_url.trim() ||
+                input.image_url.trim()
+              ),
               image_asset_id:
-                ac?.image_asset_id !== undefined
+                (ac?.image_asset_id !== undefined
                   ? ac.image_asset_id
                   : reqProd.image_asset_id !== undefined
                     ? reqProd.image_asset_id
-                    : input.image_asset_id,
-              target_url: (ac?.target_url ?? reqProd.target_url ?? input.target_url).trim(),
+                    : input.image_asset_id) ?? null,
+              target_url: (
+                ac?.target_url?.trim() ||
+                reqProd.target_url.trim() ||
+                input.target_url.trim()
+              ),
             });
           });
         }
@@ -4004,7 +4016,12 @@ export function createSqliteStore(): DataStore {
         const singleProduct =
           selectedCatalogProducts.length === 1 ? selectedCatalogProducts[0] : null;
         const productKey = singleProduct ? singleProduct.product_key : 'multi_space';
-        const productId = singleProduct ? singleProduct.id : null;
+        const realProductRow = singleProduct
+          ? (db
+              .prepare('SELECT id FROM ad_products WHERE product_key = ? LIMIT 1')
+              .get(singleProduct.product_key) as { id?: number } | undefined)
+          : undefined;
+        const productId = realProductRow?.id != null ? Number(realProductRow.id) : null;
         const productNameSnapshot = selectedCatalogProducts.map((p) => p.name).join(' + ');
 
         const insOrder = db
@@ -4025,18 +4042,18 @@ export function createSqliteStore(): DataStore {
             productKey,
             productNameSnapshot,
             JSON.stringify(allocatedSlots),
-            input.server_name,
-            input.contact_name,
-            input.contact_info,
-            input.ad_title,
-            input.ad_description,
-            input.image_url,
-            input.image_asset_id,
-            input.target_url,
+            input.server_name.trim(),
+            input.contact_name.trim(),
+            input.contact_info.trim(),
+            input.ad_title.trim(),
+            (input.ad_description || '').trim(),
+            input.image_url.trim(),
+            input.image_asset_id ?? null,
+            input.target_url.trim(),
             Number(totalPriceTl.toFixed(2)),
             FIXED_AD_DURATION_DAYS,
             input.payment_method,
-            input.sender_name,
+            input.sender_name.trim(),
             reservationExpiresAt,
             nowIso,
             nowIso
@@ -4069,7 +4086,7 @@ export function createSqliteStore(): DataStore {
             item.ad_title,
             item.ad_description,
             item.image_url,
-            item.image_asset_id,
+            item.image_asset_id ?? null,
             item.target_url,
             nowIso,
             nowIso
@@ -4087,6 +4104,7 @@ export function createSqliteStore(): DataStore {
           order: formatUserAdOrderSqlite(createdRow, itemsMap.get(orderId) || []),
         };
       } catch (err) {
+        console.error('createUserAdOrder SQLite hatası:', err);
         try {
           db.exec('ROLLBACK;');
         } catch {

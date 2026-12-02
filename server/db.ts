@@ -12,6 +12,7 @@ export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
 
 export function initializeDatabase(): void {
   db.exec(`
@@ -1389,10 +1390,155 @@ function migrateSqliteAdProductsV5(): void {
     }
   }
 
+  // Always verify ad_orders does not retain legacy V3 constraints (product_id NOT NULL / 3-key product_key CHECK / duration_days = 7)
+  const ordersSchemaRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ad_orders'")
+    .get() as { sql?: string } | undefined;
+  const ordersSql = String(ordersSchemaRow?.sql || '');
+  const ordersNeedsRebuild =
+    ordersSql.includes("'slider_ad')") ||
+    /product_id\s+INTEGER\s+NOT\s+NULL/i.test(ordersSql) ||
+    /duration_days\s+INTEGER[^,)]*CHECK\s*\(\s*duration_days\s*=\s*7\s*\)/i.test(ordersSql);
+
+  if (ordersNeedsRebuild) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN;');
+    try {
+      db.exec(`
+        CREATE TABLE ad_orders_v5_tmp (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          order_code TEXT NOT NULL UNIQUE,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          product_id INTEGER REFERENCES ad_products(id) ON DELETE SET NULL,
+          product_key TEXT NOT NULL DEFAULT 'multi_space',
+          product_name_snapshot TEXT NOT NULL,
+          allocated_slots TEXT NOT NULL DEFAULT '[]',
+          server_name TEXT NOT NULL,
+          contact_name TEXT NOT NULL,
+          contact_info TEXT NOT NULL,
+          ad_title TEXT NOT NULL,
+          ad_description TEXT NOT NULL DEFAULT '',
+          image_url TEXT NOT NULL,
+          image_asset_id INTEGER REFERENCES ad_media_assets(id) ON DELETE SET NULL,
+          target_url TEXT NOT NULL,
+          price_tl REAL NOT NULL CHECK (price_tl >= 0),
+          duration_days INTEGER NOT NULL DEFAULT 7 CHECK (duration_days >= 1),
+          payment_method TEXT NOT NULL DEFAULT 'bank_transfer' CHECK (payment_method IN ('bank_transfer', 'eft')),
+          sender_name TEXT NOT NULL DEFAULT '',
+          payment_status TEXT NOT NULL DEFAULT 'pending' CHECK (payment_status IN ('pending', 'paid', 'failed', 'rejected', 'cancelled')),
+          order_status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (order_status IN ('pending_payment', 'awaiting_approval', 'active', 'paused', 'rejected', 'cancelled', 'expired')),
+          reservation_expires_at TEXT,
+          starts_at TEXT,
+          ends_at TEXT,
+          admin_note TEXT,
+          rejection_reason TEXT,
+          payment_verified_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          payment_verified_at TEXT,
+          approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          approved_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO ad_orders_v5_tmp (
+          id, order_code, user_id, product_id, product_key, product_name_snapshot,
+          allocated_slots, server_name, contact_name, contact_info, ad_title,
+          ad_description, image_url, image_asset_id, target_url, price_tl,
+          duration_days, payment_method, sender_name, payment_status, order_status,
+          reservation_expires_at, starts_at, ends_at, admin_note, rejection_reason,
+          payment_verified_by, payment_verified_at, approved_by, approved_at,
+          created_at, updated_at
+        )
+        SELECT
+          id, order_code, user_id, product_id, product_key, product_name_snapshot,
+          allocated_slots, server_name, contact_name, contact_info, ad_title,
+          ad_description, image_url, image_asset_id, target_url, price_tl,
+          duration_days, payment_method, sender_name, payment_status, order_status,
+          reservation_expires_at, starts_at, ends_at, admin_note, rejection_reason,
+          payment_verified_by, payment_verified_at, approved_by, approved_at,
+          created_at, updated_at
+        FROM ad_orders;
+
+        DROP TABLE ad_orders;
+        ALTER TABLE ad_orders_v5_tmp RENAME TO ad_orders;
+
+        CREATE INDEX IF NOT EXISTS idx_ad_orders_user ON ad_orders(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ad_orders_status ON ad_orders(order_status, payment_status, created_at DESC);
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  // Always verify ad_order_items allows all 7 physical area keys including in_list and above_footer
+  const orderItemsSchemaRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ad_order_items'")
+    .get() as { sql?: string } | undefined;
+  const orderItemsSql = String(orderItemsSchemaRow?.sql || '');
+  if (orderItemsSql && (!orderItemsSql.includes("'in_list'") || !orderItemsSql.includes("'above_footer'"))) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN;');
+    try {
+      db.exec(`
+        CREATE TABLE ad_order_items_v5_tmp (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          order_id INTEGER NOT NULL REFERENCES ad_orders(id) ON DELETE CASCADE,
+          area_key TEXT NOT NULL CHECK (area_key IN ('top_banner','right_sidebar','left_sidebar','entry_popup','center_area','in_list','above_footer')),
+          slot_key TEXT NOT NULL,
+          area_name_snapshot TEXT NOT NULL,
+          duration_type TEXT NOT NULL DEFAULT 'weekly' CHECK (duration_type IN ('daily','weekly','monthly')),
+          duration_days INTEGER NOT NULL DEFAULT 7 CHECK (duration_days >= 1),
+          unit_price_tl REAL NOT NULL DEFAULT 0 CHECK (unit_price_tl >= 0),
+          ad_title TEXT NOT NULL DEFAULT '',
+          ad_description TEXT NOT NULL DEFAULT '',
+          image_url TEXT NOT NULL DEFAULT '',
+          image_asset_id INTEGER REFERENCES ad_media_assets(id) ON DELETE SET NULL,
+          target_url TEXT NOT NULL DEFAULT '',
+          approval_status TEXT NOT NULL DEFAULT 'pending' CHECK (approval_status IN ('pending','approved','rejected','unpublished')),
+          item_status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (item_status IN ('pending_payment','awaiting_approval','active','paused','rejected','cancelled','expired')),
+          starts_at TEXT,
+          ends_at TEXT,
+          impressions_served INTEGER NOT NULL DEFAULT 0,
+          last_served_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO ad_order_items_v5_tmp (
+          id, order_id, area_key, slot_key, area_name_snapshot, duration_type, duration_days,
+          unit_price_tl, ad_title, ad_description, image_url, image_asset_id, target_url,
+          approval_status, item_status, starts_at, ends_at, impressions_served, last_served_at,
+          created_at, updated_at
+        )
+        SELECT
+          id, order_id, area_key, slot_key, area_name_snapshot, duration_type, duration_days,
+          unit_price_tl, ad_title, ad_description, image_url, image_asset_id, target_url,
+          approval_status, item_status, starts_at, ends_at, impressions_served, last_served_at,
+          created_at, updated_at
+        FROM ad_order_items;
+
+        DROP TABLE ad_order_items;
+        ALTER TABLE ad_order_items_v5_tmp RENAME TO ad_order_items;
+
+        CREATE INDEX IF NOT EXISTS idx_ad_order_items_order ON ad_order_items(order_id);
+        CREATE INDEX IF NOT EXISTS idx_ad_order_items_area_status ON ad_order_items(area_key, approval_status, item_status, starts_at, ends_at);
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
   const applied = db
     .prepare("SELECT 1 FROM schema_migrations WHERE key = 'ad_products_5model_v5'")
     .get();
-  if (applied) return;
 
   const getSpaceRow = (slotKey: string) =>
     db
@@ -1498,10 +1644,19 @@ function migrateSqliteAdProductsV5(): void {
     },
   ];
 
+  const insertMissingProduct = db.prepare(`
+    INSERT OR IGNORE INTO ad_products (
+      product_key, name, description, price_tl, duration_days,
+      area_keys, slot_keys, dimensions_text, supported_ratios,
+      is_active, is_for_sale, max_concurrent_ads, sort_order
+    ) VALUES (?, ?, ?, ?, 7, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
   db.exec('BEGIN;');
   try {
     for (const p of canonicalProducts) {
-      upsertProduct.run(
+      const stmt = applied ? insertMissingProduct : upsertProduct;
+      stmt.run(
         p.key,
         p.name,
         p.desc,
@@ -1516,7 +1671,9 @@ function migrateSqliteAdProductsV5(): void {
         p.order
       );
     }
-    db.prepare("INSERT INTO schema_migrations (key) VALUES ('ad_products_5model_v5')").run();
+    if (!applied) {
+      db.prepare("INSERT INTO schema_migrations (key) VALUES ('ad_products_5model_v5')").run();
+    }
     db.exec('COMMIT;');
   } catch (err) {
     db.exec('ROLLBACK;');

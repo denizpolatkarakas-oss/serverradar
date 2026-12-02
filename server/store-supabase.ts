@@ -1261,6 +1261,85 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     }
   }
 
+  async function ensureCanonicalAdProductSupabase(
+    productKey: SellableAdProductKey
+  ): Promise<number | null> {
+    const supabase = client();
+    const existingRes = await supabase
+      .from('ad_products')
+      .select('id')
+      .eq('product_key', productKey)
+      .maybeSingle();
+    if (!existingRes.error && existingRes.data && (existingRes.data as Record<string, unknown>).id != null) {
+      return Number((existingRes.data as Record<string, unknown>).id);
+    }
+
+    const def = SELLABLE_PRODUCT_DEFINITIONS[productKey];
+    if (!def) return null;
+
+    const fullUpsert = await supabase
+      .from('ad_products')
+      .upsert(
+        {
+          product_key: def.productKey,
+          name: def.defaultName,
+          description: def.defaultDescription,
+          price_tl: def.defaultPriceTl,
+          duration_days: FIXED_AD_DURATION_DAYS,
+          area_keys: def.areaKeys,
+          slot_keys: def.slotKeys,
+          dimensions_text: def.dimensionsText,
+          supported_ratios: def.supportedRatios,
+          is_active: true,
+          is_for_sale: true,
+          max_concurrent_ads: productKey === 'slider_ad' ? 5 : productKey === 'popup_ad' ? 2 : 3,
+          sort_order: def.sortOrder,
+        },
+        { onConflict: 'product_key' }
+      )
+      .select('id')
+      .maybeSingle();
+
+    if (!fullUpsert.error && fullUpsert.data && (fullUpsert.data as Record<string, unknown>).id != null) {
+      return Number((fullUpsert.data as Record<string, unknown>).id);
+    }
+
+    if (fullUpsert.error && isSchemaNotMigratedError(fullUpsert.error)) {
+      // Fallback for V3 ad_products schema without V5 columns (area_keys, dimensions_text, etc.)
+      const minimalUpsert = await supabase
+        .from('ad_products')
+        .upsert(
+          {
+            product_key: def.productKey,
+            name: def.defaultName,
+            description: def.defaultDescription,
+            price_tl: def.defaultPriceTl,
+            duration_days: FIXED_AD_DURATION_DAYS,
+            slot_keys: def.slotKeys,
+            is_active: true,
+            sort_order: def.sortOrder,
+          },
+          { onConflict: 'product_key' }
+        )
+        .select('id')
+        .maybeSingle();
+      if (!minimalUpsert.error && minimalUpsert.data && (minimalUpsert.data as Record<string, unknown>).id != null) {
+        return Number((minimalUpsert.data as Record<string, unknown>).id);
+      }
+    }
+
+    const retryFetch = await supabase
+      .from('ad_products')
+      .select('id')
+      .eq('product_key', productKey)
+      .maybeSingle();
+    if (!retryFetch.error && retryFetch.data && (retryFetch.data as Record<string, unknown>).id != null) {
+      return Number((retryFetch.data as Record<string, unknown>).id);
+    }
+
+    return null;
+  }
+
   async function buildAdProductsSupabase(): Promise<AdminAdProductRecord[]> {
     const supabase = client();
     const [spaces, prodRes] = await Promise.all([
@@ -5140,12 +5219,19 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
     async updateAdminAdProduct(keyOrId, input: AdminAdProductUpdateInput) {
       const supabase = client();
       const idNum = toPositiveInt(keyOrId);
-      const getRes = idNum
+      let getRes = idNum
         ? await supabase.from('ad_products').select('*').eq('id', idNum).maybeSingle()
         : await supabase.from('ad_products').select('*').eq('product_key', String(keyOrId)).maybeSingle();
       if (getRes.error) {
         if (isSchemaNotMigratedError(getRes.error)) return null;
         throw new Error(formatPgError(getRes.error, 'updateAdminAdProduct:get', getRes.status));
+      }
+      if (!getRes.data && !idNum) {
+        const resolvedKey = resolveSellableProductKeyFromAny(String(keyOrId));
+        if (resolvedKey) {
+          await ensureCanonicalAdProductSupabase(resolvedKey);
+          getRes = await supabase.from('ad_products').select('*').eq('product_key', resolvedKey).maybeSingle();
+        }
       }
       const existing = getRes.data as Record<string, unknown> | null;
       if (!existing) return null;
@@ -5564,31 +5650,43 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
               ? Math.round((prodPrice - baseUnit * (areaCount - 1)) * 100) / 100
               : baseUnit;
 
-          resolvedItems.push({
-            area_key: ak,
-            slot_key: areaDef.canonicalSlot,
-            area_name: areaDetail?.name || areaDef.defaultName,
-            duration_type: 'weekly',
-            duration_days: FIXED_AD_DURATION_DAYS,
-            unit_price_tl: unitPrice,
-            ad_title: (ac?.ad_title ?? reqProd.ad_title ?? input.ad_title).trim(),
-            ad_description: (
-              ac?.ad_description ??
-              reqProd.ad_description ??
-              input.ad_description ??
-              ''
-            ).trim(),
-            image_url: (ac?.image_url ?? reqProd.image_url ?? input.image_url).trim(),
-            image_asset_id:
-              ac?.image_asset_id !== undefined
-                ? ac.image_asset_id
-                : reqProd.image_asset_id !== undefined
-                  ? reqProd.image_asset_id
-                  : input.image_asset_id,
-            target_url: (ac?.target_url ?? reqProd.target_url ?? input.target_url).trim(),
+            resolvedItems.push({
+              area_key: ak,
+              slot_key: areaDef.canonicalSlot,
+              area_name: areaDetail?.name || areaDef.defaultName,
+              duration_type: 'weekly',
+              duration_days: FIXED_AD_DURATION_DAYS,
+              unit_price_tl: unitPrice,
+              ad_title: (
+                ac?.ad_title?.trim() ||
+                reqProd.ad_title.trim() ||
+                input.ad_title.trim()
+              ),
+              ad_description: (
+                ac?.ad_description ??
+                reqProd.ad_description ??
+                input.ad_description ??
+                ''
+              ).trim(),
+              image_url: (
+                ac?.image_url?.trim() ||
+                reqProd.image_url.trim() ||
+                input.image_url.trim()
+              ),
+              image_asset_id:
+                (ac?.image_asset_id !== undefined
+                  ? ac.image_asset_id
+                  : reqProd.image_asset_id !== undefined
+                    ? reqProd.image_asset_id
+                    : input.image_asset_id) ?? null,
+              target_url: (
+                ac?.target_url?.trim() ||
+                reqProd.target_url.trim() ||
+                input.target_url.trim()
+              ),
+            });
           });
-        });
-      }
+        }
 
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -5598,42 +5696,75 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
       const singleProduct =
         selectedCatalogProducts.length === 1 ? selectedCatalogProducts[0] : null;
       const productKey = singleProduct ? singleProduct.product_key : 'multi_space';
-      const productId = singleProduct ? singleProduct.id : null;
+      const productId = singleProduct
+        ? await ensureCanonicalAdProductSupabase(singleProduct.product_key as SellableAdProductKey)
+        : null;
       const productNameSnapshot = selectedCatalogProducts.map((p) => p.name).join(' + ');
 
-      const insertedOrder = assertSingle(
-        await supabase
-          .from('ad_orders')
-          .insert({
-            order_code: orderCode,
-            user_id: cleanUid,
-            product_id: productId,
-            product_key: productKey,
-            product_name_snapshot: productNameSnapshot,
-            allocated_slots: allocatedSlots,
-            server_name: input.server_name,
-            contact_name: input.contact_name,
-            contact_info: input.contact_info,
-            ad_title: input.ad_title,
-            ad_description: input.ad_description,
-            image_url: input.image_url,
-            image_asset_id: input.image_asset_id,
-            target_url: input.target_url,
-            price_tl: Number(totalPriceTl.toFixed(2)),
-            duration_days: FIXED_AD_DURATION_DAYS,
-            payment_method: input.payment_method,
-            sender_name: input.sender_name,
-            payment_status: 'pending',
-            order_status: 'pending_payment',
-            reservation_expires_at: reservationExpiresAt,
-            created_at: nowIso,
-            updated_at: nowIso,
-          })
-          .select('*')
-          .single(),
-        'createUserAdOrder:insertOrder'
-      );
+      const orderPayload = {
+        order_code: orderCode,
+        user_id: cleanUid,
+        product_id: productId,
+        product_key: productKey,
+        product_name_snapshot: productNameSnapshot,
+        allocated_slots: allocatedSlots,
+        server_name: input.server_name.trim(),
+        contact_name: input.contact_name.trim(),
+        contact_info: input.contact_info.trim(),
+        ad_title: input.ad_title.trim(),
+        ad_description: (input.ad_description || '').trim(),
+        image_url: input.image_url.trim(),
+        image_asset_id: input.image_asset_id ?? null,
+        target_url: input.target_url.trim(),
+        price_tl: Number(totalPriceTl.toFixed(2)),
+        duration_days: FIXED_AD_DURATION_DAYS,
+        payment_method: input.payment_method,
+        sender_name: input.sender_name.trim(),
+        payment_status: 'pending',
+        order_status: 'pending_payment',
+        reservation_expires_at: reservationExpiresAt,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
 
+      let orderInsertRes = await supabase
+        .from('ad_orders')
+        .insert(orderPayload)
+        .select('*')
+        .single();
+
+      // If product_id foreign key failed (e.g., stale or deleted product row), retry with nullable product_id = null
+      if (orderInsertRes.error && orderInsertRes.error.code === '23503' && productId !== null) {
+        const msg = String(orderInsertRes.error.message || '').toLowerCase();
+        if (msg.includes('product_id')) {
+          orderInsertRes = await supabase
+            .from('ad_orders')
+            .insert({ ...orderPayload, product_id: null })
+            .select('*')
+            .single();
+        }
+      }
+
+      if (orderInsertRes.error) {
+        console.error(
+          'createUserAdOrder insertOrder hatası:',
+          formatPgError(orderInsertRes.error, 'createUserAdOrder:insertOrder', orderInsertRes.status)
+        );
+        const pgCode = String(orderInsertRes.error.code || '');
+        if (pgCode === '23502' || pgCode === '23514' || isSchemaNotMigratedError(orderInsertRes.error)) {
+          return {
+            ok: false,
+            code: 'INVALID',
+            error:
+              'Veritabanı reklam sipariş tablosu güncel değil (V5 migration uygulanmamış). Lütfen supabase/migration_ad_model_v5.sql dosyasını çalıştırın.',
+          };
+        }
+        throw new Error(
+          formatPgError(orderInsertRes.error, 'createUserAdOrder:insertOrder', orderInsertRes.status)
+        );
+      }
+
+      const insertedOrder = assertSingle(orderInsertRes, 'createUserAdOrder:insertOrder');
       const orderId = Number(insertedOrder.id);
 
       const itemsInsertRes = await supabase.from('ad_order_items').insert(
@@ -5648,7 +5779,7 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           ad_title: item.ad_title,
           ad_description: item.ad_description,
           image_url: item.image_url,
-          image_asset_id: item.image_asset_id,
+          image_asset_id: item.image_asset_id ?? null,
           target_url: item.target_url,
           approval_status: 'pending',
           item_status: 'pending_payment',
@@ -5656,13 +5787,29 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           updated_at: nowIso,
         }))
       );
-      if (itemsInsertRes.error && !isSchemaNotMigratedError(itemsInsertRes.error)) {
-        await supabase.from('ad_orders').delete().eq('id', orderId);
-        throw new Error(formatPgError(itemsInsertRes.error, 'createUserAdOrder:items', itemsInsertRes.status));
+      if (itemsInsertRes.error) {
+        console.error(
+          'createUserAdOrder items hatası:',
+          formatPgError(itemsInsertRes.error, 'createUserAdOrder:items', itemsInsertRes.status)
+        );
+        if (!isSchemaNotMigratedError(itemsInsertRes.error)) {
+          await supabase.from('ad_orders').delete().eq('id', orderId);
+          if (String(itemsInsertRes.error.code || '') === '23514') {
+            return {
+              ok: false,
+              code: 'INVALID',
+              error:
+                'Veritabanı reklam kalemi kısıtlaması güncel değil. Lütfen supabase/migration_ad_model_v5.sql dosyasını çalıştırın.',
+            };
+          }
+          throw new Error(
+            formatPgError(itemsInsertRes.error, 'createUserAdOrder:items', itemsInsertRes.status)
+          );
+        }
       }
 
       for (const item of resolvedItems) {
-        await supabase.from('ad_slot_reservations').insert({
+        const resvInsert = await supabase.from('ad_slot_reservations').insert({
           order_id: orderId,
           slot_key: item.slot_key,
           status: 'reserved',
@@ -5670,6 +5817,12 @@ export function createSupabaseStore(getEnv?: () => SupabaseRuntimeEnv): DataStor
           created_at: nowIso,
           updated_at: nowIso,
         });
+        if (resvInsert.error && !isPgUniqueViolation(resvInsert.error)) {
+          console.error(
+            'createUserAdOrder reservation hatası:',
+            formatPgError(resvInsert.error, 'createUserAdOrder:reservation', resvInsert.status)
+          );
+        }
       }
 
       const itemsMap = await fetchOrderItemsWithStatsSupabase([orderId]);
