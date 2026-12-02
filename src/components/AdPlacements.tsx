@@ -150,23 +150,41 @@ function resolvePlacementList(
   return out;
 }
 
-function useRotatingIndex(count: number, intervalMs = 6000) {
-  const [index, setIndex] = useState(0);
+function useClientDeviceType(): 'desktop' | 'mobile' {
+  const [deviceType, setDeviceType] = useState<'desktop' | 'mobile'>(() => getClientDeviceType());
+
+  useEffect(() => {
+    const update = () => {
+      setDeviceType(window.innerWidth < 768 ? 'mobile' : 'desktop');
+    };
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  return deviceType;
+}
+
+function useRotatingIndex(count: number, intervalMs = 6000, initialIndex = 0) {
+  const [step, setStep] = useState(0);
   const [manualTick, setManualTick] = useState(0);
 
-  const safeIndex = count > 0 ? index % count : 0;
+  const safeIndex =
+    count > 0 ? (((initialIndex + step) % count) + count) % count : 0;
 
   useEffect(() => {
     if (count <= 1) return;
     const timer = setTimeout(() => {
-      setIndex((prev) => (prev + 1) % count);
+      setStep((prev) => prev + 1);
     }, intervalMs);
     return () => clearTimeout(timer);
   }, [count, safeIndex, manualTick, intervalMs]);
 
   const goTo = (next: number) => {
     if (count <= 0) return;
-    setIndex(((next % count) + count) % count);
+    const normalizedNext = ((next % count) + count) % count;
+    const normalizedBase = ((initialIndex % count) + count) % count;
+    setStep((normalizedNext - normalizedBase + count) % count);
     setManualTick((t) => t + 1);
   };
 
@@ -1019,64 +1037,77 @@ export function HomeAdSlider({
   );
 }
 
-export function InListAd({ ads = [] }: { ads?: AdPlacement[] }) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+export function InListAd({
+  ads = [],
+  initialIndex = 0,
+  className = '',
+}: {
+  ads?: AdPlacement[];
+  initialIndex?: number;
+  className?: string;
+}) {
+  const containerRef = useRef<HTMLElement | null>(null);
   const resolvedList = useMemo(() => resolvePlacementList(ads), [ads]);
-  const { activeIndex, prev, next } = useRotatingIndex(resolvedList.length, 6500);
+  const { activeIndex, prev, next } = useRotatingIndex(resolvedList.length, 6500, initialIndex);
   const resolved = resolvedList[activeIndex] ?? null;
-  const deviceType = getClientDeviceType();
-  const slotConfig = AD_SLOT_CONFIGS.in_list;
+  const deviceType = useClientDeviceType();
 
   usePlacementViewportImpression(containerRef, resolved, deviceType);
 
   if (!resolved) return null;
 
   return (
-    <div ref={containerRef} className="my-4">
-      <div className="rounded-xl border border-[#D4AF37]/40 bg-gradient-to-r from-[#13151E] via-[#101218] to-[#13151E] hover:border-[#D4AF37]/80 transition-all shadow-lg overflow-hidden">
+    <aside
+      ref={containerRef}
+      aria-label="Liste İçi Sponsorlu Reklam"
+      data-ad-placement="in_list"
+      className={className}
+    >
+      <div className="rounded-xl border border-[#D4AF37]/45 bg-gradient-to-b from-[#17140D] via-[#101218] to-[#0E1016] hover:border-[#D4AF37]/85 transition-all shadow-[0_6px_26px_rgba(212,175,55,0.08)] overflow-hidden">
+        <div className="h-[2px] w-full bg-gradient-to-r from-[#9C7A1F]/70 via-[#F4E3A1] to-[#9C7A1F]/70" />
         <PlacementLinkWrapper
           resolved={resolved}
           deviceType={deviceType}
-          className="group flex flex-col md:flex-row items-stretch"
+          className="group block"
         >
-          <div className="relative md:w-[320px] lg:w-[380px] shrink-0 bg-[#0B0D13] overflow-hidden">
+          <div className="relative w-full h-[112px] sm:h-[140px] md:h-[156px] lg:h-[176px] bg-[#0B0D13] overflow-hidden">
             {resolved.imageUrl ? (
               <ResilientImage
                 src={resolved.imageUrl}
                 alt={resolved.title}
                 fallbackTitle={resolved.title}
-                className={`w-full ${
-                  deviceType === 'mobile' ? slotConfig.mobileFrameClass : 'h-40 md:h-full'
-                } object-cover object-center group-hover:scale-[1.02] transition-transform duration-300`}
+                className="w-full h-full block object-cover object-center group-hover:scale-[1.015] transition-transform duration-300"
               />
             ) : (
-              <div className="w-full h-36 md:h-full flex items-center justify-center p-4">
-                <span className="font-display text-base font-bold text-[#E8C966]">
+              <div className="w-full h-full flex items-center justify-center px-6 text-center">
+                <span className="font-display text-base sm:text-lg font-bold text-[#E8C966]">
                   {resolved.title}
                 </span>
               </div>
             )}
-            <span className="pointer-events-none absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[10px] font-semibold text-[#E8C966]">
+            <span className="pointer-events-none absolute top-2.5 left-3 px-2.5 py-0.5 rounded bg-[#08090D]/90 border border-[#D4AF37]/50 text-[10px] font-semibold tracking-wide text-[#E8C966] shadow">
               Sponsorlu · Liste İçi
             </span>
           </div>
 
-          <div className="flex-1 min-w-0 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-t md:border-t-0 md:border-l border-white/[0.06]">
-            <div className="min-w-0 space-y-1.5">
-              <div className="text-[11px] font-medium text-[#E8C966] uppercase tracking-wider">
-                Önerilen Sunucu Tanıtımı
+          <div className="px-3.5 sm:px-5 py-2.5 sm:py-3 bg-[#101218]/95 border-t border-[#D4AF37]/15 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="text-[10px] font-semibold text-[#E8C966] uppercase tracking-wider">
+                Sponsorlu Sunucu Tanıtımı
               </div>
-              <h3 className="font-display text-base sm:text-lg font-bold text-[#F5F2EB] group-hover:text-[#E8C966] transition-colors truncate">
-                {resolved.title}
-              </h3>
-              {resolved.subtitle && (
-                <p className="text-xs sm:text-sm text-[#A8A298] line-clamp-2">
-                  {resolved.subtitle}
-                </p>
-              )}
+              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 min-w-0">
+                <h3 className="font-display text-sm sm:text-base font-bold text-[#F8F3E3] group-hover:text-[#E8C966] transition-colors truncate max-w-full">
+                  {resolved.title}
+                </h3>
+                {resolved.subtitle && (
+                  <p className="text-xs text-[#9A958C] truncate max-w-full">
+                    · {resolved.subtitle}
+                  </p>
+                )}
+              </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
               <RotationMiniControls
                 count={resolvedList.length}
                 activeIndex={activeIndex}
@@ -1084,7 +1115,7 @@ export function InListAd({ ads = [] }: { ads?: AdPlacement[] }) {
                 onNext={next}
               />
               {resolved.targetUrl && (
-                <span className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold group-hover:bg-[#E8C966] transition-colors whitespace-nowrap">
+                <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold group-hover:bg-[#E8C966] transition-colors whitespace-nowrap">
                   <span>Ziyaret Et</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </span>
@@ -1093,17 +1124,16 @@ export function InListAd({ ads = [] }: { ads?: AdPlacement[] }) {
           </div>
         </PlacementLinkWrapper>
       </div>
-    </div>
+    </aside>
   );
 }
 
 export function AboveFooterAd({ ads = [] }: { ads?: AdPlacement[] }) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLElement | null>(null);
   const resolvedList = useMemo(() => resolvePlacementList(ads), [ads]);
   const { activeIndex, prev, next } = useRotatingIndex(resolvedList.length, 6500);
   const resolved = resolvedList[activeIndex] ?? null;
-  const deviceType = getClientDeviceType();
-  const slotConfig = AD_SLOT_CONFIGS.above_footer;
+  const deviceType = useClientDeviceType();
 
   usePlacementViewportImpression(containerRef, resolved, deviceType);
 
@@ -1113,31 +1143,23 @@ export function AboveFooterAd({ ads = [] }: { ads?: AdPlacement[] }) {
     <section
       ref={containerRef}
       aria-label="Footer Üstü Reklam Alanı"
+      data-ad-placement="above_footer"
       className="border-t border-white/[0.06] bg-[#08090D]"
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-5">
-        <div className="rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218] hover:border-[#D4AF37]/80 transition-colors shadow-lg">
+        <div className="rounded-xl overflow-hidden border border-[#D4AF37]/40 bg-[#101218] hover:border-[#D4AF37]/80 transition-colors shadow-lg">
           <PlacementLinkWrapper
             resolved={resolved}
             deviceType={deviceType}
             className="group block"
           >
-            <div
-              className={`relative ${
-                deviceType === 'mobile' ? slotConfig.mobileFrameClass : slotConfig.desktopFrameClass
-              } bg-[#0B0D13] overflow-hidden`}
-            >
+            <div className="relative w-full h-[116px] sm:h-[140px] md:h-[156px] lg:h-[176px] bg-[#0B0D13] overflow-hidden">
               {resolved.imageUrl ? (
                 <ResilientImage
                   src={resolved.imageUrl}
                   alt={resolved.title}
                   fallbackTitle={resolved.title}
-                  className={
-                    (deviceType === 'mobile'
-                      ? slotConfig.mobileImageClass
-                      : slotConfig.desktopImageClass) ||
-                    `w-full h-full ${slotConfig.objectFitClass} group-hover:scale-[1.01] transition-transform duration-300`
-                  }
+                  className="w-full h-full block object-cover object-center group-hover:scale-[1.01] transition-transform duration-300"
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center px-6">
@@ -1146,14 +1168,14 @@ export function AboveFooterAd({ ads = [] }: { ads?: AdPlacement[] }) {
                   </span>
                 </div>
               )}
-              <span className="pointer-events-none absolute top-2.5 left-3 px-2 py-0.5 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[10px] font-semibold text-[#E8C966]">
+              <span className="pointer-events-none absolute top-2.5 left-3 px-2.5 py-0.5 rounded bg-[#08090D]/90 border border-[#D4AF37]/45 text-[10px] font-semibold text-[#E8C966]">
                 Sponsorlu
               </span>
             </div>
 
-            <div className="px-4 py-2.5 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-4">
-              <div className="min-w-0 flex items-center gap-3">
-                <span className="font-display text-sm font-bold text-[#F5F2EB] truncate group-hover:text-[#E8C966] transition-colors">
+            <div className="px-3.5 sm:px-4 py-2.5 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-3 sm:gap-4">
+              <div className="min-w-0 flex items-center gap-2 sm:gap-3">
+                <span className="font-display text-xs sm:text-sm font-bold text-[#F5F2EB] truncate group-hover:text-[#E8C966] transition-colors">
                   {resolved.title}
                 </span>
                 {resolved.subtitle && (

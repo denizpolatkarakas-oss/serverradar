@@ -3687,8 +3687,20 @@ export function createSqliteStore(): DataStore {
               : (existingPlacement.ends_at as string | null);
 
           if (nextBannerIsActive) {
-            const startMs = nextStartsAt ? parseTimestampUtcMs(nextStartsAt) : null;
-            const effectiveStartMs = startMs ?? nowMs;
+            const existingIsActive =
+              Boolean(existingPlacement.is_active) && String(existingPlacement.status) === 'active';
+            const existingEndsMs = parseTimestampUtcMs(
+              existingPlacement.ends_at != null ? String(existingPlacement.ends_at) : null
+            );
+            const existingStillValid =
+              existingIsActive && (existingEndsMs === null || existingEndsMs > nowMs);
+            const explicitStartMs =
+              input.starts_at !== undefined && input.starts_at !== null
+                ? parseTimestampUtcMs(input.starts_at)
+                : null;
+            const existingStartMs = nextStartsAt ? parseTimestampUtcMs(nextStartsAt) : null;
+            const effectiveStartMs =
+              explicitStartMs ?? (existingStillValid ? (existingStartMs ?? nowMs) : nowMs);
             nextStartsAt = new Date(effectiveStartMs).toISOString();
             nextEndsAt = new Date(effectiveStartMs + FIXED_AD_DURATION_DAYS * 86400000).toISOString();
           }

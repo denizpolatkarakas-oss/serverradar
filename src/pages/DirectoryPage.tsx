@@ -2,6 +2,7 @@ import { ChevronLeft, ChevronRight, RotateCcw, Search } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
+import { hasUsablePlacement } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest } from '../lib/api.ts';
 import type { AdPlacement, Category, ServerItem } from '../types/index.ts';
@@ -131,6 +132,8 @@ export function DirectoryPage({
     setPage(1);
     navigate('/sunucular');
   };
+
+  const usableInListAds = (inListAds ?? []).filter(hasUsablePlacement);
 
   return (
     <div className="min-h-screen bg-[#08090D] py-10 sm:py-14">
@@ -301,20 +304,53 @@ export function DirectoryPage({
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {servers.slice(0, 3).map((srv) => (
-                <ServerCard key={srv.id} server={srv} />
-              ))}
-            </div>
-
-            <InListAd ads={inListAds} />
-
-            {servers.length > 3 && (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mt-6">
-                {servers.slice(3).map((srv) => (
+            {usableInListAds.length === 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {servers.map((srv) => (
                   <ServerCard key={srv.id} server={srv} />
                 ))}
               </div>
+            ) : servers.length >= 4 ? (
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {servers.slice(0, 3).map((srv) => (
+                    <ServerCard key={srv.id} server={srv} />
+                  ))}
+                </div>
+
+                <InListAd ads={usableInListAds} initialIndex={0} className="my-6" />
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {(usableInListAds.length >= 2 && servers.length >= 7
+                    ? servers.slice(3, 6)
+                    : servers.slice(3)
+                  ).map((srv) => (
+                    <ServerCard key={srv.id} server={srv} />
+                  ))}
+                </div>
+
+                {usableInListAds.length >= 2 && servers.length >= 7 && (
+                  <>
+                    <InListAd ads={usableInListAds} initialIndex={1} className="my-6" />
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                      {servers.slice(6).map((srv) => (
+                        <ServerCard key={srv.id} server={srv} />
+                      ))}
+                    </div>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {servers.map((srv) => (
+                    <ServerCard key={srv.id} server={srv} />
+                  ))}
+                </div>
+                {servers.length >= 2 && (
+                  <InListAd ads={usableInListAds} initialIndex={0} className="mt-6" />
+                )}
+              </>
             )}
 
             <MobileInlineAd

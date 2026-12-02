@@ -127,6 +127,52 @@ export function HomePage({
   const otherServers =
     listTab === 'all' ? normalServers : listTab === 'recent' ? recentServers : popularServers;
 
+  const usableInListAds = (inListAds ?? []).filter(hasUsablePlacement);
+
+  const inListDistribution = (() => {
+    const empty = {
+      featuredAfterIdx: -1,
+      featuredSlotIdx: 0,
+      otherSlots: new Map<number, number>(),
+      upcomingAfterIdx: -1,
+      upcomingSlotIdx: 0,
+      premiumAfterIdx: -1,
+      premiumSlotIdx: 0,
+    };
+    if (usableInListAds.length === 0) return empty;
+
+    let nextSlotIdx = 0;
+    const maxSlots = usableInListAds.length;
+
+    // 1. Primary insertion inside "Diğer Sunucular" between real server cards
+    if (otherServers.length >= 2 && nextSlotIdx < maxSlots) {
+      const firstBreak = otherServers.length >= 3 ? 1 : 0;
+      empty.otherSlots.set(firstBreak, nextSlotIdx++);
+      if (otherServers.length >= 5 && nextSlotIdx < maxSlots) {
+        empty.otherSlots.set(3, nextSlotIdx++);
+      }
+    }
+
+    // 2. If another distinct in_list ad exists (or otherServers had <2 items), place inside Öne Çıkan Sunucular
+    if (featuredServers.length >= 2 && nextSlotIdx < maxSlots) {
+      empty.featuredAfterIdx = featuredServers.length >= 3 ? 1 : 0;
+      empty.featuredSlotIdx = nextSlotIdx++;
+    }
+
+    // 3. Additional distinct slot if 3+ in_list ads exist or earlier lists had <2 items
+    if (upcomingServers.length >= 2 && nextSlotIdx < maxSlots) {
+      empty.upcomingAfterIdx = upcomingServers.length >= 3 ? 1 : 0;
+      empty.upcomingSlotIdx = nextSlotIdx++;
+    }
+
+    if (premiumServers.length >= 2 && nextSlotIdx < maxSlots) {
+      empty.premiumAfterIdx = premiumServers.length >= 3 ? 1 : 0;
+      empty.premiumSlotIdx = nextSlotIdx++;
+    }
+
+    return empty;
+  })();
+
   return (
     <div className="min-h-screen bg-[#08090D]">
       {/* Center 5-Page Ad Slider & Search Bar */}
@@ -223,8 +269,16 @@ export function HomePage({
             </div>
           ) : premiumServers.length > 0 ? (
             <div className="flex flex-col gap-4">
-              {premiumServers.map((srv) => (
-                <ServerCard key={srv.id} server={srv} layout="strip" />
+              {premiumServers.map((srv, idx) => (
+                <div key={srv.id} className="contents">
+                  <ServerCard server={srv} layout="strip" />
+                  {inListDistribution.premiumAfterIdx === idx && (
+                    <InListAd
+                      ads={usableInListAds}
+                      initialIndex={inListDistribution.premiumSlotIdx}
+                    />
+                  )}
+                </div>
               ))}
             </div>
           ) : (
@@ -273,8 +327,16 @@ export function HomePage({
             </div>
           ) : featuredServers.length > 0 ? (
             <div className="flex flex-col gap-4">
-              {featuredServers.map((srv) => (
-                <ServerCard key={srv.id} server={srv} layout="strip" />
+              {featuredServers.map((srv, idx) => (
+                <div key={srv.id} className="contents">
+                  <ServerCard server={srv} layout="strip" />
+                  {inListDistribution.featuredAfterIdx === idx && (
+                    <InListAd
+                      ads={usableInListAds}
+                      initialIndex={inListDistribution.featuredSlotIdx}
+                    />
+                  )}
+                </div>
               ))}
             </div>
           ) : (
@@ -283,9 +345,6 @@ export function HomePage({
             </div>
           )}
         </section>
-
-        {/* Liste İçi Reklam (Sunucu Listeleri Arası) */}
-        <InListAd ads={inListAds} />
 
         {/* 3. BÖLÜM: STANDART & ÜCRETSİZ SUNUCULAR (Diğer Sunucular) */}
         <section
@@ -357,9 +416,17 @@ export function HomePage({
             </div>
           ) : otherServers.length > 0 ? (
             <div className="flex flex-col gap-4">
-              {otherServers.map((srv) => (
-                <ServerCard key={srv.id} server={srv} layout="strip" />
-              ))}
+              {otherServers.map((srv, idx) => {
+                const slotIdx = inListDistribution.otherSlots.get(idx);
+                return (
+                  <div key={srv.id} className="contents">
+                    <ServerCard server={srv} layout="strip" />
+                    {slotIdx !== undefined && (
+                      <InListAd ads={usableInListAds} initialIndex={slotIdx} />
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="rounded-xl border border-white/[0.08] bg-[#101218] p-8 text-center text-sm text-[#9A958C]">
@@ -447,8 +514,16 @@ export function HomePage({
 
           {upcomingServers.length > 0 ? (
             <div className="flex flex-col gap-4">
-              {upcomingServers.map((srv) => (
-                <ServerCard key={srv.id} server={srv} layout="strip" />
+              {upcomingServers.map((srv, idx) => (
+                <div key={srv.id} className="contents">
+                  <ServerCard server={srv} layout="strip" />
+                  {inListDistribution.upcomingAfterIdx === idx && (
+                    <InListAd
+                      ads={usableInListAds}
+                      initialIndex={inListDistribution.upcomingSlotIdx}
+                    />
+                  )}
+                </div>
               ))}
             </div>
           ) : (
