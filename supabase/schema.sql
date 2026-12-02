@@ -64,9 +64,18 @@ CREATE TABLE IF NOT EXISTS public.servers (
   auto_boost_stage INT NOT NULL DEFAULT 0,
   auto_votes INT NOT NULL DEFAULT 0,
   auto_views INT NOT NULL DEFAULT 0,
+  listing_status TEXT NOT NULL DEFAULT 'active' CHECK (listing_status IN ('active', 'expired')),
+  published_at TIMESTAMPTZ,
+  listing_starts_at TIMESTAMPTZ,
+  listing_ends_at TIMESTAMPTZ,
+  expired_at TIMESTAMPTZ,
   is_demo BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE INDEX IF NOT EXISTS idx_servers_listing_expiry
+  ON public.servers (listing_status, listing_ends_at)
+  WHERE listing_status = 'active' AND listing_ends_at IS NOT NULL;
 
 -- 4. Sunucu Başvuruları (Yönetici Onayı Gerektirir)
 CREATE TABLE IF NOT EXISTS public.server_submissions (
@@ -234,7 +243,7 @@ CREATE POLICY "public_read_categories" ON public.categories
 
 DROP POLICY IF EXISTS "public_read_servers" ON public.servers;
 CREATE POLICY "public_read_servers" ON public.servers
-  FOR SELECT USING (true);
+  FOR SELECT USING (listing_status = 'active');
 
 DROP POLICY IF EXISTS "public_read_active_packages" ON public.advertising_packages;
 CREATE POLICY "public_read_active_packages" ON public.advertising_packages

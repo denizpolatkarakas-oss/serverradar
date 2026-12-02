@@ -37,8 +37,11 @@ import type {
   CreateAdOrderInput,
   DataStore,
   EntityId,
+  ExpiredServerListFilters,
+  ExpiredServerSort,
   PublicAdProductRecord,
   SellableAdProductKey,
+  ServerListingStatus,
   ServerPackageTier,
   ServerSubmissionInput,
   SupportConversationMode,
@@ -52,6 +55,20 @@ import type {
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from './supabase.ts';
 
 const FIXED_AD_DURATION_DAYS = 7;
+const SERVER_LISTING_DURATION_DAYS = 14;
+const SERVER_LISTING_DURATION_MS = SERVER_LISTING_DURATION_DAYS * 86400000;
+
+function computeListingWindow(nowMs = Date.now()): { startsAt: string; endsAt: string } {
+  return {
+    startsAt: new Date(nowMs).toISOString(),
+    endsAt: new Date(nowMs + SERVER_LISTING_DURATION_MS).toISOString(),
+  };
+}
+
+function isServerListingActiveRow(row: Record<string, unknown>): boolean {
+  return String(row.listing_status || 'active') !== 'expired';
+}
+
 const WIDE_BUNDLE_AREAS: AdAreaKey[] = ['top_banner', 'left_sidebar', 'right_sidebar'];
 const SELLABLE_PRODUCT_ORDER: SellableAdProductKey[] = [
   'wide_package',
@@ -467,11 +484,19 @@ function formatServerRow(row: Record<string, unknown>) {
     votes: Number(row.votes || 0),
     detail_views: Number(row.detail_views || 0),
     is_demo: Boolean(row.is_demo),
+    listing_status: (row.listing_status === 'expired' ? 'expired' : 'active') as ServerListingStatus,
+    published_at: row.published_at ? String(row.published_at) : null,
+    listing_starts_at: row.listing_starts_at ? String(row.listing_starts_at) : null,
+    listing_ends_at: row.listing_ends_at ? String(row.listing_ends_at) : null,
+    expired_at: row.expired_at ? String(row.expired_at) : null,
     created_at: String(row.created_at),
   };
 }
 
-function formatAdminServerRow(row: Record<string, unknown>) {
+function formatAdminServerRow(
+  row: Record<string, unknown>,
+  ownerMeta?: { username?: string; email?: string; full_name?: string }
+) {
   const base = formatServerRow(row);
   const autoVotes = Math.max(0, Number(row.auto_votes || 0));
   const autoViews = Math.max(0, Number(row.auto_views || 0));
@@ -482,6 +507,15 @@ function formatAdminServerRow(row: Record<string, unknown>) {
     auto_views: autoViews,
     real_votes: Math.max(0, base.votes - autoVotes),
     real_views: Math.max(0, base.detail_views - autoViews),
+    ...(ownerMeta !== undefined || row.owner_username !== undefined
+      ? {
+          owner_username:
+            ownerMeta?.username ?? (row.owner_username ? String(row.owner_username) : null),
+          owner_email: ownerMeta?.email ?? (row.owner_email ? String(row.owner_email) : null),
+          owner_full_name:
+            ownerMeta?.full_name ?? (row.owner_full_name ? String(row.owner_full_name) : null),
+        }
+      : {}),
   };
 }
 
@@ -755,9 +789,13 @@ function getIsoWeekKey(date: Date): string {
 
 export function createSupabaseStore(
   getEnv?: () => SupabaseRuntimeEnv,
-  options?: { autoMetricsEnabled?: boolean }
+  options?: {
+    autoMetricsEnabled?: boolean;
+    clientFactory?: () => ReturnType<typeof getSupabaseServerClient>;
+  }
 ): DataStore {
-  const client = () => getSupabaseServerClient(getEnv?.());
+  const client = () =>
+    options?.clientFactory ? options.clientFactory() : getSupabaseServerClient(getEnv?.());
   const resolveAutoEnabled = () => options?.autoMetricsEnabled ?? isAutoMetricsEnabled();
 
   async function getUniqueSlug(baseName: string, table: 'servers' | 'categories'): Promise<string> {
@@ -782,20 +820,21 @@ export function createSupabaseStore(
 
   async function fetchUsersMap(
     userIds: string[]
-  ): Promise<Map<string, { username: string; email: string }>> {
+  ): Promise<Map<string, { username: string; email: string; full_name: string }>> {
     const uniqueIds = [...new Set(userIds.filter(Boolean))];
-    const map = new Map<string, { username: string; email: string }>();
+    const map = new Map<string, { username: string; email: string; full_name: string }>();
     if (uniqueIds.length === 0) return map;
 
     const supabase = client();
     const data = assertOk(
-      await supabase.from('users').select('id, username, email').in('id', uniqueIds),
+      await supabase.from('users').select('id, username, email, full_name').in('id', uniqueIds),
       'usersMap'
     );
     for (const row of data || []) {
       map.set(String(row.id), {
         username: String(row.username),
         email: String(row.email),
+        full_name: String(row.full_name || ''),
       });
     }
     return map;
@@ -865,19 +904,33 @@ export function createSupabaseStore(
 
     const supabase = client();
     const nowMs = Date.now();
-    let candQuery = supabase
-      .from('servers')
-      .select('id, created_at, auto_boost_stage, auto_votes, auto_views, votes, detail_views')
-      .gte('auto_boost_stage', 0)
-      .lt('auto_boost_stage', MAX_AUTO_METRICS_STAGE);
+    const buildCandQuery = (withListingFilter: boolean) => {
+      let q = supabase
+        .from('servers')
+        .select(
+          withListingFilter
+            ? 'id, created_at, auto_boost_stage, auto_votes, auto_views, votes, detail_views, listing_status, listing_ends_at'
+            : 'id, created_at, auto_boost_stage, auto_votes, auto_views, votes, detail_views'
+        )
+        .gte('auto_boost_stage', 0)
+        .lt('auto_boost_stage', MAX_AUTO_METRICS_STAGE);
+      if (withListingFilter) {
+        q = q.eq('listing_status', 'active');
+      }
+      if (targetServerId && Number.isInteger(targetServerId) && targetServerId > 0) {
+        q = q.eq('id', targetServerId);
+      } else {
+        q = q.order('id', { ascending: true });
+      }
+      return q;
+    };
 
-    if (targetServerId && Number.isInteger(targetServerId) && targetServerId > 0) {
-      candQuery = candQuery.eq('id', targetServerId);
-    } else {
-      candQuery = candQuery.order('id', { ascending: true });
+    let hasListingSchema = true;
+    let candRes = await buildCandQuery(true);
+    if (isSchemaNotMigratedError(candRes.error)) {
+      hasListingSchema = false;
+      candRes = await buildCandQuery(false);
     }
-
-    const candRes = await candQuery;
     if (isSchemaNotMigratedError(candRes.error)) {
       return { processedServers: 0, appliedStages: 0 };
     }
@@ -885,7 +938,12 @@ export function createSupabaseStore(
       throw new Error(formatPgError(candRes.error, 'autoMetrics:candidates', candRes.status));
     }
 
-    const candidates = (candRes.data || []) as Array<Record<string, unknown>>;
+    const rawCandidates = (candRes.data || []) as unknown as Array<Record<string, unknown>>;
+    const candidates = rawCandidates.filter((cand) => {
+      if (!isServerListingActiveRow(cand)) return false;
+      const endsAt = cand.listing_ends_at ? parseTimestampUtcMs(String(cand.listing_ends_at)) : null;
+      return endsAt === null || endsAt > nowMs;
+    });
     if (candidates.length === 0) {
       return { processedServers: 0, appliedStages: 0 };
     }
@@ -950,7 +1008,7 @@ export function createSupabaseStore(
               : [];
           casWonRow = rows[0] || null;
         } else if (isMissingRpcFunctionError(rpcRes.error)) {
-          const fallbackUpd = await supabase
+          let casQuery = supabase
             .from('servers')
             .update({
               auto_boost_stage: step.stage,
@@ -960,8 +1018,13 @@ export function createSupabaseStore(
               detail_views: currentViews + step.viewDelta,
             })
             .eq('id', serverId)
-            .eq('auto_boost_stage', curStage)
-            .select('id, auto_boost_stage, auto_votes, auto_views, votes, detail_views');
+            .eq('auto_boost_stage', curStage);
+          if (hasListingSchema) {
+            casQuery = casQuery.eq('listing_status', 'active');
+          }
+          const fallbackUpd = await casQuery.select(
+            'id, auto_boost_stage, auto_votes, auto_views, votes, detail_views'
+          );
 
           if (isSchemaNotMigratedError(fallbackUpd.error)) {
             return { processedServers, appliedStages };
@@ -988,11 +1051,19 @@ export function createSupabaseStore(
         } else {
           const latestRes = await supabase
             .from('servers')
-            .select('id, auto_boost_stage, auto_votes, auto_views, votes, detail_views')
+            .select(
+              hasListingSchema
+                ? 'id, auto_boost_stage, auto_votes, auto_views, votes, detail_views, listing_status'
+                : 'id, auto_boost_stage, auto_votes, auto_views, votes, detail_views'
+            )
             .eq('id', serverId)
             .maybeSingle();
           const latest = latestRes.data as Record<string, unknown> | null;
-          if (!latest || Number(latest.auto_boost_stage) < 0) {
+          if (
+            !latest ||
+            Number(latest.auto_boost_stage) < 0 ||
+            !isServerListingActiveRow(latest)
+          ) {
             break;
           }
           curStage = Number(latest.auto_boost_stage);
@@ -1012,10 +1083,26 @@ export function createSupabaseStore(
   async function expireEndedSupabaseAds(): Promise<{
     expiredCampaigns: number;
     expiredPlacements: number;
+    expiredServers: number;
   }> {
-    await advanceDueSupabaseServerAutoMetrics();
     const supabase = client();
     const nowIso = new Date().toISOString();
+
+    // Expire due 14-day server listings FIRST so auto-metrics skips them immediately
+    const srvListingExpRes = await supabase
+      .from('servers')
+      .update({ listing_status: 'expired', expired_at: nowIso })
+      .eq('listing_status', 'active')
+      .not('listing_ends_at', 'is', null)
+      .lte('listing_ends_at', nowIso)
+      .select('id');
+    const expiredServers =
+      !srvListingExpRes.error && Array.isArray(srvListingExpRes.data)
+        ? srvListingExpRes.data.length
+        : 0;
+
+    await advanceDueSupabaseServerAutoMetrics();
+
     let campRes = await supabase
       .from('advertising_campaigns')
       .update({ status: 'expired', updated_at: nowIso })
@@ -1134,6 +1221,7 @@ export function createSupabaseStore(
     return {
       expiredCampaigns: Array.isArray(campRes.data) ? campRes.data.length : 0,
       expiredPlacements: Array.isArray(placeRes.data) ? placeRes.data.length : 0,
+      expiredServers,
     };
   }
 
@@ -1908,9 +1996,18 @@ export function createSupabaseStore(
       let allServersRes = await supabase
         .from('servers')
         .select('*')
+        .eq('listing_status', 'active')
         .order('votes', { ascending: false })
         .order('created_at', { ascending: false })
         .order('id', { ascending: true });
+      if (isSchemaNotMigratedError(allServersRes.error)) {
+        allServersRes = await supabase
+          .from('servers')
+          .select('*')
+          .order('votes', { ascending: false })
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: true });
+      }
       if (allServersRes.error) {
         throw new Error(formatPgError(allServersRes.error, 'home:servers', allServersRes.status));
       }
@@ -1961,13 +2058,15 @@ export function createSupabaseStore(
           .filter((id) => Number.isFinite(id) && id > 0)
       );
 
-      const allServers = (allServersRes.data || []).map((r) => {
-        const srv = formatServerRow(r as Record<string, unknown>);
-        return {
-          ...srv,
-          has_standard_package: srv.package_tier === 'none' && standartServerIds.has(Number(srv.id)),
-        };
-      });
+      const allServers = (allServersRes.data || [])
+        .filter((r) => isServerListingActiveRow(r as Record<string, unknown>))
+        .map((r) => {
+          const srv = formatServerRow(r as Record<string, unknown>);
+          return {
+            ...srv,
+            has_standard_package: srv.package_tier === 'none' && standartServerIds.has(Number(srv.id)),
+          };
+        });
 
       const premium = allServers.filter((s) => s.package_tier === 'premium').slice(0, 24);
       const featured = allServers.filter((s) => s.package_tier === 'featured').slice(0, 24);
@@ -2080,15 +2179,19 @@ export function createSupabaseStore(
     },
 
     async listCategories() {
+      await expireEndedSupabaseAds();
       const supabase = client();
-      const [catRes, srvRes] = await Promise.all([
+      const [catRes, srvResPrimary] = await Promise.all([
         supabase
           .from('categories')
           .select('*')
           .order('sort_order', { ascending: true })
           .order('id', { ascending: true }),
-        supabase.from('servers').select('server_type'),
+        supabase.from('servers').select('server_type').eq('listing_status', 'active'),
       ]);
+      const srvRes = isSchemaNotMigratedError(srvResPrimary.error)
+        ? await supabase.from('servers').select('server_type')
+        : srvResPrimary;
       const cats = assertOk(catRes, 'listCategories:categories') || [];
       const srvs = assertOk(srvRes, 'listCategories:servers') || [];
       const counts = new Map<string, number>();
@@ -2109,8 +2212,11 @@ export function createSupabaseStore(
       const supabase = client();
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const applyFilters = (builder: any): any => {
+      const applyFilters = (builder: any, includeListingFilter = true): any => {
         let query = builder;
+        if (includeListingFilter) {
+          query = query.eq('listing_status', 'active');
+        }
         if (q) {
           const safeQ = q.replace(/[,().*%]/g, ' ').trim();
           if (safeQ) {
@@ -2144,12 +2250,19 @@ export function createSupabaseStore(
       };
 
       if (sort === 'popular') {
-        const lightRows = (assertOk(
-          await applyFilters(
-            supabase.from('servers').select('id, detail_views, votes, is_featured, is_sponsored')
-          ),
-          'listServers:popular'
-        ) || []) as Array<Record<string, unknown>>;
+        let lightQueryRes = await applyFilters(
+          supabase.from('servers').select('id, detail_views, votes, is_featured, is_sponsored'),
+          true
+        );
+        if (isSchemaNotMigratedError(lightQueryRes.error)) {
+          lightQueryRes = await applyFilters(
+            supabase.from('servers').select('id, detail_views, votes, is_featured, is_sponsored'),
+            false
+          );
+        }
+        const lightRows = (assertOk(lightQueryRes, 'listServers:popular') || []) as Array<
+          Record<string, unknown>
+        >;
 
         const sorted = [...lightRows].sort((a, b) => {
           const scoreA = Number(a.detail_views || 0) + Number(a.votes || 0) * 3;
@@ -2179,7 +2292,9 @@ export function createSupabaseStore(
             'listServers:popularRows'
           ) || [];
         const byId = new Map(
-          fullRows.map((r) => [Number(r.id), formatServerRow(r as Record<string, unknown>)])
+          fullRows
+            .filter((r) => isServerListingActiveRow(r as Record<string, unknown>))
+            .map((r) => [Number(r.id), formatServerRow(r as Record<string, unknown>)])
         );
         return {
           servers: pageIds
@@ -2189,9 +2304,18 @@ export function createSupabaseStore(
         };
       }
 
-      const countRes = await applyFilters(
-        supabase.from('servers').select('id', { count: 'exact', head: true })
+      let useListingFilter = true;
+      let countRes = await applyFilters(
+        supabase.from('servers').select('id', { count: 'exact', head: true }),
+        true
       );
+      if (isSchemaNotMigratedError(countRes.error)) {
+        useListingFilter = false;
+        countRes = await applyFilters(
+          supabase.from('servers').select('id', { count: 'exact', head: true }),
+          false
+        );
+      }
       if (countRes.error) {
         throw new Error(`Supabase (listServers:count): ${countRes.error.message}`);
       }
@@ -2200,7 +2324,7 @@ export function createSupabaseStore(
       const safePage = Math.min(page, totalPages);
       const offset = (safePage - 1) * limit;
 
-      let dataQuery = applyFilters(supabase.from('servers').select('*'));
+      let dataQuery = applyFilters(supabase.from('servers').select('*'), useListingFilter);
       if (sort === 'newest') {
         dataQuery = dataQuery
           .order('created_at', { ascending: false })
@@ -2221,7 +2345,7 @@ export function createSupabaseStore(
       ) || []) as Array<Record<string, unknown>>;
 
       return {
-        servers: rows.map((r) => formatServerRow(r)),
+        servers: rows.filter(isServerListingActiveRow).map((r) => formatServerRow(r)),
         pagination: { page: safePage, limit, total, totalPages },
       };
     },
@@ -2229,20 +2353,32 @@ export function createSupabaseStore(
     async getServerBySlug(slug) {
       await expireEndedSupabaseAds();
       const supabase = client();
-      const row = assertOk(
-        await supabase.from('servers').select('*').eq('slug', slug).maybeSingle(),
-        'getServerBySlug'
-      );
-      if (!row) return null;
+      let useListingFilter = true;
+      let rowRes = await supabase
+        .from('servers')
+        .select('*')
+        .eq('slug', slug)
+        .eq('listing_status', 'active')
+        .maybeSingle();
+      if (isSchemaNotMigratedError(rowRes.error)) {
+        useListingFilter = false;
+        rowRes = await supabase.from('servers').select('*').eq('slug', slug).maybeSingle();
+      }
+      const row = assertOk(rowRes, 'getServerBySlug');
+      if (!row || !isServerListingActiveRow(row as Record<string, unknown>)) return null;
 
       const server = formatServerRow(row as Record<string, unknown>);
+      let relatedQuery = supabase
+        .from('servers')
+        .select('*')
+        .neq('id', Number(server.id))
+        .eq('server_type', server.server_type);
+      if (useListingFilter) {
+        relatedQuery = relatedQuery.eq('listing_status', 'active');
+      }
       const relatedRows =
         assertOk(
-          await supabase
-            .from('servers')
-            .select('*')
-            .neq('id', Number(server.id))
-            .eq('server_type', server.server_type)
+          await relatedQuery
             .order('is_sponsored', { ascending: false })
             .order('is_featured', { ascending: false })
             .order('votes', { ascending: false })
@@ -2252,7 +2388,9 @@ export function createSupabaseStore(
 
       return {
         server,
-        related: relatedRows.map((r) => formatServerRow(r as Record<string, unknown>)),
+        related: relatedRows
+          .filter((r) => isServerListingActiveRow(r as Record<string, unknown>))
+          .map((r) => formatServerRow(r as Record<string, unknown>)),
       };
     },
 
@@ -2261,34 +2399,55 @@ export function createSupabaseStore(
       const idNum = toPositiveInt(id);
       if (!idNum) return null;
       const supabase = client();
-      const row = assertOk(
-        await supabase.from('servers').select('*').eq('id', idNum).maybeSingle(),
-        'getServerById'
-      );
-      return row ? formatServerRow(row as Record<string, unknown>) : null;
+      let rowRes = await supabase
+        .from('servers')
+        .select('*')
+        .eq('id', idNum)
+        .eq('listing_status', 'active')
+        .maybeSingle();
+      if (isSchemaNotMigratedError(rowRes.error)) {
+        rowRes = await supabase.from('servers').select('*').eq('id', idNum).maybeSingle();
+      }
+      const row = assertOk(rowRes, 'getServerById');
+      if (!row || !isServerListingActiveRow(row as Record<string, unknown>)) return null;
+      return formatServerRow(row as Record<string, unknown>);
     },
 
     async voteServer(serverId) {
+      await expireEndedSupabaseAds();
       const idNum = toPositiveInt(serverId);
       if (!idNum) return null;
       await advanceDueSupabaseServerAutoMetrics(idNum);
       const supabase = client();
-      const existing = assertOk(
-        await supabase.from('servers').select('id, votes').eq('id', idNum).maybeSingle(),
-        'voteServer:get'
-      );
-      if (!existing) return null;
+      let useListingFilter = true;
+      let existingRes = await supabase
+        .from('servers')
+        .select('id, votes, listing_status')
+        .eq('id', idNum)
+        .eq('listing_status', 'active')
+        .maybeSingle();
+      if (isSchemaNotMigratedError(existingRes.error)) {
+        useListingFilter = false;
+        existingRes = await supabase
+          .from('servers')
+          .select('id, votes')
+          .eq('id', idNum)
+          .maybeSingle();
+      }
+      const existing = assertOk(existingRes, 'voteServer:get');
+      if (!existing || !isServerListingActiveRow(existing as Record<string, unknown>)) return null;
 
       const nextVotes = Number(existing.votes || 0) + 1;
-      const updated = assertSingle(
-        await supabase
-          .from('servers')
-          .update({ votes: nextVotes })
-          .eq('id', idNum)
-          .select('votes')
-          .single(),
-        'voteServer:update'
-      );
+      let updQuery = supabase
+        .from('servers')
+        .update({ votes: nextVotes })
+        .eq('id', idNum);
+      if (useListingFilter) {
+        updQuery = updQuery.eq('listing_status', 'active');
+      }
+      const updRes = await updQuery.select('votes').maybeSingle();
+      const updated = assertOk(updRes, 'voteServer:update');
+      if (!updated) return null;
       return { votes: Number(updated.votes) };
     },
 
@@ -2325,14 +2484,29 @@ export function createSupabaseStore(
       const supabase = client();
       let srvId: number | null = null;
       if (server_id != null) {
+        await expireEndedSupabaseAds();
         srvId = toPositiveInt(server_id);
         if (!srvId) return { found: false, recorded: false };
         await advanceDueSupabaseServerAutoMetrics(srvId);
-        const existing = assertOk(
-          await supabase.from('servers').select('id, detail_views').eq('id', srvId).maybeSingle(),
-          'recordPageView:server'
-        );
-        if (!existing) return { found: false, recorded: false };
+        let useListingFilter = true;
+        let existingRes = await supabase
+          .from('servers')
+          .select('id, detail_views, listing_status')
+          .eq('id', srvId)
+          .eq('listing_status', 'active')
+          .maybeSingle();
+        if (isSchemaNotMigratedError(existingRes.error)) {
+          useListingFilter = false;
+          existingRes = await supabase
+            .from('servers')
+            .select('id, detail_views')
+            .eq('id', srvId)
+            .maybeSingle();
+        }
+        const existing = assertOk(existingRes, 'recordPageView:server');
+        if (!existing || !isServerListingActiveRow(existing as Record<string, unknown>)) {
+          return { found: false, recorded: false };
+        }
 
         const cutoffIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
         const recent = assertOk(
@@ -2356,13 +2530,17 @@ export function createSupabaseStore(
         }
 
         const nextDetailViews = Number(existing.detail_views || 0) + 1;
-        assertOk(
-          await supabase
-            .from('servers')
-            .update({ detail_views: nextDetailViews })
-            .eq('id', srvId),
-          'recordPageView:increment'
-        );
+        let incQuery = supabase
+          .from('servers')
+          .update({ detail_views: nextDetailViews })
+          .eq('id', srvId);
+        if (useListingFilter) {
+          incQuery = incQuery.eq('listing_status', 'active');
+        }
+        const incUpdated = assertOk(await incQuery.select('id').maybeSingle(), 'recordPageView:increment');
+        if (!incUpdated) {
+          return { found: false, recorded: false };
+        }
 
         assertOk(
           await supabase.from('page_views').insert({
@@ -3502,6 +3680,7 @@ export function createSupabaseStore(
         supabase
           .from('servers')
           .select('id, name, slug, server_type, detail_views, votes, is_demo')
+          .eq('listing_status', 'active')
           .order('detail_views', { ascending: false })
           .order('votes', { ascending: false })
           .limit(8),
@@ -3511,6 +3690,19 @@ export function createSupabaseStore(
           .order('created_at', { ascending: false }),
         supabase.from('advertisement_events').select('campaign_id, event_type, device_type'),
       ]);
+
+      let resolvedTopServersRes: {
+        data: Array<Record<string, unknown>> | null;
+        error: PgErrorLike | null;
+      } = topServersRes;
+      if (isSchemaNotMigratedError(resolvedTopServersRes.error)) {
+        resolvedTopServersRes = await supabase
+          .from('servers')
+          .select('id, name, slug, server_type, detail_views, votes, is_demo')
+          .order('detail_views', { ascending: false })
+          .order('votes', { ascending: false })
+          .limit(8);
+      }
 
       let resolvedAdWindowRes: {
         data: Array<Record<string, unknown>> | null;
@@ -3538,7 +3730,7 @@ export function createSupabaseStore(
 
       const pvRows = assertOk(pvWindowRes, 'analytics:pvWindow') || [];
       const adRecentRows = assertOk(resolvedAdWindowRes, 'analytics:adWindow') || [];
-      const topServers = assertOk(topServersRes, 'analytics:topServers') || [];
+      const topServers = assertOk(resolvedTopServersRes, 'analytics:topServers') || [];
       const campaigns = assertOk(campaignsRes, 'analytics:campaigns') || [];
       const allAdEvents = assertOk(resolvedAllAdEventsRes, 'analytics:allAdEvents') || [];
 
@@ -3803,6 +3995,7 @@ export function createSupabaseStore(
         if (!approvedServerId) {
           const uniqueSlug = await getUniqueSlug(String(sub.name), 'servers');
           const initialStage = resolveAutoEnabled() ? 0 : -1;
+          const { startsAt, endsAt } = computeListingWindow();
           const subInsertPayload: Record<string, unknown> = {
             owner_id: String(sub.user_id),
             category_id: sub.category_id != null ? Number(sub.category_id) : null,
@@ -3826,17 +4019,33 @@ export function createSupabaseStore(
             auto_boost_stage: initialStage,
             auto_votes: 0,
             auto_views: 0,
+            listing_status: 'active',
+            published_at: startsAt,
+            listing_starts_at: startsAt,
+            listing_ends_at: endsAt,
+            expired_at: null,
             is_demo: false,
           };
           let subInsRes = await supabase.from('servers').insert(subInsertPayload).select('id').single();
           if (isSchemaNotMigratedError(subInsRes.error)) {
             const {
-              auto_boost_stage: _abs,
-              auto_votes: _av,
-              auto_views: _avw,
-              ...fallbackPayload
+              listing_status: _ls,
+              published_at: _pa,
+              listing_starts_at: _lsa,
+              listing_ends_at: _lea,
+              expired_at: _ea,
+              ...withoutListingPayload
             } = subInsertPayload;
-            subInsRes = await supabase.from('servers').insert(fallbackPayload).select('id').single();
+            subInsRes = await supabase.from('servers').insert(withoutListingPayload).select('id').single();
+            if (isSchemaNotMigratedError(subInsRes.error)) {
+              const {
+                auto_boost_stage: _abs,
+                auto_votes: _av,
+                auto_views: _avw,
+                ...fallbackPayload
+              } = withoutListingPayload;
+              subInsRes = await supabase.from('servers').insert(fallbackPayload).select('id').single();
+            }
           }
           const inserted = assertSingle(subInsRes, 'reviewSubmission:insertServer');
           approvedServerId = Number(inserted.id);
@@ -3880,16 +4089,168 @@ export function createSupabaseStore(
     async listAdminServers() {
       await expireEndedSupabaseAds();
       const supabase = client();
-      const rows =
-        assertOk(
-          await supabase
-            .from('servers')
-            .select('*')
-            .order('is_demo', { ascending: true })
-            .order('created_at', { ascending: false }),
-          'listAdminServers'
-        ) || [];
-      return rows.map((r) => formatAdminServerRow(r as Record<string, unknown>));
+      let rowsRes = await supabase
+        .from('servers')
+        .select('*')
+        .eq('listing_status', 'active')
+        .order('is_demo', { ascending: true })
+        .order('created_at', { ascending: false });
+      if (isSchemaNotMigratedError(rowsRes.error)) {
+        rowsRes = await supabase
+          .from('servers')
+          .select('*')
+          .order('is_demo', { ascending: true })
+          .order('created_at', { ascending: false });
+      }
+      const rows = (assertOk(rowsRes, 'listAdminServers') || []).filter((r) =>
+        isServerListingActiveRow(r as Record<string, unknown>)
+      );
+      const userMap = await fetchUsersMap(
+        rows.map((r) => (r.owner_id != null ? String(r.owner_id) : ''))
+      );
+      return rows.map((r) =>
+        formatAdminServerRow(
+          r as Record<string, unknown>,
+          r.owner_id != null ? userMap.get(String(r.owner_id)) : undefined
+        )
+      );
+    },
+
+    async listAdminExpiredServers(filters: ExpiredServerListFilters) {
+      await expireEndedSupabaseAds();
+      const supabase = client();
+      const q = String(filters.q || '').trim().toLowerCase();
+      const sort: ExpiredServerSort = filters.sort || 'expired_desc';
+      const limit = Math.min(50, Math.max(1, Number(filters.limit || 12)));
+      const page = Math.max(1, Number(filters.page || 1));
+
+      const res = await supabase
+        .from('servers')
+        .select('*')
+        .eq('listing_status', 'expired');
+      if (isSchemaNotMigratedError(res.error)) {
+        return {
+          servers: [],
+          pagination: { page: 1, limit, total: 0, totalPages: 1 },
+        };
+      }
+      const rawRows = (assertOk(res, 'listAdminExpiredServers') || []) as Array<
+        Record<string, unknown>
+      >;
+      const userMap = await fetchUsersMap(
+        rawRows.map((r) => (r.owner_id != null ? String(r.owner_id) : ''))
+      );
+      const enriched = rawRows.map((r) =>
+        formatAdminServerRow(
+          r,
+          r.owner_id != null ? userMap.get(String(r.owner_id)) : undefined
+        )
+      );
+
+      const filtered = q
+        ? enriched.filter((s) => {
+            const hay = [
+              s.name,
+              s.server_type,
+              s.slug,
+              s.owner_username || '',
+              s.owner_email || '',
+              s.owner_full_name || '',
+            ]
+              .join(' ')
+              .toLowerCase();
+            return hay.includes(q);
+          })
+        : enriched;
+
+      const tsOrZero = (val: string | null | undefined): number => {
+        if (!val) return 0;
+        const ms = parseTimestampUtcMs(val);
+        return ms ?? 0;
+      };
+
+      const sorted = [...filtered].sort((a, b) => {
+        if (sort === 'expired_asc') {
+          const diff =
+            tsOrZero(a.expired_at || a.listing_ends_at || a.created_at) -
+            tsOrZero(b.expired_at || b.listing_ends_at || b.created_at);
+          return diff !== 0 ? diff : Number(a.id) - Number(b.id);
+        }
+        if (sort === 'published_desc') {
+          const diff =
+            tsOrZero(b.published_at || b.listing_starts_at || b.created_at) -
+            tsOrZero(a.published_at || a.listing_starts_at || a.created_at);
+          return diff !== 0 ? diff : Number(b.id) - Number(a.id);
+        }
+        if (sort === 'votes_desc') {
+          const diff = b.votes - a.votes;
+          return diff !== 0 ? diff : Number(b.id) - Number(a.id);
+        }
+        if (sort === 'views_desc') {
+          const diff = b.detail_views - a.detail_views;
+          return diff !== 0 ? diff : Number(b.id) - Number(a.id);
+        }
+        if (sort === 'name_asc') {
+          const cmp = a.name.localeCompare(b.name, 'tr');
+          return cmp !== 0 ? cmp : Number(a.id) - Number(b.id);
+        }
+        // default: expired_desc
+        const diff =
+          tsOrZero(b.expired_at || b.listing_ends_at || b.created_at) -
+          tsOrZero(a.expired_at || a.listing_ends_at || a.created_at);
+        return diff !== 0 ? diff : Number(b.id) - Number(a.id);
+      });
+
+      const total = sorted.length;
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const safePage = Math.min(page, totalPages);
+      const offset = (safePage - 1) * limit;
+
+      return {
+        servers: sorted.slice(offset, offset + limit),
+        pagination: { page: safePage, limit, total, totalPages },
+      };
+    },
+
+    async republishExpiredServer(id) {
+      const idNum = toPositiveInt(id);
+      if (!idNum) return null;
+      const supabase = client();
+      const existing = assertOk(
+        await supabase.from('servers').select('*').eq('id', idNum).maybeSingle(),
+        'republishExpiredServer:get'
+      ) as Record<string, unknown> | null;
+      if (!existing) return null;
+
+      const { startsAt, endsAt } = computeListingWindow();
+      const firstPublishedAt =
+        (existing.published_at ? String(existing.published_at) : null) ||
+        (existing.listing_starts_at ? String(existing.listing_starts_at) : null) ||
+        startsAt;
+
+      const updRes = await supabase
+        .from('servers')
+        .update({
+          listing_status: 'active',
+          published_at: firstPublishedAt,
+          listing_starts_at: startsAt,
+          listing_ends_at: endsAt,
+          expired_at: null,
+        })
+        .eq('id', idNum)
+        .select('*')
+        .single();
+      const updated = assertSingle(updRes, 'republishExpiredServer:update') as Record<
+        string,
+        unknown
+      >;
+      const userMap = await fetchUsersMap(
+        updated.owner_id != null ? [String(updated.owner_id)] : []
+      );
+      return formatAdminServerRow(
+        updated,
+        updated.owner_id != null ? userMap.get(String(updated.owner_id)) : undefined
+      );
     },
 
     async createAdminServer(adminId, input) {
@@ -3909,7 +4270,7 @@ export function createSupabaseStore(
               ? 'featured'
               : 'none';
       const flags = tierToFlags(tier);
-      const nowIso = new Date().toISOString();
+      const { startsAt: nowIso, endsAt: listingEndsAt } = computeListingWindow();
       const durationDays =
         input.package_duration_days != null && Number(input.package_duration_days) > 0
           ? Math.round(Number(input.package_duration_days))
@@ -3951,21 +4312,37 @@ export function createSupabaseStore(
         auto_boost_stage: initialStage,
         auto_votes: 0,
         auto_views: 0,
+        listing_status: 'active',
+        published_at: nowIso,
+        listing_starts_at: nowIso,
+        listing_ends_at: listingEndsAt,
+        expired_at: null,
         is_demo: false,
       };
 
       let insRes = await supabase.from('servers').insert(insertPayload).select('*').single();
       if (isSchemaNotMigratedError(insRes.error)) {
         const {
-          package_tier: _pt,
-          package_starts_at: _ps,
-          package_ends_at: _pe,
-          auto_boost_stage: _abs,
-          auto_votes: _av,
-          auto_views: _avw,
-          ...fallbackPayload
+          listing_status: _ls,
+          published_at: _pa,
+          listing_starts_at: _lsa,
+          listing_ends_at: _lea,
+          expired_at: _ea,
+          ...withoutListingPayload
         } = insertPayload;
-        insRes = await supabase.from('servers').insert(fallbackPayload).select('*').single();
+        insRes = await supabase.from('servers').insert(withoutListingPayload).select('*').single();
+        if (isSchemaNotMigratedError(insRes.error)) {
+          const {
+            package_tier: _pt,
+            package_starts_at: _ps,
+            package_ends_at: _pe,
+            auto_boost_stage: _abs,
+            auto_votes: _av,
+            auto_views: _avw,
+            ...fallbackPayload
+          } = withoutListingPayload;
+          insRes = await supabase.from('servers').insert(fallbackPayload).select('*').single();
+        }
       }
       const created = assertOk(insRes, 'createAdminServer:insert');
       return formatAdminServerRow(created as Record<string, unknown>);

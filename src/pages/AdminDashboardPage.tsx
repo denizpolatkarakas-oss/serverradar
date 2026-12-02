@@ -6,12 +6,15 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCheck,
   Clock,
   Compass,
   CreditCard,
   Crown,
   Database,
+  Eye,
   FolderTree,
   Headset,
   ImagePlus,
@@ -23,6 +26,8 @@ import {
   PauseCircle,
   PlayCircle,
   Plus,
+  RefreshCw,
+  Search,
   Server,
   ShieldAlert,
   ShoppingBag,
@@ -87,6 +92,7 @@ type AdminTab =
   | 'support'
   | 'submissions'
   | 'servers'
+  | 'expired_servers'
   | 'categories'
   | 'orders'
   | 'ad_prices'
@@ -133,6 +139,27 @@ export function AdminDashboardPage() {
   const [editingServer, setEditingServer] = useState<
     (Partial<ServerItem> & { package_duration_days?: number | string }) | null
   >(null);
+
+  // Expired servers tab state
+  const [expiredServers, setExpiredServers] = useState<ServerItem[]>([]);
+  const [expiredTotal, setExpiredTotal] = useState(0);
+  const [expiredPage, setExpiredPage] = useState(1);
+  const [expiredTotalPages, setExpiredTotalPages] = useState(1);
+  const [expiredLoading, setExpiredLoading] = useState(false);
+  const [expiredSearchInput, setExpiredSearchInput] = useState('');
+  const [expiredSearch, setExpiredSearch] = useState('');
+  const [expiredSort, setExpiredSort] = useState<
+    'expired_desc' | 'expired_asc' | 'published_desc' | 'votes_desc' | 'views_desc' | 'name_asc'
+  >('expired_desc');
+  const [republishingServerId, setRepublishingServerId] = useState<EntityId | null>(null);
+  const [deleteExpiredServerModal, setDeleteExpiredServerModal] = useState<{
+    id: EntityId;
+    name: string;
+    server_type: string;
+    votes: number;
+    detail_views: number;
+  } | null>(null);
+  const [deletingExpiredServerId, setDeletingExpiredServerId] = useState<EntityId | null>(null);
 
   // Category form state
   const [catName, setCatName] = useState('');
@@ -327,9 +354,48 @@ export function AdminDashboardPage() {
     }
   }, [user]);
 
+  const loadExpiredServers = useCallback(async () => {
+    if (!user || user.role !== 'admin') return;
+    setExpiredLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (expiredSearch.trim()) {
+        params.set('q', expiredSearch.trim());
+      }
+      params.set('sort', expiredSort);
+      params.set('page', String(expiredPage));
+      params.set('limit', '12');
+
+      const res = await apiRequest<{
+        servers: ServerItem[];
+        pagination?: {
+          page: number;
+          limit: number;
+          total: number;
+          totalPages: number;
+        };
+      }>(`/api/admin/servers/expired?${params.toString()}`, { cache: 'no-store' });
+
+      setExpiredServers(res.servers || []);
+      setExpiredTotal(Number(res.pagination?.total ?? 0));
+      setExpiredTotalPages(Math.max(1, Number(res.pagination?.totalPages ?? 1)));
+    } catch (err) {
+      setActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Süresi dolan sunucular yüklenemedi.',
+      });
+    } finally {
+      setExpiredLoading(false);
+    }
+  }, [user, expiredSearch, expiredSort, expiredPage]);
+
   useEffect(() => {
     loadAllAdminData();
   }, [loadAllAdminData]);
+
+  useEffect(() => {
+    loadExpiredServers();
+  }, [loadExpiredServers]);
 
   useEffect(() => {
     if (!user || user.role !== 'admin' || tab === 'support') return;
@@ -497,7 +563,7 @@ export function AdminDashboardPage() {
         notify('ok', 'Yeni sunucu doğrudan yayına eklendi.');
       }
       setEditingServer(null);
-      await loadAllAdminData();
+      await Promise.all([loadAllAdminData(), loadExpiredServers()]);
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Sunucu kaydedilemedi.');
     }
@@ -507,9 +573,44 @@ export function AdminDashboardPage() {
     try {
       await apiRequest(`/api/admin/servers/${id}`, { method: 'DELETE' });
       notify('ok', 'Sunucu silindi.');
-      await loadAllAdminData();
+      await Promise.all([loadAllAdminData(), loadExpiredServers()]);
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Silinemedi.');
+    }
+  };
+
+  const handleRepublishExpiredServer = async (srv: ServerItem) => {
+    setRepublishingServerId(srv.id);
+    try {
+      const res = await apiRequest<{ message: string; server: ServerItem }>(
+        `/api/admin/servers/${srv.id}/republish`,
+        { method: 'POST' }
+      );
+      notify(
+        'ok',
+        res.message || `${srv.name} sunucusu 14 günlük yeni yayın süresiyle yeniden yayına alındı.`
+      );
+      await Promise.all([loadAllAdminData(), loadExpiredServers()]);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Sunucu yeniden yayına alınamadı.');
+    } finally {
+      setRepublishingServerId(null);
+    }
+  };
+
+  const handleConfirmDeleteExpiredServer = async () => {
+    if (!deleteExpiredServerModal) return;
+    const target = deleteExpiredServerModal;
+    setDeletingExpiredServerId(target.id);
+    try {
+      await apiRequest(`/api/admin/servers/${target.id}`, { method: 'DELETE' });
+      setDeleteExpiredServerModal(null);
+      notify('ok', `${target.name} sunucusu kalıcı olarak silindi.`);
+      await Promise.all([loadAllAdminData(), loadExpiredServers()]);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Sunucu kalıcı olarak silinemedi.');
+    } finally {
+      setDeletingExpiredServerId(null);
     }
   };
 
@@ -1266,6 +1367,7 @@ export function AdminDashboardPage() {
     { id: 'support', label: 'Canlı Destek', icon: Headset, count: supportBadgeCount },
     { id: 'submissions', label: 'Sunucu Başvuruları', icon: ClipboardCheck, count: pendingSubmissionsCount },
     { id: 'servers', label: 'Sunucular', icon: Server },
+    { id: 'expired_servers', label: 'Süresi Dolan Sunucular', icon: Clock, count: expiredTotal },
     { id: 'categories', label: 'Kategoriler', icon: FolderTree },
     { id: 'orders', label: 'Reklam Siparişleri', icon: ShoppingBag, count: pendingAdOrdersCount },
     { id: 'ad_prices', label: 'Reklam Fiyatları', icon: Banknote },
@@ -1357,7 +1459,10 @@ export function AdminDashboardPage() {
           </div>
           <button
             type="button"
-            onClick={loadAllAdminData}
+            onClick={() => {
+              loadAllAdminData();
+              loadExpiredServers();
+            }}
             className="px-3.5 py-2 rounded-lg bg-[#12151F] border border-white/[0.08] text-xs text-[#E8E6E1] hover:border-[#D4AF37] cursor-pointer"
           >
             Verileri Yenile
@@ -1786,175 +1891,266 @@ export function AdminDashboardPage() {
                     </tbody>
                   </table>
                 </div>
+              </div>
+            )}
 
-                {/* Server Edit/Add Modal */}
-                {editingServer && (
-                  <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+            {/* TAB 3B: EXPIRED SERVERS */}
+            {tab === 'expired_servers' && (
+              <div className="space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-sm font-semibold text-[#F5F2EB]">
+                      Süresi Dolan Sunucular ({expiredTotal})
+                    </h2>
+                    <p className="text-xs text-[#9A958C] mt-0.5">
+                      14 günlük yayın süresi dolduğu için otomatik yayından kaldırılan sunucular. Tüm istatistikleri korunur.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <form
-                      onSubmit={handleSaveServerModal}
-                      className="max-w-xl w-full rounded-xl bg-[#101218] border border-white/[0.12] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        setExpiredPage(1);
+                        setExpiredSearch(expiredSearchInput.trim());
+                      }}
+                      className="flex items-center gap-1.5"
                     >
-                      <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
-                        {editingServer.id ? 'Sunucu Düzenle' : 'Yeni Sunucu Ekle'}
-                      </h3>
-                      <div className="grid grid-cols-2 gap-3">
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-[#7D786F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
                           type="text"
-                          required
-                          placeholder="Sunucu Adı"
-                          value={editingServer.name || ''}
-                          onChange={(e) =>
-                            setEditingServer({ ...editingServer, name: e.target.value })
-                          }
-                          className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                        />
-                        <select
-                          value={editingServer.server_type || 'Emek'}
-                          onChange={(e) =>
-                            setEditingServer({ ...editingServer, server_type: e.target.value })
-                          }
-                          className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                        >
-                          {categories.map((c) => (
-                            <option key={c.id} value={c.name}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="grid grid-cols-3 gap-3">
-                        <input
-                          type="text"
-                          placeholder="Seviye (1-105)"
-                          value={editingServer.level_range || ''}
-                          onChange={(e) =>
-                            setEditingServer({ ...editingServer, level_range: e.target.value })
-                          }
-                          className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                        />
-                        <select
-                          value={editingServer.status || 'online'}
-                          onChange={(e) =>
-                            setEditingServer({
-                              ...editingServer,
-                              status: e.target.value as ServerItem['status'],
-                            })
-                          }
-                          className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                        >
-                          <option value="online">Çevrimiçi</option>
-                          <option value="upcoming">Yaklaşan</option>
-                          <option value="closed">Kapalı</option>
-                        </select>
-                        <input
-                          type="datetime-local"
-                          value={editingServer.opening_date || ''}
-                          onChange={(e) =>
-                            setEditingServer({ ...editingServer, opening_date: e.target.value })
-                          }
-                          className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                          value={expiredSearchInput}
+                          onChange={(e) => setExpiredSearchInput(e.target.value)}
+                          placeholder="Sunucu veya sahip ara..."
+                          className="w-56 sm:w-64 rounded-lg bg-[#101218] border border-white/[0.1] pl-8 pr-3 py-2 text-xs text-white placeholder-[#7D786F] focus:outline-none focus:border-[#D4AF37]/60"
                         />
                       </div>
-                      <input
-                        type="text"
-                        required
-                        placeholder="Kısa Açıklama"
-                        value={editingServer.short_description || ''}
-                        onChange={(e) =>
-                          setEditingServer({ ...editingServer, short_description: e.target.value })
-                        }
-                        className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                      />
-                      <textarea
-                        rows={3}
-                        placeholder="Detaylı Açıklama"
-                        value={editingServer.description || ''}
-                        onChange={(e) =>
-                          setEditingServer({ ...editingServer, description: e.target.value })
-                        }
-                        className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                      />
-                      <div className="grid grid-cols-2 gap-3">
-                        <input
-                          type="url"
-                          required
-                          placeholder="Web Sitesi (https://)"
-                          value={editingServer.website_url || ''}
-                          onChange={(e) =>
-                            setEditingServer({ ...editingServer, website_url: e.target.value })
-                          }
-                          className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                        />
-                        <input
-                          type="url"
-                          required
-                          placeholder="Discord (https://)"
-                          value={editingServer.discord_url || ''}
-                          onChange={(e) =>
-                            setEditingServer({ ...editingServer, discord_url: e.target.value })
-                          }
-                          className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                        />
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-white/[0.06]">
-                        <div>
-                          <label className="block text-[11px] text-[#9A958C] mb-1">
-                            Sunucu Paketi
-                          </label>
-                          <select
-                            value={editingServer.package_tier || 'none'}
-                            onChange={(e) =>
-                              setEditingServer({
-                                ...editingServer,
-                                package_tier: e.target.value as ServerPackageTier,
-                              })
-                            }
-                            className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                          >
-                            <option value="none">Normal (Paketsiz)</option>
-                            <option value="featured">Öne Çıkan</option>
-                            <option value="premium">Premium</option>
-                          </select>
-                        </div>
-                        {(editingServer.package_tier === 'featured' ||
-                          editingServer.package_tier === 'premium') && (
-                          <div>
-                            <label className="block text-[11px] text-[#9A958C] mb-1">
-                              Süre (Gün · Boş bırakılırsa paket varsayılanı)
-                            </label>
-                            <input
-                              type="number"
-                              min={1}
-                              max={3650}
-                              placeholder="Örn: 14"
-                              value={editingServer.package_duration_days ?? ''}
-                              onChange={(e) =>
-                                setEditingServer({
-                                  ...editingServer,
-                                  package_duration_days: e.target.value,
-                                })
-                              }
-                              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs font-mono-tabular text-white"
-                            />
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex justify-end gap-2 pt-2">
+                      <button
+                        type="submit"
+                        className="px-3 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer hover:bg-[#E8C966]"
+                      >
+                        Ara
+                      </button>
+                      {(expiredSearch || expiredSearchInput) && (
                         <button
                           type="button"
-                          onClick={() => setEditingServer(null)}
-                          className="px-4 py-2 rounded-lg bg-[#161A24] text-xs text-[#D1CCC2] cursor-pointer"
+                          onClick={() => {
+                            setExpiredSearchInput('');
+                            setExpiredSearch('');
+                            setExpiredPage(1);
+                          }}
+                          className="px-2.5 py-2 rounded-lg bg-[#161A24] border border-white/[0.08] text-xs text-[#D1CCC2] hover:text-white cursor-pointer"
                         >
-                          İptal
+                          Temizle
                         </button>
-                        <button
-                          type="submit"
-                          className="px-5 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
-                        >
-                          Kaydet
-                        </button>
-                      </div>
+                      )}
                     </form>
+
+                    <select
+                      value={expiredSort}
+                      onChange={(e) => {
+                        setExpiredSort(
+                          e.target.value as
+                            | 'expired_desc'
+                            | 'expired_asc'
+                            | 'published_desc'
+                            | 'votes_desc'
+                            | 'views_desc'
+                            | 'name_asc'
+                        );
+                        setExpiredPage(1);
+                      }}
+                      className="rounded-lg bg-[#101218] border border-white/[0.1] px-3 py-2 text-xs text-[#E8E6E1] focus:outline-none focus:border-[#D4AF37]/60"
+                    >
+                      <option value="expired_desc">En Son Süresi Dolanlar</option>
+                      <option value="expired_asc">İlk Süresi Dolanlar</option>
+                      <option value="published_desc">En Yeni Yayınlananlar</option>
+                      <option value="votes_desc">En Çok Oy Alanlar</option>
+                      <option value="views_desc">En Çok Görüntülenenler</option>
+                      <option value="name_asc">Alfabetik (A-Z)</option>
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={loadExpiredServers}
+                      disabled={expiredLoading}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#161A24] border border-white/[0.08] text-xs text-[#D1CCC2] hover:border-white/20 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${expiredLoading ? 'animate-spin' : ''}`} />
+                      <span>Yenile</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-[#101218] border border-white/[0.08] overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[#0B0D13] text-[#9A958C]">
+                      <tr>
+                        <th className="px-4 py-3 font-medium">Sunucu Adı</th>
+                        <th className="px-4 py-3 font-medium">Sunucu Sahibi</th>
+                        <th className="px-4 py-3 font-medium">İlk Yayın Tarihi</th>
+                        <th className="px-4 py-3 font-medium">Yayın Bitiş Tarihi</th>
+                        <th className="px-4 py-3 font-medium">Süresinin Dolduğu Tarih</th>
+                        <th className="px-4 py-3 font-medium">Oy &amp; Görüntülenme</th>
+                        <th className="px-4 py-3 font-medium">Sunucu Durumu</th>
+                        <th className="px-4 py-3 font-medium text-right">İşlemler</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.05]">
+                      {expiredLoading && expiredServers.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="px-4 py-10 text-center text-[#9A958C]">
+                            Süresi dolan sunucular yükleniyor...
+                          </td>
+                        </tr>
+                      ) : expiredServers.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="px-4 py-10 text-center text-[#9A958C]">
+                            {expiredSearch
+                              ? 'Arama kriterinize uygun süresi dolmuş sunucu bulunamadı.'
+                              : 'Şu anda 14 günlük yayın süresi dolmuş sunucu bulunmuyor.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        expiredServers.map((srv) => {
+                          const tier: ServerPackageTier =
+                            srv.package_tier ??
+                            (srv.is_sponsored ? 'premium' : srv.is_featured ? 'featured' : 'none');
+                          const ownerPrimary =
+                            srv.owner_full_name ||
+                            (srv.owner_username ? `@${srv.owner_username}` : 'Sahip bilgisi yok');
+                          const ownerSecondary =
+                            srv.owner_username && srv.owner_full_name
+                              ? `@${srv.owner_username}${srv.owner_email ? ` · ${srv.owner_email}` : ''}`
+                              : srv.owner_email || null;
+
+                          return (
+                            <tr key={srv.id} className="hover:bg-white/[0.02]">
+                              <td className="px-4 py-3">
+                                <div className="font-medium text-[#F5F2EB]">{srv.name}</div>
+                                <div className="text-[11px] text-[#7D786F]">
+                                  {srv.server_type} · {srv.level_range}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3">
+                                <div className="text-[#E8E6E1]">{ownerPrimary}</div>
+                                {ownerSecondary && (
+                                  <div className="text-[11px] text-[#7D786F] truncate max-w-[190px]">
+                                    {ownerSecondary}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 font-mono-tabular text-[#D1CCC2] whitespace-nowrap">
+                                {srv.published_at ? formatDateTimeTr(srv.published_at) : '—'}
+                              </td>
+                              <td className="px-4 py-3 font-mono-tabular text-[#D1CCC2] whitespace-nowrap">
+                                {srv.listing_ends_at ? formatDateTimeTr(srv.listing_ends_at) : '—'}
+                              </td>
+                              <td className="px-4 py-3 font-mono-tabular text-amber-300 whitespace-nowrap">
+                                {srv.expired_at ? formatDateTimeTr(srv.expired_at) : '—'}
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap">
+                                <div className="font-mono-tabular text-[#F5F2EB]">
+                                  {(srv.votes || 0).toLocaleString('tr-TR')} oy
+                                </div>
+                                <div className="font-mono-tabular text-[11px] text-[#9A958C]">
+                                  {(srv.detail_views || 0).toLocaleString('tr-TR')} görüntülenme
+                                </div>
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap">
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] font-medium">
+                                  Süresi Doldu
+                                </span>
+                                <div className="text-[11px] text-[#9A958C] mt-1">
+                                  {getStatusLabel(srv.status)}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3 text-right">
+                                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={republishingServerId === srv.id}
+                                    onClick={() => handleRepublishExpiredServer(srv)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                                  >
+                                    <RefreshCw
+                                      className={`w-3 h-3 ${republishingServerId === srv.id ? 'animate-spin' : ''}`}
+                                    />
+                                    <span>
+                                      {republishingServerId === srv.id
+                                        ? 'Yayına Alınıyor...'
+                                        : 'Yeniden Yayına Al'}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingServer({
+                                        ...srv,
+                                        package_tier: tier,
+                                        package_duration_days: '',
+                                        opening_date: toIstanbulDateTimeLocal(srv.opening_date),
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] text-[11px] font-medium hover:border-[#D4AF37]/50 cursor-pointer"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    <span>Sunucuyu Görüntüle</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDeleteExpiredServerModal({
+                                        id: srv.id,
+                                        name: srv.name,
+                                        server_type: srv.server_type,
+                                        votes: srv.votes || 0,
+                                        detail_views: srv.detail_views || 0,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] font-medium hover:bg-rose-600 hover:text-white cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Kalıcı Sil</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {expiredTotalPages > 1 && (
+                  <div className="flex items-center justify-between rounded-xl bg-[#101218] border border-white/[0.08] px-4 py-3 text-xs">
+                    <span className="text-[#9A958C]">
+                      Toplam <span className="font-mono-tabular text-[#F5F2EB]">{expiredTotal}</span> kayıt · Sayfa{' '}
+                      <span className="font-mono-tabular text-[#E8C966]">{expiredPage}</span> /{' '}
+                      <span className="font-mono-tabular">{expiredTotalPages}</span>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={expiredPage <= 1 || expiredLoading}
+                        onClick={() => setExpiredPage((p) => Math.max(1, p - 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#161A24] border border-white/[0.08] text-[#D1CCC2] hover:border-white/25 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>Önceki</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={expiredPage >= expiredTotalPages || expiredLoading}
+                        onClick={() => setExpiredPage((p) => Math.min(expiredTotalPages, p + 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#161A24] border border-white/[0.08] text-[#D1CCC2] hover:border-white/25 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <span>Sonraki</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -4359,6 +4555,209 @@ export function AdminDashboardPage() {
         )}
       </div>
 
+      {/* Server Edit/Add Modal (accessible from both active Servers and Expired Servers tabs) */}
+      {editingServer && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveServerModal}
+            className="max-w-xl w-full rounded-xl bg-[#101218] border border-white/[0.12] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-lg font-bold text-[#F5F2EB]">
+                {editingServer.id ? 'Sunucu Detayı / Düzenle' : 'Yeni Sunucu Ekle'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingServer(null)}
+                className="text-[#9A958C] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {editingServer.listing_status === 'expired' && (
+              <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-3 space-y-1.5 text-xs">
+                <div className="font-semibold text-amber-300">
+                  Bu sunucunun 14 günlük yayın süresi dolmuş (yayından kaldırıldı).
+                </div>
+                <div className="text-[#D1CCC2] grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[11px] font-mono-tabular">
+                  <div>
+                    İlk Yayın: {editingServer.published_at ? formatDateTimeTr(editingServer.published_at) : '—'}
+                  </div>
+                  <div>
+                    Bitiş: {editingServer.listing_ends_at ? formatDateTimeTr(editingServer.listing_ends_at) : '—'}
+                  </div>
+                  <div>
+                    Dolum: {editingServer.expired_at ? formatDateTimeTr(editingServer.expired_at) : '—'}
+                  </div>
+                </div>
+                <div className="text-[11px] text-[#9A958C]">
+                  Değişiklikleri kaydetmek sunucuyu otomatik yayına almaz. Yeniden yayınlamak için &quot;Yeniden Yayına Al&quot; işlemini kullanın.
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="text"
+                required
+                placeholder="Sunucu Adı"
+                value={editingServer.name || ''}
+                onChange={(e) =>
+                  setEditingServer({ ...editingServer, name: e.target.value })
+                }
+                className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+              />
+              <select
+                value={editingServer.server_type || 'Emek'}
+                onChange={(e) =>
+                  setEditingServer({ ...editingServer, server_type: e.target.value })
+                }
+                className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+              >
+                {categories.map((c) => (
+                  <option key={c.id} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <input
+                type="text"
+                placeholder="Seviye (1-105)"
+                value={editingServer.level_range || ''}
+                onChange={(e) =>
+                  setEditingServer({ ...editingServer, level_range: e.target.value })
+                }
+                className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+              />
+              <select
+                value={editingServer.status || 'online'}
+                onChange={(e) =>
+                  setEditingServer({
+                    ...editingServer,
+                    status: e.target.value as ServerItem['status'],
+                  })
+                }
+                className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+              >
+                <option value="online">Çevrimiçi</option>
+                <option value="upcoming">Yaklaşan</option>
+                <option value="closed">Kapalı</option>
+              </select>
+              <input
+                type="datetime-local"
+                value={editingServer.opening_date || ''}
+                onChange={(e) =>
+                  setEditingServer({ ...editingServer, opening_date: e.target.value })
+                }
+                className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+              />
+            </div>
+            <input
+              type="text"
+              required
+              placeholder="Kısa Açıklama"
+              value={editingServer.short_description || ''}
+              onChange={(e) =>
+                setEditingServer({ ...editingServer, short_description: e.target.value })
+              }
+              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+            />
+            <textarea
+              rows={3}
+              placeholder="Detaylı Açıklama"
+              value={editingServer.description || ''}
+              onChange={(e) =>
+                setEditingServer({ ...editingServer, description: e.target.value })
+              }
+              className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="url"
+                required
+                placeholder="Web Sitesi (https://)"
+                value={editingServer.website_url || ''}
+                onChange={(e) =>
+                  setEditingServer({ ...editingServer, website_url: e.target.value })
+                }
+                className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+              />
+              <input
+                type="url"
+                required
+                placeholder="Discord (https://)"
+                value={editingServer.discord_url || ''}
+                onChange={(e) =>
+                  setEditingServer({ ...editingServer, discord_url: e.target.value })
+                }
+                className="rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-white/[0.06]">
+              <div>
+                <label className="block text-[11px] text-[#9A958C] mb-1">
+                  Sunucu Paketi
+                </label>
+                <select
+                  value={editingServer.package_tier || 'none'}
+                  onChange={(e) =>
+                    setEditingServer({
+                      ...editingServer,
+                      package_tier: e.target.value as ServerPackageTier,
+                    })
+                  }
+                  className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                >
+                  <option value="none">Normal (Paketsiz)</option>
+                  <option value="featured">Öne Çıkan</option>
+                  <option value="premium">Premium</option>
+                </select>
+              </div>
+              {(editingServer.package_tier === 'featured' ||
+                editingServer.package_tier === 'premium') && (
+                <div>
+                  <label className="block text-[11px] text-[#9A958C] mb-1">
+                    Süre (Gün · Boş bırakılırsa paket varsayılanı)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    placeholder="Örn: 14"
+                    value={editingServer.package_duration_days ?? ''}
+                    onChange={(e) =>
+                      setEditingServer({
+                        ...editingServer,
+                        package_duration_days: e.target.value,
+                      })
+                    }
+                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs font-mono-tabular text-white"
+                  />
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingServer(null)}
+                className="px-4 py-2 rounded-lg bg-[#161A24] text-xs text-[#D1CCC2] cursor-pointer"
+              >
+                İptal
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+              >
+                Kaydet
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* In-App Rejection Reason Modal */}
       {rejectModal && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
@@ -4458,6 +4857,66 @@ export function AdminDashboardPage() {
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>{deletingOrderId === deleteOrderModal.id ? 'Siliniyor...' : 'Sil'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Permanent Delete Expired Server Confirmation Modal */}
+      {deleteExpiredServerModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="max-w-md w-full rounded-xl bg-[#101218] border border-rose-500/30 p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-rose-400">
+                <Trash2 className="w-4 h-4" />
+                <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                  Sunucuyu Kalıcı Olarak Sil
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={deletingExpiredServerId === deleteExpiredServerModal.id}
+                onClick={() => setDeleteExpiredServerModal(null)}
+                className="text-[#9A958C] hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <p className="text-sm text-[#E8E6E1]">
+                Bu süresi dolmuş sunucuyu ve tüm kayıtlı istatistiklerini veritabanından kalıcı olarak silmek istediğinize emin misiniz? Bu işlem geri alınamaz.
+              </p>
+              <div className="rounded-lg bg-[#08090D] border border-white/[0.08] px-3 py-2.5 text-xs text-[#9A958C] space-y-1">
+                <div className="font-semibold text-[#E8C966]">{deleteExpiredServerModal.name}</div>
+                <div className="font-mono-tabular text-[11px]">
+                  {deleteExpiredServerModal.server_type} ·{' '}
+                  {deleteExpiredServerModal.votes.toLocaleString('tr-TR')} oy ·{' '}
+                  {deleteExpiredServerModal.detail_views.toLocaleString('tr-TR')} görüntülenme
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingExpiredServerId === deleteExpiredServerModal.id}
+                onClick={() => setDeleteExpiredServerModal(null)}
+                className="px-4 py-2 rounded-lg bg-[#161A24] border border-white/[0.08] text-xs text-[#D1CCC2] hover:border-white/25 cursor-pointer disabled:opacity-50"
+              >
+                İptal
+              </button>
+              <button
+                type="button"
+                disabled={deletingExpiredServerId === deleteExpiredServerModal.id}
+                onClick={handleConfirmDeleteExpiredServer}
+                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>
+                  {deletingExpiredServerId === deleteExpiredServerModal.id
+                    ? 'Siliniyor...'
+                    : 'Kalıcı Olarak Sil'}
+                </span>
               </button>
             </div>
           </div>

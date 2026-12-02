@@ -67,6 +67,11 @@ export function initializeDatabase(): void {
       auto_boost_stage INTEGER NOT NULL DEFAULT 0,
       auto_votes INTEGER NOT NULL DEFAULT 0,
       auto_views INTEGER NOT NULL DEFAULT 0,
+      listing_status TEXT NOT NULL DEFAULT 'active' CHECK (listing_status IN ('active', 'expired')),
+      published_at TEXT,
+      listing_starts_at TEXT,
+      listing_ends_at TEXT,
+      expired_at TEXT,
       is_demo INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -430,6 +435,7 @@ export function initializeDatabase(): void {
   seedInitialData();
   migrateSqliteServerInitialMetrics();
   migrateSqliteServerAutoMetricsV2();
+  migrateSqliteServerListingExpiry();
 }
 
 function migrateSqliteDiscoveryV2Columns(): void {
@@ -2286,6 +2292,55 @@ export function migrateSqliteServerAutoMetricsV2(targetDb: DatabaseSync = db): v
     // mevcut oy ve gösterim sayıları korunur.
     targetDb.exec('UPDATE servers SET auto_boost_stage = -1 WHERE auto_boost_stage = 0;');
     targetDb.prepare("INSERT INTO schema_migrations (key) VALUES ('server_auto_metrics_v2')").run();
+    targetDb.exec('COMMIT;');
+  } catch (err) {
+    targetDb.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+export function migrateSqliteServerListingExpiry(targetDb: DatabaseSync = db): void {
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      key TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  const srvCols = targetDb.prepare('PRAGMA table_info(servers)').all() as Array<{ name: string }>;
+  const srvSet = new Set(srvCols.map((c) => c.name));
+  const additions: Array<[string, string]> = [
+    ['listing_status', "TEXT NOT NULL DEFAULT 'active' CHECK (listing_status IN ('active', 'expired'))"],
+    ['published_at', 'TEXT'],
+    ['listing_starts_at', 'TEXT'],
+    ['listing_ends_at', 'TEXT'],
+    ['expired_at', 'TEXT'],
+  ];
+
+  for (const [colName, colDef] of additions) {
+    if (!srvSet.has(colName)) {
+      targetDb.exec(`ALTER TABLE servers ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+
+  targetDb.exec(
+    'CREATE INDEX IF NOT EXISTS idx_servers_listing_expiry ON servers(listing_status, listing_ends_at);'
+  );
+  targetDb.exec(
+    'CREATE INDEX IF NOT EXISTS idx_servers_expired_at ON servers(listing_status, expired_at DESC);'
+  );
+
+  const alreadyApplied = targetDb
+    .prepare("SELECT key FROM schema_migrations WHERE key = 'server_listing_expiry_v1'")
+    .get() as { key: string } | undefined;
+  if (alreadyApplied) return;
+
+  targetDb.exec('BEGIN;');
+  try {
+    // Mevcut yayındaki sunucular geriye dönük değiştirilmez; listing_ends_at NULL kalır
+    // ve yeni otomatik 14 günlük kaldırma sistemine tabi tutulmazlar.
+    targetDb.exec("UPDATE servers SET listing_status = 'active' WHERE listing_status IS NULL OR listing_status = '';");
+    targetDb.prepare("INSERT INTO schema_migrations (key) VALUES ('server_listing_expiry_v1')").run();
     targetDb.exec('COMMIT;');
   } catch (err) {
     targetDb.exec('ROLLBACK;');

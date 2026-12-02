@@ -599,15 +599,23 @@ export function createSupabaseDiscoveryStore(
 
     async findCandidateMatchPool() {
       const sb = client();
-      const [cRes, sRes, csRes] = await Promise.all([
+      const [cRes, sResPrimary, csRes] = await Promise.all([
         sb
           .from('discovery_candidates')
           .select('*')
           .order('last_seen_at', { ascending: false })
           .limit(500),
-        sb.from('servers').select('id, name, slug, website_url, discord_url').limit(500),
+        sb
+          .from('servers')
+          .select('id, name, slug, website_url, discord_url')
+          .eq('listing_status', 'active')
+          .limit(500),
         sb.from('discovery_candidate_sources').select('*').limit(2000),
       ]);
+      const sRes =
+        sResPrimary.error && (sResPrimary.error.code === '42703' || sResPrimary.error.code === 'PGRST204')
+          ? await sb.from('servers').select('id, name, slug, website_url, discord_url').limit(500)
+          : sResPrimary;
       const cRows = (assertOk(cRes, 'matchPool:cands') || []) as Array<Record<string, unknown>>;
       const sRows = (assertOk(sRes, 'matchPool:srvs') || []) as Array<{
         id: number;
@@ -939,6 +947,8 @@ export function createSupabaseDiscoveryStore(
         null;
 
       const initialStage = resolveAutoEnabled() ? 0 : -1;
+      const listingStartsAt = new Date().toISOString();
+      const listingEndsAt = new Date(Date.now() + 14 * 86400000).toISOString();
       const insertPayload: Record<string, unknown> = {
         owner_id: String(adminId),
         category_id: matchedCat ? Number(matchedCat.id) : null,
@@ -962,21 +972,37 @@ export function createSupabaseDiscoveryStore(
         auto_boost_stage: initialStage,
         auto_votes: 0,
         auto_views: 0,
+        listing_status: 'active',
+        published_at: listingStartsAt,
+        listing_starts_at: listingStartsAt,
+        listing_ends_at: listingEndsAt,
+        expired_at: null,
         is_demo: false,
       };
       let insRes = await sb.from('servers').insert(insertPayload).select('id, slug').single();
       if (insRes.error && (insRes.error.code === '42703' || insRes.error.code === 'PGRST204')) {
         const {
-          auto_boost_stage: _abs,
-          auto_votes: _av,
-          auto_views: _avw,
-          ...fallbackPayload
+          listing_status: _ls,
+          published_at: _pa,
+          listing_starts_at: _lsa,
+          listing_ends_at: _lea,
+          expired_at: _ea,
+          ...withoutListingPayload
         } = insertPayload;
-        insRes = await sb.from('servers').insert(fallbackPayload).select('id, slug').single();
+        insRes = await sb.from('servers').insert(withoutListingPayload).select('id, slug').single();
+        if (insRes.error && (insRes.error.code === '42703' || insRes.error.code === 'PGRST204')) {
+          const {
+            auto_boost_stage: _abs,
+            auto_votes: _av,
+            auto_views: _avw,
+            ...fallbackPayload
+          } = withoutListingPayload;
+          insRes = await sb.from('servers').insert(fallbackPayload).select('id, slug').single();
+        }
       }
       const inserted = assertOk(insRes, 'publish:insertServer') as { id: number; slug: string };
 
-      const nowIso = new Date().toISOString();
+      const nowIso = listingStartsAt;
       assertOk(
         await sb
           .from('discovery_candidates')

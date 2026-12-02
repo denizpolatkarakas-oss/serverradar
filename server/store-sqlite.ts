@@ -37,8 +37,11 @@ import type {
   CreateAdOrderInput,
   DataStore,
   EntityId,
+  ExpiredServerListFilters,
+  ExpiredServerSort,
   PublicAdProductRecord,
   SellableAdProductKey,
+  ServerListingStatus,
   ServerPackageTier,
   ServerSubmissionInput,
   SupportConversationMode,
@@ -52,6 +55,16 @@ import type {
 import { isSupabaseConfigured } from './supabase.ts';
 
 const FIXED_AD_DURATION_DAYS = 7;
+const SERVER_LISTING_DURATION_DAYS = 14;
+const SERVER_LISTING_DURATION_MS = SERVER_LISTING_DURATION_DAYS * 86400000;
+
+function computeListingWindow(nowMs = Date.now()): { startsAt: string; endsAt: string } {
+  return {
+    startsAt: new Date(nowMs).toISOString(),
+    endsAt: new Date(nowMs + SERVER_LISTING_DURATION_MS).toISOString(),
+  };
+}
+
 const WIDE_BUNDLE_AREAS: AdAreaKey[] = ['top_banner', 'left_sidebar', 'right_sidebar'];
 const SELLABLE_PRODUCT_ORDER: SellableAdProductKey[] = [
   'wide_package',
@@ -269,7 +282,11 @@ function getIsoWeekKey(date: Date): string {
   return getIstanbulIsoWeekKey(date);
 }
 
-function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: number } {
+function expireEndedSqliteAds(): {
+  expiredCampaigns: number;
+  expiredPlacements: number;
+  expiredServers: number;
+} {
   const nowIso = new Date().toISOString();
   const campRes = db
     .prepare(
@@ -365,9 +382,23 @@ function expireEndedSqliteAds(): { expiredCampaigns: number; expiredPlacements: 
        AND datetime(package_ends_at) <= datetime(?)`
   ).run(nowIso);
 
+  // Soft-expire newly published servers whose 14-day listing window has elapsed
+  // (legacy servers with listing_ends_at IS NULL are never touched)
+  const srvRes = db
+    .prepare(
+      `UPDATE servers
+       SET listing_status = 'expired',
+           expired_at = COALESCE(expired_at, ?)
+       WHERE COALESCE(listing_status, 'active') = 'active'
+         AND listing_ends_at IS NOT NULL
+         AND datetime(listing_ends_at) <= datetime(?)`
+    )
+    .run(nowIso, nowIso);
+
   return {
     expiredCampaigns: Number(campRes.changes || 0),
     expiredPlacements: Number(placeRes.changes || 0),
+    expiredServers: Number(srvRes.changes || 0),
   };
 }
 
@@ -1155,6 +1186,11 @@ function formatServerRow(row: Record<string, unknown>) {
     votes: Number(row.votes || 0),
     detail_views: Number(row.detail_views || 0),
     is_demo: Boolean(row.is_demo),
+    listing_status: (row.listing_status === 'expired' ? 'expired' : 'active') as ServerListingStatus,
+    published_at: row.published_at ? String(row.published_at) : null,
+    listing_starts_at: row.listing_starts_at ? String(row.listing_starts_at) : null,
+    listing_ends_at: row.listing_ends_at ? String(row.listing_ends_at) : null,
+    expired_at: row.expired_at ? String(row.expired_at) : null,
     created_at: String(row.created_at),
   };
 }
@@ -1170,6 +1206,15 @@ function formatAdminServerRow(row: Record<string, unknown>) {
     auto_views: autoViews,
     real_votes: Math.max(0, base.votes - autoVotes),
     real_views: Math.max(0, base.detail_views - autoViews),
+    ...(row.owner_username !== undefined
+      ? { owner_username: row.owner_username ? String(row.owner_username) : null }
+      : {}),
+    ...(row.owner_email !== undefined
+      ? { owner_email: row.owner_email ? String(row.owner_email) : null }
+      : {}),
+    ...(row.owner_full_name !== undefined
+      ? { owner_full_name: row.owner_full_name ? String(row.owner_full_name) : null }
+      : {}),
   };
 }
 
@@ -1229,23 +1274,31 @@ export function advanceDueSqliteServerAutoMetrics(options?: {
   }
 
   const nowMs = options?.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const candidates = (
     options?.serverId
       ? db
           .prepare(
             `SELECT id, created_at, auto_boost_stage, auto_votes, auto_views
              FROM servers
-             WHERE id = ? AND auto_boost_stage >= 0 AND auto_boost_stage < ?`
+             WHERE id = ?
+               AND auto_boost_stage >= 0
+               AND auto_boost_stage < ?
+               AND COALESCE(listing_status, 'active') = 'active'
+               AND (listing_ends_at IS NULL OR datetime(listing_ends_at) > datetime(?))`
           )
-          .all(Number(options.serverId), MAX_AUTO_METRICS_STAGE)
+          .all(Number(options.serverId), MAX_AUTO_METRICS_STAGE, nowIso)
       : db
           .prepare(
             `SELECT id, created_at, auto_boost_stage, auto_votes, auto_views
              FROM servers
-             WHERE auto_boost_stage >= 0 AND auto_boost_stage < ?
+             WHERE auto_boost_stage >= 0
+               AND auto_boost_stage < ?
+               AND COALESCE(listing_status, 'active') = 'active'
+               AND (listing_ends_at IS NULL OR datetime(listing_ends_at) > datetime(?))
              ORDER BY id ASC`
           )
-          .all(MAX_AUTO_METRICS_STAGE)
+          .all(MAX_AUTO_METRICS_STAGE, nowIso)
   ) as Array<{
     id: number;
     created_at: string;
@@ -1280,6 +1333,7 @@ export function advanceDueSqliteServerAutoMetrics(options?: {
         detail_views = detail_views + ?
     WHERE id = ?
       AND auto_boost_stage = ?
+      AND COALESCE(listing_status, 'active') = 'active'
   `);
 
   const readCurrentStmt = db.prepare(
@@ -1474,20 +1528,22 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
 
       const premium = db
         .prepare(
-          "SELECT * FROM servers WHERE package_tier = 'premium' ORDER BY votes DESC, created_at DESC, id ASC LIMIT 24"
+          "SELECT * FROM servers WHERE COALESCE(listing_status, 'active') = 'active' AND package_tier = 'premium' ORDER BY votes DESC, created_at DESC, id ASC LIMIT 24"
         )
         .all()
         .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
       const featured = db
         .prepare(
-          "SELECT * FROM servers WHERE package_tier = 'featured' ORDER BY votes DESC, created_at DESC, id ASC LIMIT 24"
+          "SELECT * FROM servers WHERE COALESCE(listing_status, 'active') = 'active' AND package_tier = 'featured' ORDER BY votes DESC, created_at DESC, id ASC LIMIT 24"
         )
         .all()
         .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
       const normalAll = db
-        .prepare("SELECT * FROM servers WHERE package_tier = 'none' ORDER BY votes DESC, created_at DESC, id ASC")
+        .prepare(
+          "SELECT * FROM servers WHERE COALESCE(listing_status, 'active') = 'active' AND package_tier = 'none' ORDER BY votes DESC, created_at DESC, id ASC"
+        )
         .all()
         .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
@@ -1504,20 +1560,22 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
         .slice(0, 24);
 
       const recent = db
-        .prepare("SELECT * FROM servers WHERE package_tier = 'none' ORDER BY created_at DESC, id DESC LIMIT 6")
+        .prepare(
+          "SELECT * FROM servers WHERE COALESCE(listing_status, 'active') = 'active' AND package_tier = 'none' ORDER BY created_at DESC, id DESC LIMIT 6"
+        )
         .all()
         .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
       const upcoming = db
         .prepare(
-          "SELECT * FROM servers WHERE package_tier = 'none' AND status = 'upcoming' ORDER BY opening_date ASC, id ASC LIMIT 6"
+          "SELECT * FROM servers WHERE COALESCE(listing_status, 'active') = 'active' AND package_tier = 'none' AND status = 'upcoming' ORDER BY opening_date ASC, id ASC LIMIT 6"
         )
         .all()
         .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
 
       const popular = db
         .prepare(
-          "SELECT * FROM servers WHERE package_tier = 'none' ORDER BY (detail_views + votes * 3) DESC, votes DESC, created_at DESC, id ASC LIMIT 6"
+          "SELECT * FROM servers WHERE COALESCE(listing_status, 'active') = 'active' AND package_tier = 'none' ORDER BY (detail_views + votes * 3) DESC, votes DESC, created_at DESC, id ASC LIMIT 6"
         )
         .all()
         .map((r) => attachStandard(formatServerRow(r as Record<string, unknown>)));
@@ -1556,7 +1614,8 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
             SUM(CASE WHEN status = 'upcoming' THEN 1 ELSE 0 END) as upcomingServers,
             SUM(CASE WHEN is_demo = 1 THEN 1 ELSE 0 END) as demoCount,
             SUM(CASE WHEN is_demo = 0 THEN 1 ELSE 0 END) as realCount
-           FROM servers`
+           FROM servers
+           WHERE COALESCE(listing_status, 'active') = 'active'`
         )
         .get() as Record<string, number>;
 
@@ -1584,11 +1643,14 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
     },
 
     async listCategories() {
+      expireEndedSqliteAds();
       return db
         .prepare(
           `SELECT c.*, COUNT(s.id) as server_count
            FROM categories c
-           LEFT JOIN servers s ON s.server_type = c.name
+           LEFT JOIN servers s
+             ON s.server_type = c.name
+            AND COALESCE(s.listing_status, 'active') = 'active'
            GROUP BY c.id
            ORDER BY c.sort_order ASC, c.id ASC`
         )
@@ -1598,7 +1660,7 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
     async listServers({ q, type, status, dateFilter, sort, page, limit }) {
       expireEndedSqliteAds();
       advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
-      const where: string[] = ['1=1'];
+      const where: string[] = ["COALESCE(listing_status, 'active') = 'active'"];
       const params: (string | number)[] = [];
 
       if (q) {
@@ -1657,16 +1719,20 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
     async getServerBySlug(slug) {
       expireEndedSqliteAds();
       advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
-      const row = db.prepare('SELECT * FROM servers WHERE slug = ?').get(slug) as
-        | Record<string, unknown>
-        | undefined;
+      const row = db
+        .prepare(
+          "SELECT * FROM servers WHERE slug = ? AND COALESCE(listing_status, 'active') = 'active'"
+        )
+        .get(slug) as Record<string, unknown> | undefined;
       if (!row) return null;
 
       const server = formatServerRow(row);
       const related = db
         .prepare(
           `SELECT * FROM servers
-           WHERE id != ? AND server_type = ?
+           WHERE id != ?
+             AND server_type = ?
+             AND COALESCE(listing_status, 'active') = 'active'
            ORDER BY CASE package_tier WHEN 'premium' THEN 2 WHEN 'featured' THEN 1 ELSE 0 END DESC, votes DESC
            LIMIT 3`
         )
@@ -1680,19 +1746,31 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
       const idNum = Number(id);
       if (!Number.isInteger(idNum) || idNum <= 0) return null;
       advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled(), serverId: idNum });
-      const row = db.prepare('SELECT * FROM servers WHERE id = ?').get(idNum) as
-        | Record<string, unknown>
-        | undefined;
+      const row = db
+        .prepare(
+          "SELECT * FROM servers WHERE id = ? AND COALESCE(listing_status, 'active') = 'active'"
+        )
+        .get(idNum) as Record<string, unknown> | undefined;
       return row ? formatServerRow(row) : null;
     },
 
     async voteServer(serverId) {
+      expireEndedSqliteAds();
       const idNum = Number(serverId);
       if (!Number.isInteger(idNum) || idNum <= 0) return null;
-      const existing = db.prepare('SELECT id FROM servers WHERE id = ?').get(idNum);
+      const existing = db
+        .prepare(
+          "SELECT id FROM servers WHERE id = ? AND COALESCE(listing_status, 'active') = 'active'"
+        )
+        .get(idNum);
       if (!existing) return null;
       advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled(), serverId: idNum });
-      db.prepare('UPDATE servers SET votes = votes + 1 WHERE id = ?').run(idNum);
+      const res = db
+        .prepare(
+          "UPDATE servers SET votes = votes + 1 WHERE id = ? AND COALESCE(listing_status, 'active') = 'active'"
+        )
+        .run(idNum);
+      if (Number(res.changes || 0) === 0) return null;
       const updated = db.prepare('SELECT votes FROM servers WHERE id = ?').get(idNum) as {
         votes: number;
       };
@@ -1726,9 +1804,12 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
     async recordPageView({ path, page_type, server_id, visitor_hash }) {
       const srvId = server_id != null ? Number(server_id) : null;
       if (srvId !== null) {
+        expireEndedSqliteAds();
         advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled(), serverId: srvId });
         const existing = db
-          .prepare('SELECT id, detail_views FROM servers WHERE id = ?')
+          .prepare(
+            "SELECT id, detail_views FROM servers WHERE id = ? AND COALESCE(listing_status, 'active') = 'active'"
+          )
           .get(srvId) as { id: number; detail_views: number } | undefined;
         if (!existing) return { found: false, recorded: false };
 
@@ -1751,7 +1832,14 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
           };
         }
 
-        db.prepare('UPDATE servers SET detail_views = detail_views + 1 WHERE id = ?').run(srvId);
+        const incRes = db
+          .prepare(
+            "UPDATE servers SET detail_views = detail_views + 1 WHERE id = ? AND COALESCE(listing_status, 'active') = 'active'"
+          )
+          .run(srvId);
+        if (Number(incRes.changes || 0) === 0) {
+          return { found: false, recorded: false };
+        }
         db.prepare(
           'INSERT INTO page_views (path, page_type, server_id, visitor_hash) VALUES (?, ?, ?, ?)'
         ).run(path, page_type, srvId, visitor_hash);
@@ -2846,6 +2934,7 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
         .prepare(`
           SELECT id, name, slug, server_type, detail_views as views, votes, is_demo
           FROM servers
+          WHERE COALESCE(listing_status, 'active') = 'active'
           ORDER BY detail_views DESC, votes DESC
           LIMIT 8
         `)
@@ -2945,14 +3034,16 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
         if (!approvedServerId) {
           const uniqueSlug = getUniqueSlug(String(sub.name), 'servers');
           const initialStage = resolveAutoEnabled() ? 0 : -1;
+          const { startsAt, endsAt } = computeListingWindow();
           const info = db
             .prepare(`
               INSERT INTO servers (
                 owner_id, category_id, name, slug, short_description, description, server_type,
                 level_range, rates, opening_date, status, is_featured, is_sponsored,
                 cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
-                auto_boost_stage, auto_votes, auto_views, is_demo
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+                auto_boost_stage, auto_votes, auto_views,
+                listing_status, published_at, listing_starts_at, listing_ends_at, expired_at, is_demo
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'active', ?, ?, ?, NULL, 0)
             `)
             .run(
               Number(sub.user_id),
@@ -2972,7 +3063,10 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
               String(sub.website_url),
               String(sub.discord_url),
               String(sub.social_links),
-              initialStage
+              initialStage,
+              startsAt,
+              startsAt,
+              endsAt
             );
           approvedServerId = Number(info.lastInsertRowid);
         }
@@ -3001,9 +3095,108 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
       expireEndedSqliteAds();
       advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });
       return db
-        .prepare('SELECT * FROM servers ORDER BY is_demo ASC, created_at DESC')
+        .prepare(
+          `SELECT s.*, u.username as owner_username, u.email as owner_email, u.full_name as owner_full_name
+           FROM servers s
+           LEFT JOIN users u ON u.id = s.owner_id
+           WHERE COALESCE(s.listing_status, 'active') = 'active'
+           ORDER BY s.is_demo ASC, s.created_at DESC`
+        )
         .all()
         .map((r) => formatAdminServerRow(r as Record<string, unknown>));
+    },
+
+    async listAdminExpiredServers(filters: ExpiredServerListFilters) {
+      expireEndedSqliteAds();
+      const q = String(filters.q || '').trim();
+      const sort: ExpiredServerSort = filters.sort || 'expired_desc';
+      const limit = Math.min(50, Math.max(1, Number(filters.limit || 12)));
+      const page = Math.max(1, Number(filters.page || 1));
+
+      const where: string[] = ["s.listing_status = 'expired'"];
+      const params: (string | number)[] = [];
+      if (q) {
+        where.push(
+          '(s.name LIKE ? OR s.server_type LIKE ? OR s.slug LIKE ? OR COALESCE(u.username, \'\') LIKE ? OR COALESCE(u.email, \'\') LIKE ? OR COALESCE(u.full_name, \'\') LIKE ?)'
+        );
+        const like = `%${q}%`;
+        params.push(like, like, like, like, like, like);
+      }
+
+      let orderBy = 'COALESCE(s.expired_at, s.listing_ends_at, s.created_at) DESC, s.id DESC';
+      if (sort === 'expired_asc') {
+        orderBy = 'COALESCE(s.expired_at, s.listing_ends_at, s.created_at) ASC, s.id ASC';
+      } else if (sort === 'published_desc') {
+        orderBy = 'COALESCE(s.published_at, s.listing_starts_at, s.created_at) DESC, s.id DESC';
+      } else if (sort === 'votes_desc') {
+        orderBy = 's.votes DESC, s.id DESC';
+      } else if (sort === 'views_desc') {
+        orderBy = 's.detail_views DESC, s.id DESC';
+      } else if (sort === 'name_asc') {
+        orderBy = 'LOWER(s.name) ASC, s.id ASC';
+      }
+
+      const whereClause = where.join(' AND ');
+      const totalRow = db
+        .prepare(
+          `SELECT COUNT(*) as total
+           FROM servers s
+           LEFT JOIN users u ON u.id = s.owner_id
+           WHERE ${whereClause}`
+        )
+        .get(...params) as { total: number };
+      const total = Number(totalRow.total || 0);
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const safePage = Math.min(page, totalPages);
+      const offset = (safePage - 1) * limit;
+
+      const rows = db
+        .prepare(
+          `SELECT s.*, u.username as owner_username, u.email as owner_email, u.full_name as owner_full_name
+           FROM servers s
+           LEFT JOIN users u ON u.id = s.owner_id
+           WHERE ${whereClause}
+           ORDER BY ${orderBy}
+           LIMIT ? OFFSET ?`
+        )
+        .all(...params, limit, offset)
+        .map((r) => formatAdminServerRow(r as Record<string, unknown>));
+
+      return {
+        servers: rows,
+        pagination: { page: safePage, limit, total, totalPages },
+      };
+    },
+
+    async republishExpiredServer(id) {
+      const idNum = Number(id);
+      if (!Number.isInteger(idNum) || idNum <= 0) return null;
+      const existing = db.prepare('SELECT id, published_at, listing_starts_at FROM servers WHERE id = ?').get(idNum) as
+        | { id: number; published_at: string | null; listing_starts_at: string | null }
+        | undefined;
+      if (!existing) return null;
+
+      const { startsAt, endsAt } = computeListingWindow();
+      const firstPublishedAt = existing.published_at || existing.listing_starts_at || startsAt;
+      db.prepare(
+        `UPDATE servers
+         SET listing_status = 'active',
+             published_at = COALESCE(published_at, ?),
+             listing_starts_at = ?,
+             listing_ends_at = ?,
+             expired_at = NULL
+         WHERE id = ?`
+      ).run(firstPublishedAt, startsAt, endsAt, idNum);
+
+      const updated = db
+        .prepare(
+          `SELECT s.*, u.username as owner_username, u.email as owner_email, u.full_name as owner_full_name
+           FROM servers s
+           LEFT JOIN users u ON u.id = s.owner_id
+           WHERE s.id = ?`
+        )
+        .get(idNum) as Record<string, unknown>;
+      return formatAdminServerRow(updated);
     },
 
     async createAdminServer(adminId, input) {
@@ -3021,7 +3214,7 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
               ? 'featured'
               : 'none';
       const flags = tierToFlags(tier);
-      const nowIso = new Date().toISOString();
+      const { startsAt: nowIso, endsAt: listingEndsAt } = computeListingWindow();
       const durationDays =
         input.package_duration_days != null && Number(input.package_duration_days) > 0
           ? Math.round(Number(input.package_duration_days))
@@ -3044,8 +3237,9 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
             level_range, rates, opening_date, status, is_featured, is_sponsored,
             package_tier, package_starts_at, package_ends_at,
             cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
-            auto_boost_stage, auto_votes, auto_views, is_demo
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, 0, 0, 0)
+            auto_boost_stage, auto_votes, auto_views,
+            listing_status, published_at, listing_starts_at, listing_ends_at, expired_at, is_demo
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, 0, 0, 'active', ?, ?, ?, NULL, 0)
         `)
         .run(
           Number(adminId),
@@ -3069,7 +3263,10 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
           JSON.stringify(input.screenshots),
           input.website_url,
           input.discord_url,
-          initialStage
+          initialStage,
+          nowIso,
+          nowIso,
+          listingEndsAt
         );
 
       const created = db

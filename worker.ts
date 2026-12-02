@@ -144,7 +144,7 @@ export default {
     const tasks: Array<Promise<unknown>> = [
       dataStore.expireEndedAds().catch((err) => {
         console.error(
-          'Zamanlanmış reklam süresi ve otomatik metrik kontrol hatası:',
+          'Zamanlanmış reklam/sunucu yayın süresi ve otomatik metrik kontrol hatası:',
           err instanceof Error ? err.message : String(err)
         );
       }),

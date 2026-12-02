@@ -521,7 +521,9 @@ export function createSqliteDiscoveryStore(options?: {
         .prepare('SELECT * FROM discovery_candidates ORDER BY last_seen_at DESC LIMIT 500')
         .all() as Array<Record<string, unknown>>;
       const sRows = db
-        .prepare('SELECT id, name, slug, website_url, discord_url FROM servers LIMIT 500')
+        .prepare(
+          "SELECT id, name, slug, website_url, discord_url FROM servers WHERE COALESCE(listing_status, 'active') = 'active' LIMIT 500"
+        )
         .all() as Array<{ id: number; name: string; slug: string; website_url: string; discord_url: string }>;
       const csRows = db
         .prepare('SELECT * FROM discovery_candidate_sources LIMIT 2000')
@@ -903,14 +905,17 @@ export function createSqliteDiscoveryStore(options?: {
         null;
 
       const initialStage = resolveAutoEnabled() ? 0 : -1;
+      const listingStartsAt = new Date().toISOString();
+      const listingEndsAt = new Date(Date.now() + 14 * 86400000).toISOString();
       const res = db
         .prepare(`
           INSERT INTO servers (
             owner_id, category_id, name, slug, short_description, description,
             server_type, level_range, rates, opening_date, status, is_featured, is_sponsored,
             cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
-            auto_boost_stage, auto_votes, auto_views, is_demo
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'dragon', ?, ?, ?, '{}', ?, 0, 0, 0)
+            auto_boost_stage, auto_votes, auto_views,
+            listing_status, published_at, listing_starts_at, listing_ends_at, expired_at, is_demo
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'dragon', ?, ?, ?, '{}', ?, 0, 0, 'active', ?, ?, ?, NULL, 0)
         `)
         .run(
           Number(adminId),
@@ -929,11 +934,14 @@ export function createSqliteDiscoveryStore(options?: {
           JSON.stringify([coverImage]),
           websiteUrl,
           discordUrl,
-          initialStage
+          initialStage,
+          listingStartsAt,
+          listingStartsAt,
+          listingEndsAt
         );
 
       const serverId = Number(res.lastInsertRowid);
-      const nowIso = new Date().toISOString();
+      const nowIso = listingStartsAt;
       await this.updateCandidate(candidateId, {
         server_name: name,
         server_type: serverType,

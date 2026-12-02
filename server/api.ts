@@ -26,6 +26,7 @@ import type {
   CreateAdOrderItemInput,
   CreateAdOrderProductInput,
   DataStore,
+  ExpiredServerSort,
   SellableAdProductKey,
   ServerPackageTier,
 } from './store-types.ts';
@@ -1559,6 +1560,51 @@ export function createApiApp(
   app.get('/api/admin/servers', requireStore, requireAuth, requireAdmin, async (c) => {
     const servers = await getStoreOrThrow(c).listAdminServers();
     return c.json({ servers });
+  });
+
+  app.get('/api/admin/servers/expired', requireStore, requireAuth, requireAdmin, async (c) => {
+    const q = String(c.req.query('q') || '').trim().slice(0, 120);
+    const rawSort = String(c.req.query('sort') || 'expired_desc').trim();
+    const validSorts: ExpiredServerSort[] = [
+      'expired_desc',
+      'expired_asc',
+      'published_desc',
+      'votes_desc',
+      'views_desc',
+      'name_asc',
+    ];
+    const sort: ExpiredServerSort = validSorts.includes(rawSort as ExpiredServerSort)
+      ? (rawSort as ExpiredServerSort)
+      : 'expired_desc';
+    const rawPage = Number(c.req.query('page') || 1);
+    const rawLimit = Number(c.req.query('limit') || 12);
+    const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+    const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.floor(rawLimit))) : 12;
+
+    const result = await getStoreOrThrow(c).listAdminExpiredServers({
+      q,
+      sort,
+      page,
+      limit,
+    });
+    return c.json(result);
+  });
+
+  app.post('/api/admin/servers/:id/republish', requireStore, requireAuth, requireAdmin, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'Geçersiz sunucu kimliği.' }, 400);
+    }
+
+    const server = await getStoreOrThrow(c).republishExpiredServer(id);
+    if (!server) {
+      return c.json({ error: 'Sunucu bulunamadı.' }, 404);
+    }
+
+    return c.json({
+      server,
+      message: 'Sunucu yeniden yayına alındı ve 14 günlük yeni yayın süresi başlatıldı.',
+    });
   });
 
   app.post('/api/admin/servers', requireStore, requireAuth, requireAdmin, async (c) => {

@@ -1,5 +1,20 @@
 export type EntityId = number | string;
 export type ServerPackageTier = 'none' | 'featured' | 'premium';
+export type ServerListingStatus = 'active' | 'expired';
+export type ExpiredServerSort =
+  | 'expired_desc'
+  | 'expired_asc'
+  | 'published_desc'
+  | 'votes_desc'
+  | 'views_desc'
+  | 'name_asc';
+
+export interface ExpiredServerListFilters {
+  q: string;
+  sort: ExpiredServerSort;
+  page: number;
+  limit: number;
+}
 
 export interface AuthUserRecord {
   id: EntityId;
@@ -665,7 +680,11 @@ export interface DataStore {
   >;
 
   // Ad Placements & Expiration
-  expireEndedAds(): Promise<{ expiredCampaigns: number; expiredPlacements: number }>;
+  expireEndedAds(): Promise<{
+    expiredCampaigns: number;
+    expiredPlacements: number;
+    expiredServers?: number;
+  }>;
   listPublicPlacements(deviceType?: 'desktop' | 'mobile' | 'all'): Promise<AdPlacementRecord[]>;
   listAdminPlacements(): Promise<AdPlacementRecord[]>;
   updateAdPlacement(
@@ -698,6 +717,11 @@ export interface DataStore {
     adminNote: string | null
   ): Promise<{ approvedServerId?: number; notFound?: boolean }>;
   listAdminServers(): Promise<Array<Record<string, unknown>>>;
+  listAdminExpiredServers(filters: ExpiredServerListFilters): Promise<{
+    servers: Array<Record<string, unknown>>;
+    pagination: { page: number; limit: number; total: number; totalPages: number };
+  }>;
+  republishExpiredServer(id: EntityId): Promise<Record<string, unknown> | null>;
   createAdminServer(
     adminId: EntityId,
     input: ServerSubmissionInput & {

@@ -138,7 +138,7 @@ async function startServer() {
 
   const expiryInterval = setInterval(() => {
     store.expireEndedAds().catch((err) => {
-      console.error('Arka plan reklam süre kontrol hatası:', err);
+      console.error('Arka plan reklam/sunucu yayın süre kontrol hatası:', err);
     });
   }, 60 * 1000);
   expiryInterval.unref();

@@ -6,6 +6,7 @@ export type SubmissionApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type CampaignStatus = 'pending_payment' | 'active' | 'paused' | 'rejected' | 'expired';
 export type PaymentStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
 export type ServerPackageTier = 'none' | 'featured' | 'premium';
+export type ServerListingStatus = 'active' | 'expired';
 
 export interface UserProfile {
   id: EntityId;
@@ -73,6 +74,14 @@ export interface ServerItem {
   real_views?: number;
   is_demo: boolean;
   has_standard_package?: boolean;
+  listing_status?: ServerListingStatus;
+  published_at?: string | null;
+  listing_starts_at?: string | null;
+  listing_ends_at?: string | null;
+  expired_at?: string | null;
+  owner_username?: string | null;
+  owner_email?: string | null;
+  owner_full_name?: string | null;
   created_at: string;
 }
 
