@@ -13,6 +13,9 @@
   "triggers": {
     "crons": ["*/1 * * * *", "0 3 * * *"]
   },
+  "vars": {
+    "AUTO_METRICS_ENABLED": "true"
+  },
   "observability": {
     "enabled": true,
     "logs": {
