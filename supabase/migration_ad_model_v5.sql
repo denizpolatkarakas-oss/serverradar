@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS public.ad_media_assets (
   storage_provider TEXT NOT NULL DEFAULT 'supabase_storage'
     CHECK (storage_provider IN ('supabase_storage', 'local_fs', 'r2')),
   mime_type TEXT NOT NULL
-    CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+    CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp', 'image/gif')),
   byte_size INT NOT NULL,
   original_filename TEXT NOT NULL DEFAULT '',
   approval_status TEXT NOT NULL DEFAULT 'pending'

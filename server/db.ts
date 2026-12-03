@@ -122,7 +122,7 @@ export function initializeDatabase(): void {
       user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       storage_key TEXT NOT NULL UNIQUE,
       storage_provider TEXT NOT NULL DEFAULT 'local_fs' CHECK (storage_provider IN ('supabase_storage', 'local_fs', 'r2')),
-      mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+      mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp', 'image/gif')),
       byte_size INTEGER NOT NULL,
       original_filename TEXT NOT NULL DEFAULT '',
       approval_status TEXT NOT NULL DEFAULT 'pending' CHECK (approval_status IN ('pending', 'approved', 'rejected')),
@@ -436,6 +436,7 @@ export function initializeDatabase(): void {
   migrateSqliteServerInitialMetrics();
   migrateSqliteServerAutoMetricsV2();
   migrateSqliteServerListingExpiry();
+  migrateSqliteAdMediaGifSupport();
 }
 
 function migrateSqliteDiscoveryV2Columns(): void {
@@ -2345,5 +2346,64 @@ export function migrateSqliteServerListingExpiry(targetDb: DatabaseSync = db): v
   } catch (err) {
     targetDb.exec('ROLLBACK;');
     throw err;
+  }
+}
+
+export function migrateSqliteAdMediaGifSupport(targetDb: DatabaseSync = db): void {
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      key TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  const mediaSchemaRow = targetDb
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ad_media_assets'")
+    .get() as { sql?: string } | undefined;
+
+  if (!mediaSchemaRow?.sql || mediaSchemaRow.sql.includes("'image/gif'")) {
+    const alreadyApplied = targetDb
+      .prepare("SELECT key FROM schema_migrations WHERE key = 'ad_media_gif_v1'")
+      .get() as { key: string } | undefined;
+    if (!alreadyApplied) {
+      targetDb.prepare("INSERT OR IGNORE INTO schema_migrations (key) VALUES ('ad_media_gif_v1')").run();
+    }
+    return;
+  }
+
+  targetDb.exec('PRAGMA foreign_keys = OFF;');
+  targetDb.exec('BEGIN;');
+  try {
+    targetDb.exec(`
+      CREATE TABLE ad_media_assets_gif_tmp (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        storage_key TEXT NOT NULL UNIQUE,
+        storage_provider TEXT NOT NULL DEFAULT 'local_fs' CHECK (storage_provider IN ('supabase_storage', 'local_fs', 'r2')),
+        mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp', 'image/gif')),
+        byte_size INTEGER NOT NULL,
+        original_filename TEXT NOT NULL DEFAULT '',
+        approval_status TEXT NOT NULL DEFAULT 'pending' CHECK (approval_status IN ('pending', 'approved', 'rejected')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      INSERT INTO ad_media_assets_gif_tmp (
+        id, user_id, storage_key, storage_provider, mime_type, byte_size, original_filename, approval_status, created_at
+      )
+      SELECT
+        id, user_id, storage_key, storage_provider, mime_type, byte_size, original_filename, approval_status, created_at
+      FROM ad_media_assets;
+
+      DROP TABLE ad_media_assets;
+      ALTER TABLE ad_media_assets_gif_tmp RENAME TO ad_media_assets;
+      CREATE INDEX IF NOT EXISTS idx_ad_media_user ON ad_media_assets(user_id);
+    `);
+    targetDb.prepare("INSERT OR REPLACE INTO schema_migrations (key) VALUES ('ad_media_gif_v1')").run();
+    targetDb.exec('COMMIT;');
+  } catch (err) {
+    targetDb.exec('ROLLBACK;');
+    throw err;
+  } finally {
+    targetDb.exec('PRAGMA foreign_keys = ON;');
   }
 }

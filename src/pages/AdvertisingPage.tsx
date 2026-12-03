@@ -25,10 +25,17 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from 'react';
-import { AD_PRODUCT_ORDER, AD_PRODUCT_UI_CONFIGS } from '../config/adSlots.ts';
+import { AD_PRODUCT_ORDER, AD_PRODUCT_UI_CONFIGS, isGifEnabledAdArea } from '../config/adSlots.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
-import { apiRequest, apiUploadFile, formatDateTimeTr, formatTL } from '../lib/api.ts';
+import {
+  apiRequest,
+  apiUploadFile,
+  formatDateTimeTr,
+  formatTL,
+  inspectClientImageFile,
+  isGifUrl,
+} from '../lib/api.ts';
 import type {
   AdAreaKey,
   AdvertisingPackage,
@@ -39,7 +46,9 @@ import type {
 } from '../types/index.ts';
 
 const MAX_AD_BYTES = 4 * 1024 * 1024;
-const ACCEPTED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_AD_GIF_BYTES = 6 * 1024 * 1024;
+const ACCEPTED_STATIC_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ACCEPTED_GIF_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 
 function mapQueryParamToProductKey(raw: string | null): SellableAdProductKey | null {
   if (!raw) return null;
@@ -60,6 +69,9 @@ interface CustomAreaCreative {
   previewUrl: string;
   filename: string;
   uploading: boolean;
+  isGif?: boolean;
+  isAnimated?: boolean;
+  formatLabel?: string;
   adTitle: string;
   targetUrl: string;
 }
@@ -99,6 +111,9 @@ export function AdvertisingPage() {
   const [uploadedUrl, setUploadedUrl] = useState<string>('');
   const [previewObjectUrl, setPreviewObjectUrl] = useState<string>('');
   const [uploadedFilename, setUploadedFilename] = useState<string>('');
+  const [uploadedIsGif, setUploadedIsGif] = useState(false);
+  const [uploadedIsAnimated, setUploadedIsAnimated] = useState(false);
+  const [uploadedFormatLabel, setUploadedFormatLabel] = useState<string>('');
   const [uploadingImage, setUploadingImage] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
@@ -227,6 +242,18 @@ export function AdvertisingPage() {
     [orderedProducts]
   );
 
+  const onlyGifCapableAreasSelected = useMemo(
+    () =>
+      selectedAreaDetails.length > 0 &&
+      selectedAreaDetails.every((a) => isGifEnabledAdArea(a.area_key)),
+    [selectedAreaDetails]
+  );
+
+  const hasAnyGifCapableArea = useMemo(
+    () => selectedAreaDetails.some((a) => isGifEnabledAdArea(a.area_key)),
+    [selectedAreaDetails]
+  );
+
   const copyText = (key: string, val: string) => {
     if (!val) return;
     navigator.clipboard?.writeText(val).catch(() => {});
@@ -258,18 +285,41 @@ export function AdvertisingPage() {
       return;
     }
 
-    if (!ACCEPTED_MIMES.has(file.type)) {
+    const inspected = await inspectClientImageFile(file);
+    const isGifCandidate =
+      file.type === 'image/gif' ||
+      inspected.isGif ||
+      file.name.toLowerCase().endsWith('.gif');
+
+    if (isGifCandidate && !onlyGifCapableAreasSelected) {
       setFeedback({
         type: 'err',
-        text: 'Yalnızca JPG, JPEG, PNG veya WebP formatında görseller yüklenebilir.',
+        text: hasAnyGifCapableArea
+          ? 'Sepette GIF desteklemeyen bir alan da bulunduğu için ana görsel JPG, PNG veya WebP olmalıdır. Üst Banner, Sol Sidebar ve Sağ Sidebar için aşağıdaki "Alanları Özelleştir" bölümünden GIF yükleyebilirsiniz.'
+          : 'GIF / animasyonlu görseller yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarını kapsayan Yan + Üst Reklam Paketi için yüklenebilir.',
       });
       return;
     }
 
-    if (file.size > MAX_AD_BYTES) {
+    const allowedMimes = onlyGifCapableAreasSelected ? ACCEPTED_GIF_MIMES : ACCEPTED_STATIC_MIMES;
+    const effectiveMime = inspected.mimeType || file.type;
+    if (!effectiveMime || !allowedMimes.has(effectiveMime)) {
       setFeedback({
         type: 'err',
-        text: 'Reklam görseli en fazla 4 MB boyutunda olabilir.',
+        text: onlyGifCapableAreasSelected
+          ? 'Yalnızca JPG, JPEG, PNG, WebP veya GIF formatında görseller yüklenebilir.'
+          : 'Yalnızca JPG, JPEG, PNG veya WebP formatında görseller yüklenebilir.',
+      });
+      return;
+    }
+
+    const maxBytes = isGifCandidate ? MAX_AD_GIF_BYTES : MAX_AD_BYTES;
+    if (file.size > maxBytes) {
+      setFeedback({
+        type: 'err',
+        text: isGifCandidate
+          ? 'GIF reklam dosyası en fazla 6 MB boyutunda olabilir.'
+          : 'Reklam görseli en fazla 4 MB boyutunda olabilir.',
       });
       return;
     }
@@ -284,8 +334,21 @@ export function AdvertisingPage() {
 
     try {
       const res = await apiUploadFile<{
-        asset: { id: number; storage_key: string; url?: string; original_filename: string };
-      }>('/api/user/ad-uploads', file);
+        asset: {
+          id: number;
+          storage_key: string;
+          url?: string;
+          original_filename: string;
+          mime_type?: string;
+          is_animated?: boolean;
+        };
+      }>(
+        '/api/user/ad-uploads',
+        file,
+        selectedProductKeys.length > 0
+          ? { product_key: selectedProductKeys.join(',') }
+          : undefined
+      );
 
       const resolvedAssetUrl =
         res.asset?.url?.trim() ||
@@ -293,14 +356,31 @@ export function AdvertisingPage() {
       if (!resolvedAssetUrl) {
         throw new Error('Görsel yüklendi ancak geçerli görsel adresi alınamadı.');
       }
+      const resIsGif =
+        res.asset.mime_type === 'image/gif' ||
+        isGifUrl(resolvedAssetUrl) ||
+        inspected.isGif;
+      const resIsAnimated = resIsGif && (res.asset.is_animated ?? inspected.isAnimated);
       setUploadedAssetId(res.asset.id ?? null);
       setUploadedUrl(resolvedAssetUrl);
       setUploadedFilename(file.name);
+      setUploadedIsGif(resIsGif);
+      setUploadedIsAnimated(resIsAnimated);
+      setUploadedFormatLabel(
+        resIsAnimated
+          ? 'Animasyonlu GIF'
+          : resIsGif
+            ? 'Statik GIF (Tek Kare)'
+            : `Statik Görsel (${inspected.formatLabel})`
+      );
     } catch (err) {
       URL.revokeObjectURL(localObjUrl);
       setPreviewObjectUrl('');
       setUploadedAssetId(null);
       setUploadedUrl('');
+      setUploadedIsGif(false);
+      setUploadedIsAnimated(false);
+      setUploadedFormatLabel('');
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Görsel yüklenemedi.',
@@ -319,17 +399,41 @@ export function AdvertisingPage() {
       navigate(`/giris?redirect=${encodeURIComponent('/reklam')}`);
       return;
     }
-    if (!ACCEPTED_MIMES.has(file.type)) {
+
+    const areaSupportsGif = isGifEnabledAdArea(areaKey);
+    const inspected = await inspectClientImageFile(file);
+    const isGifCandidate =
+      file.type === 'image/gif' ||
+      inspected.isGif ||
+      file.name.toLowerCase().endsWith('.gif');
+
+    if (isGifCandidate && !areaSupportsGif) {
       setFeedback({
         type: 'err',
-        text: 'Yalnızca JPG, JPEG, PNG veya WebP formatında görseller yüklenebilir.',
+        text: 'GIF / animasyonlu görseller yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarında kullanılabilir.',
       });
       return;
     }
-    if (file.size > MAX_AD_BYTES) {
+
+    const allowedMimes = areaSupportsGif ? ACCEPTED_GIF_MIMES : ACCEPTED_STATIC_MIMES;
+    const effectiveMime = inspected.mimeType || file.type;
+    if (!effectiveMime || !allowedMimes.has(effectiveMime)) {
       setFeedback({
         type: 'err',
-        text: 'Reklam görseli en fazla 4 MB boyutunda olabilir.',
+        text: areaSupportsGif
+          ? 'Yalnızca JPG, JPEG, PNG, WebP veya GIF formatında görseller yüklenebilir.'
+          : 'Yalnızca JPG, JPEG, PNG veya WebP formatında görseller yüklenebilir.',
+      });
+      return;
+    }
+
+    const maxBytes = isGifCandidate ? MAX_AD_GIF_BYTES : MAX_AD_BYTES;
+    if (file.size > maxBytes) {
+      setFeedback({
+        type: 'err',
+        text: isGifCandidate
+          ? 'GIF reklam dosyası en fazla 6 MB boyutunda olabilir.'
+          : 'Reklam görseli en fazla 4 MB boyutunda olabilir.',
       });
       return;
     }
@@ -343,6 +447,9 @@ export function AdvertisingPage() {
         previewUrl,
         filename: file.name,
         uploading: true,
+        isGif: isGifCandidate,
+        isAnimated: inspected.isAnimated,
+        formatLabel: inspected.isAnimated ? 'Animasyonlu GIF' : inspected.formatLabel,
         adTitle: prev[areaKey]?.adTitle ?? '',
         targetUrl: prev[areaKey]?.targetUrl ?? '',
       },
@@ -350,8 +457,15 @@ export function AdvertisingPage() {
 
     try {
       const res = await apiUploadFile<{
-        asset: { id: number; storage_key: string; url?: string; original_filename: string };
-      }>('/api/user/ad-uploads', file);
+        asset: {
+          id: number;
+          storage_key: string;
+          url?: string;
+          original_filename: string;
+          mime_type?: string;
+          is_animated?: boolean;
+        };
+      }>('/api/user/ad-uploads', file, { area_key: areaKey });
 
       const resolvedAreaUrl =
         res.asset?.url?.trim() ||
@@ -359,6 +473,11 @@ export function AdvertisingPage() {
       if (!resolvedAreaUrl) {
         throw new Error('Alan görseli yüklendi ancak geçerli görsel adresi alınamadı.');
       }
+      const resIsGif =
+        res.asset.mime_type === 'image/gif' ||
+        isGifUrl(resolvedAreaUrl) ||
+        inspected.isGif;
+      const resIsAnimated = resIsGif && (res.asset.is_animated ?? inspected.isAnimated);
 
       setPerAreaCreatives((prev) => ({
         ...prev,
@@ -368,6 +487,13 @@ export function AdvertisingPage() {
           previewUrl,
           filename: file.name,
           uploading: false,
+          isGif: resIsGif,
+          isAnimated: resIsAnimated,
+          formatLabel: resIsAnimated
+            ? 'Animasyonlu GIF'
+            : resIsGif
+              ? 'Statik GIF (Tek Kare)'
+              : `Statik (${inspected.formatLabel})`,
           adTitle: prev[areaKey]?.adTitle ?? '',
           targetUrl: prev[areaKey]?.targetUrl ?? '',
         },
@@ -394,6 +520,9 @@ export function AdvertisingPage() {
     setUploadedAssetId(null);
     setUploadedUrl('');
     setUploadedFilename('');
+    setUploadedIsGif(false);
+    setUploadedIsAnimated(false);
+    setUploadedFormatLabel('');
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -476,9 +605,28 @@ export function AdvertisingPage() {
     if (!allAreasHaveCreative) {
       setFeedback({
         type: 'err',
-        text: 'Lütfen reklam görselinizi yükleyin (JPG, PNG veya WebP).',
+        text: onlyGifCapableAreasSelected
+          ? 'Lütfen reklam görselinizi yükleyin (JPG, PNG, WebP veya GIF).'
+          : 'Lütfen reklam görselinizi yükleyin (JPG, PNG veya WebP).',
       });
       return;
+    }
+
+    const mainIsGif = uploadedIsGif || isGifUrl(uploadedUrl);
+    if (mainIsGif) {
+      const blockedArea = selectedAreaDetails.find((area) => {
+        if (isGifEnabledAdArea(area.area_key)) return false;
+        const custom = perAreaCreatives[area.area_key];
+        const hasCustomNonGif = Boolean(custom?.imageUrl && !custom.isGif && !isGifUrl(custom.imageUrl));
+        return !hasCustomNonGif;
+      });
+      if (blockedArea) {
+        setFeedback({
+          type: 'err',
+          text: `"${blockedArea.name}" alanı GIF desteklemez. Lütfen ana görsel olarak JPG/PNG/WebP yükleyin veya bu alan için özel statik görsel seçin.`,
+        });
+        return;
+      }
     }
 
     setSubmitting(true);
@@ -1098,14 +1246,21 @@ export function AdvertisingPage() {
                     Ana Reklam Görseli Yükle *
                   </label>
                   <p className="text-[11px] text-[#9A958C] mb-2">
-                    Seçili alanlarda varsayılan görsel olarak kullanılır. JPG, JPEG, PNG veya WebP
-                    (Maksimum 4 MB).
+                    {onlyGifCapableAreasSelected
+                      ? 'Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarında varsayılan görsel olarak kullanılır. JPG, JPEG, PNG, WebP (maks. 4 MB) veya Animasyonlu GIF (maks. 6 MB).'
+                      : hasAnyGifCapableArea
+                        ? 'Seçili alanlarda varsayılan görsel olarak kullanılır (JPG, JPEG, PNG veya WebP · maks. 4 MB). Üst Banner, Sol/Sağ Sidebar alanları için aşağıdaki "Alanları Özelleştir" bölümünden ayrı GIF yükleyebilirsiniz.'
+                        : 'Seçili alanlarda varsayılan görsel olarak kullanılır. JPG, JPEG, PNG veya WebP (Maksimum 4 MB).'}
                   </p>
 
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                    accept={
+                      onlyGifCapableAreasSelected
+                        ? '.jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif'
+                        : '.jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp'
+                    }
                     onChange={handleImageSelect}
                     className="hidden"
                   />
@@ -1132,7 +1287,9 @@ export function AdvertisingPage() {
                           : 'Bilgisayarınızdan reklam görseli seçin'}
                       </div>
                       <div className="text-xs text-[#9A958C]">
-                        Desteklenen formatlar: JPG, JPEG, PNG, WebP (Maksimum 4 MB)
+                        {onlyGifCapableAreasSelected
+                          ? 'Desteklenen formatlar: JPG, JPEG, PNG, WebP (4 MB) · GIF / Animasyonlu GIF (6 MB)'
+                          : 'Desteklenen formatlar: JPG, JPEG, PNG, WebP (Maksimum 4 MB)'}
                       </div>
                     </button>
                   ) : (
@@ -1146,9 +1303,22 @@ export function AdvertisingPage() {
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-                        <span className="text-[#9A958C] truncate max-w-xs">
-                          Dosya: <strong className="text-[#E8E6E1]">{uploadedFilename}</strong>
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="text-[#9A958C] truncate max-w-xs">
+                            Dosya: <strong className="text-[#E8E6E1]">{uploadedFilename}</strong>
+                          </span>
+                          {uploadedFormatLabel && (
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                uploadedIsAnimated
+                                  ? 'bg-[#D4AF37]/15 border-[#D4AF37]/40 text-[#E8C966]'
+                                  : 'bg-[#161A24] border-white/[0.1] text-[#D1CCC2]'
+                              }`}
+                            >
+                              {uploadedFormatLabel}
+                            </span>
+                          )}
+                        </div>
                         <button
                           type="button"
                           onClick={() => fileInputRef.current?.click()}
@@ -1172,7 +1342,7 @@ export function AdvertisingPage() {
                           Alanlara Özel Görsel / Başlık (Opsiyonel)
                         </div>
                         <div className="text-[11px] text-[#9A958C]">
-                          Üst Banner ve Sidebar gibi farklı boyutlu alanlar için ayrı görsel
+                          Üst Banner ve Sidebar gibi farklı boyutlu alanlar için ayrı görsel (JPG, PNG, WebP veya animasyonlu GIF)
                           yükleyebilirsiniz; boş bırakılanlar ana görseli kullanır.
                         </div>
                       </div>
@@ -1189,6 +1359,7 @@ export function AdvertisingPage() {
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-white/[0.06]">
                         {selectedAreaDetails.map((area) => {
                           const custom = perAreaCreatives[area.area_key];
+                          const areaGifAllowed = isGifEnabledAdArea(area.area_key);
                           return (
                             <div
                               key={area.area_key}
@@ -1200,6 +1371,33 @@ export function AdvertisingPage() {
                                   {area.dimensions_text}
                                 </span>
                               </div>
+                              <div className="text-[10px] text-[#7D786F]">
+                                {areaGifAllowed
+                                  ? 'Format: JPG, PNG, WebP (4 MB) · GIF / Animasyonlu GIF (6 MB)'
+                                  : 'Format: JPG, PNG, WebP (maks. 4 MB)'}
+                              </div>
+                              {custom?.previewUrl && (
+                                <div className="space-y-1">
+                                  <div className="w-full h-24 rounded border border-white/[0.08] bg-[#08090D] overflow-hidden p-1">
+                                    <img
+                                      src={custom.previewUrl}
+                                      alt={area.name}
+                                      className="w-full h-full object-contain"
+                                    />
+                                  </div>
+                                  {custom.formatLabel && (
+                                    <span
+                                      className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                        custom.isAnimated
+                                          ? 'bg-[#D4AF37]/15 border-[#D4AF37]/40 text-[#E8C966]'
+                                          : 'bg-[#161A24] border-white/[0.1] text-[#D1CCC2]'
+                                      }`}
+                                    >
+                                      {custom.formatLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               <input
                                 type="text"
                                 placeholder="Özel başlık (opsiyonel)"
@@ -1213,6 +1411,9 @@ export function AdvertisingPage() {
                                       previewUrl: prev[area.area_key]?.previewUrl ?? '',
                                       filename: prev[area.area_key]?.filename ?? '',
                                       uploading: prev[area.area_key]?.uploading ?? false,
+                                      isGif: prev[area.area_key]?.isGif,
+                                      isAnimated: prev[area.area_key]?.isAnimated,
+                                      formatLabel: prev[area.area_key]?.formatLabel,
                                       adTitle: e.target.value,
                                       targetUrl: prev[area.area_key]?.targetUrl ?? '',
                                     },
@@ -1231,7 +1432,11 @@ export function AdvertisingPage() {
                                 </span>
                                 <input
                                   type="file"
-                                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                                  accept={
+                                    areaGifAllowed
+                                      ? '.jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif'
+                                      : '.jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp'
+                                  }
                                   className="hidden"
                                   onChange={(e) => {
                                     const f = e.target.files?.[0] ?? null;

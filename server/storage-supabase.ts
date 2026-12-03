@@ -1,5 +1,5 @@
 import {
-  AD_IMAGE_MAX_BYTES,
+  AD_GIF_MAX_BYTES,
   isSafeStorageKey,
   type AdMediaStorageAdapter,
   type AllowedAdImageMime,
@@ -7,6 +7,12 @@ import {
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from './supabase.ts';
 
 const SUPABASE_BUCKET_NAME = 'ad-banners';
+const ALLOWED_BUCKET_MIMES: AllowedAdImageMime[] = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+];
 
 export interface R2BucketLike {
   put(
@@ -51,14 +57,26 @@ export function createSupabaseMediaStorage(
     if (bucketEnsured) return;
     const supabase = getSupabaseServerClient(getEnv?.());
     const { data: buckets, error } = await supabase.storage.listBuckets();
-    if (!error && buckets?.some((b) => b.name === SUPABASE_BUCKET_NAME)) {
+    const existing = !error ? buckets?.find((b) => b.name === SUPABASE_BUCKET_NAME) : undefined;
+    if (existing) {
+      const currentMimes = Array.isArray(existing.allowed_mime_types)
+        ? existing.allowed_mime_types
+        : [];
+      const currentLimit = Number(existing.file_size_limit || 0);
+      if (!currentMimes.includes('image/gif') || currentLimit < AD_GIF_MAX_BYTES) {
+        await supabase.storage.updateBucket(SUPABASE_BUCKET_NAME, {
+          public: false,
+          fileSizeLimit: AD_GIF_MAX_BYTES,
+          allowedMimeTypes: ALLOWED_BUCKET_MIMES,
+        });
+      }
       bucketEnsured = true;
       return;
     }
     const { error: createErr } = await supabase.storage.createBucket(SUPABASE_BUCKET_NAME, {
       public: false,
-      fileSizeLimit: AD_IMAGE_MAX_BYTES,
-      allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+      fileSizeLimit: AD_GIF_MAX_BYTES,
+      allowedMimeTypes: ALLOWED_BUCKET_MIMES,
     });
     if (createErr && !createErr.message.toLowerCase().includes('already exists')) {
       throw new Error(`Supabase Storage bucket hatası: ${createErr.message}`);

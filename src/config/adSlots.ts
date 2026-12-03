@@ -40,6 +40,34 @@ export const AD_AREA_ORDER: AdAreaKey[] = [
   'above_footer',
 ];
 
+export const GIF_ENABLED_AD_AREAS = new Set<AdAreaKey>([
+  'top_banner',
+  'left_sidebar',
+  'right_sidebar',
+]);
+
+export const GIF_ENABLED_SLOT_KEYS = new Set<AdPlacementSlotKey>([
+  'desktop_top',
+  'mobile_top',
+  'desktop_left',
+  'desktop_right',
+  'mobile_inline',
+]);
+
+export function isGifEnabledAdArea(areaKey: AdAreaKey | string | null | undefined): boolean {
+  if (!areaKey) return false;
+  return GIF_ENABLED_AD_AREAS.has(areaKey as AdAreaKey);
+}
+
+export function isGifEnabledSlotKey(
+  slotKey: AdPlacementSlotKey | string | null | undefined,
+  areaKey?: AdAreaKey | string | null | undefined
+): boolean {
+  if (areaKey && isGifEnabledAdArea(areaKey)) return true;
+  if (!slotKey) return false;
+  return GIF_ENABLED_SLOT_KEYS.has(slotKey as AdPlacementSlotKey);
+}
+
 export const AD_AREA_CONFIGS: Record<AdAreaKey, AdAreaUiConfig> = {
   top_banner: {
     areaKey: 'top_banner',
@@ -50,7 +78,7 @@ export const AD_AREA_CONFIGS: Record<AdAreaKey, AdAreaUiConfig> = {
     description:
       'Ana sayfada header ve navigasyon menüsünün hemen altında yer alan yüksek görünürlüklü geniş yatay reklam alanı.',
     dimensionsText: '1200×180 px',
-    supportedRatios: '21:4 · 6:1 Yatay Banner (JPG/PNG/WEBP)',
+    supportedRatios: '21:4 · 6:1 Yatay Banner (JPG/PNG/WEBP/GIF)',
     locationBadge: 'Header Altı · Tüm Cihazlar',
     wireframeZone: 'top_banner',
   },
@@ -63,7 +91,7 @@ export const AD_AREA_CONFIGS: Record<AdAreaKey, AdAreaUiConfig> = {
     description:
       'Ana sayfanın sağ dikey sütununda sayfa boyunca sabitlenen vitrin alanı; mobilde içerik içi karta uyarlanır.',
     dimensionsText: '240×680 px',
-    supportedRatios: '1:3 · 9:16 Dikey Skyscraper (JPG/PNG/WEBP)',
+    supportedRatios: '1:3 · 9:16 Dikey Skyscraper (JPG/PNG/WEBP/GIF)',
     locationBadge: 'Sağ Kenar Çubuğu',
     wireframeZone: 'right_sidebar',
   },
@@ -76,7 +104,7 @@ export const AD_AREA_CONFIGS: Record<AdAreaKey, AdAreaUiConfig> = {
     description:
       'Ana sayfanın sol dikey sütununda sabitlenen vitrin alanı; mobilde responsive vitrin olarak gösterilir.',
     dimensionsText: '240×680 px',
-    supportedRatios: '1:3 · 9:16 Dikey Skyscraper (JPG/PNG/WEBP)',
+    supportedRatios: '1:3 · 9:16 Dikey Skyscraper (JPG/PNG/WEBP/GIF)',
     locationBadge: 'Sol Kenar Çubuğu',
     wireframeZone: 'left_sidebar',
   },

@@ -426,7 +426,7 @@ export interface AdMediaAssetRecord {
   user_id: EntityId | null;
   storage_key: string;
   storage_provider: 'supabase_storage' | 'local_fs' | 'r2';
-  mime_type: 'image/jpeg' | 'image/png' | 'image/webp';
+  mime_type: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
   byte_size: number;
   original_filename: string;
   approval_status: 'pending' | 'approved' | 'rejected';
@@ -598,7 +598,7 @@ export interface DataStore {
     user_id: EntityId | null;
     storage_key: string;
     storage_provider: 'supabase_storage' | 'local_fs' | 'r2';
-    mime_type: 'image/jpeg' | 'image/png' | 'image/webp';
+    mime_type: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
     byte_size: number;
     original_filename: string;
     approval_status?: 'pending' | 'approved' | 'rejected';

@@ -90,9 +90,20 @@ export async function apiRequest<T>(
   return data as T;
 }
 
-export async function apiUploadFile<T>(url: string, file: File): Promise<T> {
+export async function apiUploadFile<T>(
+  url: string,
+  file: File,
+  extraFields?: Record<string, string>
+): Promise<T> {
   const formData = new FormData();
   formData.append('file', file);
+  if (extraFields) {
+    for (const [k, v] of Object.entries(extraFields)) {
+      if (v !== undefined && v !== null && v !== '') {
+        formData.append(k, String(v));
+      }
+    }
+  }
 
   const headers = new Headers();
   const token = getAuthToken();
@@ -118,6 +129,119 @@ export async function apiUploadFile<T>(url: string, file: File): Promise<T> {
     throw new ApiError(errMsg, res.status);
   }
   return data as T;
+}
+
+export function isGifUrl(url: string | undefined | null): boolean {
+  if (!url) return false;
+  const clean = url.trim().split('#')[0]?.split('?')[0]?.toLowerCase() || '';
+  return clean.endsWith('.gif');
+}
+
+export interface ClientImageInspection {
+  mimeType: string | null;
+  formatLabel: 'GIF' | 'JPG' | 'PNG' | 'WEBP' | 'Bilinmiyor';
+  isGif: boolean;
+  isAnimated: boolean;
+  frameCount: number;
+}
+
+export async function inspectClientImageFile(file: File): Promise<ClientImageInspection> {
+  const buf = new Uint8Array(await file.slice(0, 6 * 1024 * 1024 + 1).arrayBuffer());
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', formatLabel: 'JPG', isGif: false, isAnimated: false, frameCount: 1 };
+  }
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return { mimeType: 'image/png', formatLabel: 'PNG', isGif: false, isAnimated: false, frameCount: 1 };
+  }
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return { mimeType: 'image/webp', formatLabel: 'WEBP', isGif: false, isAnimated: false, frameCount: 1 };
+  }
+  if (
+    buf.length >= 14 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    let pos = 13;
+    const packed = buf[10];
+    if ((packed & 0x80) !== 0) {
+      pos += 3 * (1 << ((packed & 0x07) + 1));
+    }
+    let frames = 0;
+    const skipSubs = () => {
+      while (pos < buf.length) {
+        const len = buf[pos++];
+        if (len === 0) return true;
+        pos += len;
+      }
+      return false;
+    };
+    while (pos < buf.length) {
+      const b = buf[pos++];
+      if (b === 0x3b) break;
+      if (b === 0x21) {
+        if (pos >= buf.length) break;
+        pos++;
+        if (!skipSubs()) break;
+      } else if (b === 0x2c) {
+        if (pos + 9 > buf.length) break;
+        const lp = buf[pos + 8];
+        pos += 9;
+        if ((lp & 0x80) !== 0) {
+          pos += 3 * (1 << ((lp & 0x07) + 1));
+        }
+        if (pos >= buf.length) break;
+        pos++;
+        if (!skipSubs()) break;
+        frames++;
+        if (frames >= 2) {
+          // Stop scanning early once animated status is confirmed
+          return {
+            mimeType: 'image/gif',
+            formatLabel: 'GIF',
+            isGif: true,
+            isAnimated: true,
+            frameCount: frames,
+          };
+        }
+      } else {
+        break;
+      }
+    }
+    return {
+      mimeType: 'image/gif',
+      formatLabel: 'GIF',
+      isGif: true,
+      isAnimated: frames >= 2,
+      frameCount: Math.max(1, frames),
+    };
+  }
+  return {
+    mimeType: file.type || null,
+    formatLabel: 'Bilinmiyor',
+    isGif: false,
+    isAnimated: false,
+    frameCount: 1,
+  };
 }
 
 export function getClientDeviceType(): 'desktop' | 'mobile' {

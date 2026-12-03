@@ -12,6 +12,10 @@ import {
 import { registerDiscoveryRoutes } from './discovery/routes.ts';
 import type { DiscoveryStore } from './discovery/types.ts';
 import {
+  isGifAllowedForAreaKey,
+  isGifAllowedForProductKey,
+  isGifAllowedForSlotKey,
+  isGifImageReference,
   isSafeStorageKey,
   validateAdImageFile,
   type AdMediaStorageAdapter,
@@ -934,6 +938,37 @@ export function createApiApp(
     return c.json({ submission: updated });
   });
 
+  const PRODUCT_AREA_MAP: Record<string, AdAreaKey[]> = {
+    wide_package: ['top_banner', 'left_sidebar', 'right_sidebar'],
+    popup_ad: ['entry_popup'],
+    slider_ad: ['center_area'],
+    in_list: ['in_list'],
+    above_footer: ['above_footer'],
+    entry_popup: ['entry_popup'],
+    center_area: ['center_area'],
+  };
+
+  async function isCreativeGif(
+    store: DataStore,
+    assetId?: number | null,
+    imageUrl?: string | null
+  ): Promise<boolean> {
+    if (isGifImageReference(imageUrl)) return true;
+    if (assetId != null && Number.isInteger(assetId) && assetId > 0) {
+      const asset = await store.getAdMediaAssetById(assetId);
+      if (asset?.mime_type === 'image/gif') return true;
+    }
+    const trimmedUrl = String(imageUrl || '').trim();
+    if (trimmedUrl.startsWith('/api/ads/media/')) {
+      const key = trimmedUrl.slice('/api/ads/media/'.length).split('?')[0];
+      if (isSafeStorageKey(key)) {
+        const asset = await store.getAdMediaAssetByKey(key);
+        if (asset?.mime_type === 'image/gif') return true;
+      }
+    }
+    return false;
+  }
+
   async function handleAdImageUpload(c: Context<ApiAppEnv>, isAdminUpload: boolean) {
     const mediaStorage = c.get('runtime').mediaStorage;
     if (!mediaStorage) {
@@ -955,12 +990,36 @@ export function createApiApp(
       return c.json({ error: 'Lütfen yüklenecek bir afiş görseli seçin.' }, 400);
     }
 
+    const rawAreaKey =
+      typeof formData.get('area_key') === 'string' ? String(formData.get('area_key')).trim() : '';
+    const rawSlotKey =
+      typeof formData.get('slot_key') === 'string' ? String(formData.get('slot_key')).trim() : '';
+    const rawProductKey =
+      typeof formData.get('product_key') === 'string'
+        ? String(formData.get('product_key')).trim()
+        : '';
+
+    let allowGif = true;
+    if (rawAreaKey && !isGifAllowedForAreaKey(rawAreaKey)) allowGif = false;
+    if (rawSlotKey && !isGifAllowedForSlotKey(rawSlotKey)) allowGif = false;
+    if (rawProductKey) {
+      const keys = rawProductKey
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean);
+      if (keys.length > 0 && keys.some((k) => !isGifAllowedForProductKey(k))) {
+        allowGif = false;
+      }
+    }
+
     const fileLike = rawFile as Blob & { name?: string };
     const buffer = new Uint8Array(await fileLike.arrayBuffer());
     const originalFilename = (fileLike.name || 'banner.png')
       .replace(/[^a-zA-Z0-9._-]/g, '_')
       .slice(0, 120);
-    const validation = validateAdImageFile(buffer, fileLike.type || '', originalFilename);
+    const validation = validateAdImageFile(buffer, fileLike.type || '', originalFilename, {
+      allowGif,
+    });
 
     if (!validation.ok) {
       return c.json({ error: validation.error }, 400);
@@ -983,6 +1042,10 @@ export function createApiApp(
         asset: {
           ...asset,
           url: `/api/ads/media/${asset.storage_key}`,
+          is_animated: validatedFile.isAnimated,
+          frame_count: validatedFile.frameCount,
+          width: validatedFile.width,
+          height: validatedFile.height,
         },
       },
       201
@@ -1084,6 +1147,18 @@ export function createApiApp(
         return c.json({ error: 'Bu afiş görselini kullanma yetkiniz yok.' }, 403);
       }
       bannerImage = `/api/ads/media/${asset.storage_key}`;
+    }
+
+    if (await isCreativeGif(store, imageAssetId, bannerImage)) {
+      if (!placementSlot || !isGifAllowedForSlotKey(placementSlot)) {
+        return c.json(
+          {
+            error:
+              'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar reklam alanlarında kullanılabilir.',
+          },
+          400
+        );
+      }
     }
 
     if (serverName.length < 2 || bannerTitle.length < 4 || !targetUrl || !bannerImage || senderName.length < 2) {
@@ -1462,6 +1537,97 @@ export function createApiApp(
         },
         400
       );
+    }
+
+    const GIF_AREA_ERROR =
+      'GIF / animasyonlu reklamlar yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarında kullanılabilir. Diğer alanlar için JPG, PNG veya WebP yükleyin.';
+
+    if (topAreaCreativesRes.value) {
+      for (const [ak, creative] of Object.entries(topAreaCreativesRes.value)) {
+        if (
+          !isGifAllowedForAreaKey(ak) &&
+          creative &&
+          (await isCreativeGif(store, creative.image_asset_id, creative.image_url))
+        ) {
+          return c.json({ error: GIF_AREA_ERROR }, 400);
+        }
+      }
+    }
+
+    if (products && products.length > 0) {
+      for (const prod of products) {
+        if (prod.area_creatives) {
+          for (const [ak, creative] of Object.entries(prod.area_creatives)) {
+            if (
+              !isGifAllowedForAreaKey(ak) &&
+              creative &&
+              (await isCreativeGif(store, creative.image_asset_id, creative.image_url))
+            ) {
+              return c.json({ error: GIF_AREA_ERROR }, 400);
+            }
+          }
+        }
+        const areas = PRODUCT_AREA_MAP[prod.product_key] || [];
+        for (const ak of areas) {
+          if (isGifAllowedForAreaKey(ak)) continue;
+          const areaOverride =
+            prod.area_creatives?.[ak] ?? topAreaCreativesRes.value?.[ak];
+          const resolvedAssetId =
+            areaOverride?.image_asset_id !== undefined
+              ? areaOverride.image_asset_id
+              : prod.image_asset_id !== undefined
+                ? prod.image_asset_id
+                : imageAssetId;
+          const resolvedImageUrl =
+            areaOverride?.image_url || prod.image_url || imageUrl;
+          if (await isCreativeGif(store, resolvedAssetId, resolvedImageUrl)) {
+            return c.json({ error: GIF_AREA_ERROR }, 400);
+          }
+        }
+      }
+    } else if (productKeys && productKeys.length > 0) {
+      for (const pk of productKeys) {
+        const areas = PRODUCT_AREA_MAP[pk] || [];
+        for (const ak of areas) {
+          if (isGifAllowedForAreaKey(ak)) continue;
+          const areaOverride = topAreaCreativesRes.value?.[ak];
+          const resolvedAssetId =
+            areaOverride?.image_asset_id !== undefined
+              ? areaOverride.image_asset_id
+              : imageAssetId;
+          const resolvedImageUrl = areaOverride?.image_url || imageUrl;
+          if (await isCreativeGif(store, resolvedAssetId, resolvedImageUrl)) {
+            return c.json({ error: GIF_AREA_ERROR }, 400);
+          }
+        }
+      }
+    } else if (items && items.length > 0) {
+      for (const item of items) {
+        if (
+          !isGifAllowedForAreaKey(item.area_key) &&
+          (await isCreativeGif(
+            store,
+            item.image_asset_id ?? imageAssetId,
+            item.image_url || imageUrl
+          ))
+        ) {
+          return c.json({ error: GIF_AREA_ERROR }, 400);
+        }
+      }
+    } else if (productKey) {
+      const areas = PRODUCT_AREA_MAP[productKey] || [];
+      for (const ak of areas) {
+        if (isGifAllowedForAreaKey(ak)) continue;
+        const areaOverride = topAreaCreativesRes.value?.[ak];
+        const resolvedAssetId =
+          areaOverride?.image_asset_id !== undefined
+            ? areaOverride.image_asset_id
+            : imageAssetId;
+        const resolvedImageUrl = areaOverride?.image_url || imageUrl;
+        if (await isCreativeGif(store, resolvedAssetId, resolvedImageUrl)) {
+          return c.json({ error: GIF_AREA_ERROR }, 400);
+        }
+      }
     }
 
     const result = await store.createUserAdOrder(user.id, {
@@ -1972,7 +2138,47 @@ export function createApiApp(
       }
     }
 
-    const updated = await getStoreOrThrow(c).updateAdminAdProduct(keyOrId, {
+    const store = getStoreOrThrow(c);
+    if (areaCreatives) {
+      for (const [ak, creative] of Object.entries(areaCreatives)) {
+        if (
+          !isGifAllowedForAreaKey(ak) &&
+          creative?.image_url &&
+          (await isCreativeGif(store, null, creative.image_url))
+        ) {
+          return c.json(
+            {
+              error:
+                'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar reklam alanlarında kullanılabilir.',
+            },
+            400
+          );
+        }
+      }
+    }
+    if (imageUrl && (await isCreativeGif(store, null, imageUrl))) {
+      let resolvedProductKey = keyOrId;
+      if (!isGifAllowedForProductKey(resolvedProductKey)) {
+        const allProds = await store.listAdminAdProducts();
+        const foundProd = allProds.find(
+          (p) => p.product_key === keyOrId || String(p.id) === keyOrId
+        );
+        if (foundProd) {
+          resolvedProductKey = foundProd.product_key;
+        }
+      }
+      if (!isGifAllowedForProductKey(resolvedProductKey)) {
+        return c.json(
+          {
+            error:
+              'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarını kapsayan Yan + Üst Reklam Paketi için kullanılabilir.',
+          },
+          400
+        );
+      }
+    }
+
+    const updated = await store.updateAdminAdProduct(keyOrId, {
       name: body.name !== undefined ? String(body.name).trim() : undefined,
       description: body.description !== undefined ? String(body.description).trim() : undefined,
       price_tl: priceTl,
@@ -2063,7 +2269,20 @@ export function createApiApp(
       ? (String(body.status) as 'active' | 'inactive' | 'expired')
       : undefined;
 
-    const updated = await getStoreOrThrow(c).updateAdminAdSpace(areaOrSlot, {
+    const store = getStoreOrThrow(c);
+    if (imageUrl && (await isCreativeGif(store, null, imageUrl))) {
+      if (!isGifAllowedForSlotKey(areaOrSlot)) {
+        return c.json(
+          {
+            error:
+              'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar reklam alanlarında kullanılabilir.',
+          },
+          400
+        );
+      }
+    }
+
+    const updated = await store.updateAdminAdSpace(areaOrSlot, {
       name: body.name !== undefined ? String(body.name).trim() : undefined,
       description: body.description !== undefined ? String(body.description).trim() : undefined,
       dimensions_text:
@@ -2275,7 +2494,20 @@ export function createApiApp(
       return c.json({ error: 'Paket, sunucu adı ve afiş başlığı zorunludur.' }, 400);
     }
 
-    const created = await getStoreOrThrow(c).createAdminCampaign(c.get('user')!.id, {
+    const store = getStoreOrThrow(c);
+    if (await isCreativeGif(store, imageAssetId, bannerImage)) {
+      if (!placementSlot || !isGifAllowedForSlotKey(placementSlot)) {
+        return c.json(
+          {
+            error:
+              'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar reklam alanlarında kullanılabilir.',
+          },
+          400
+        );
+      }
+    }
+
+    const created = await store.createAdminCampaign(c.get('user')!.id, {
       package_id: packageId,
       server_name: serverName,
       banner_title: bannerTitle,
@@ -2324,7 +2556,22 @@ export function createApiApp(
       ? (String(body.image_approval_status) as 'pending' | 'approved' | 'rejected')
       : undefined;
 
-    const updated = await getStoreOrThrow(c).updateAdminCampaign(id, {
+    const store = getStoreOrThrow(c);
+    if (bannerImage && (await isCreativeGif(store, null, bannerImage))) {
+      const targetSlot =
+        body.placement_slot !== undefined ? String(body.placement_slot || '').trim() : null;
+      if (!targetSlot || !isGifAllowedForSlotKey(targetSlot)) {
+        return c.json(
+          {
+            error:
+              'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar reklam alanlarında kullanılabilir.',
+          },
+          400
+        );
+      }
+    }
+
+    const updated = await store.updateAdminCampaign(id, {
       status,
       banner_title: bannerTitle,
       banner_subtitle: bannerSubtitle,
@@ -2507,7 +2754,26 @@ export function createApiApp(
             : 'inactive'
           : rawStatus;
 
-    const updated = await getStoreOrThrow(c).updateAdPlacement(slotOrId, {
+    const store = getStoreOrThrow(c);
+    if (imageUrl && (await isCreativeGif(store, null, imageUrl))) {
+      let resolvedSlot = slotOrId;
+      if (!isGifAllowedForSlotKey(resolvedSlot) && /^\d+$/.test(slotOrId)) {
+        const allPlacements = await store.listAdminPlacements();
+        const found = allPlacements.find((p) => String(p.id) === slotOrId);
+        if (found) resolvedSlot = found.slot_key;
+      }
+      if (!isGifAllowedForSlotKey(resolvedSlot)) {
+        return c.json(
+          {
+            error:
+              'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar reklam alanlarında kullanılabilir.',
+          },
+          400
+        );
+      }
+    }
+
+    const updated = await store.updateAdPlacement(slotOrId, {
       is_active: resolvedIsActive,
       area_is_active: parsePlacementBoolean(body.area_is_active),
       is_for_sale: parsePlacementBoolean(body.is_for_sale),

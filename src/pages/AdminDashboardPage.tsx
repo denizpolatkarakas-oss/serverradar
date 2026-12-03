@@ -48,6 +48,7 @@ import {
   AD_PRODUCT_UI_CONFIGS,
   HOME_SLIDER_SLOT_CONFIGS,
   HOME_SLIDER_SLOT_KEYS,
+  isGifEnabledSlotKey,
 } from '../config/adSlots.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
@@ -60,6 +61,8 @@ import {
   formatTL,
   fromIstanbulDateTimeLocal,
   getStatusLabel,
+  inspectClientImageFile,
+  isGifUrl,
   parseTimestampUtcMs,
   toIstanbulDateTimeLocal,
 } from '../lib/api.ts';
@@ -218,6 +221,19 @@ export function AdminDashboardPage() {
   const [placementUploadingKey, setPlacementUploadingKey] = useState<string | null>(null);
   const [placementCardStatus, setPlacementCardStatus] = useState<
     Record<string, { type: 'ok' | 'err'; text: string }>
+  >({});
+  const [adFormatMetaByUrl, setAdFormatMetaByUrl] = useState<
+    Record<
+      string,
+      {
+        isGif: boolean;
+        isAnimated: boolean;
+        label: string;
+        frameCount?: number;
+        width?: number | null;
+        height?: number | null;
+      }
+    >
   >({});
 
   // Independent Ad Pricing state
@@ -698,11 +714,24 @@ export function AdminDashboardPage() {
 
   const handleAdminBannerUpload = async (file: File | null) => {
     if (!file) return;
+    const inspected = await inspectClientImageFile(file);
+    if (
+      file.type === 'image/gif' ||
+      inspected.isGif ||
+      file.name.toLowerCase().endsWith('.gif')
+    ) {
+      notify(
+        'err',
+        'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarında kullanılabilir.'
+      );
+      return;
+    }
     setBannerUploading(true);
     try {
       const res = await apiUploadFile<{ asset: { id: number; url: string } }>(
         '/api/admin/ad-uploads',
-        file
+        file,
+        { slot_key: 'homepage_banner' }
       );
       setBannerImage(res.asset.url);
       setBannerImageAssetId(res.asset.id);
@@ -1045,32 +1074,135 @@ export function AdminDashboardPage() {
     }
   };
 
+  const resolveCreativeFormatBadge = (imageUrl: string | undefined | null) => {
+    const cleanUrl = String(imageUrl || '').trim();
+    if (!cleanUrl) return null;
+    const recorded = adFormatMetaByUrl[cleanUrl];
+    if (recorded) return recorded;
+    if (isGifUrl(cleanUrl)) {
+      return {
+        isGif: true,
+        isAnimated: true,
+        label: 'GIF (Animasyonlu Döngü)',
+      };
+    }
+    return {
+      isGif: false,
+      isAnimated: false,
+      label: 'Statik Görsel (JPG / PNG / WebP)',
+    };
+  };
+
   const handleAdProductImageUpload = async (
     product: AdminAdProduct,
     file: File | null,
     targetAreaKey?: AdAreaKey
   ) => {
     if (!file) return;
+    const isWide = product.product_key === 'wide_package';
+    const inspected = await inspectClientImageFile(file);
+    const isGifCandidate =
+      file.type === 'image/gif' ||
+      inspected.isGif ||
+      file.name.toLowerCase().endsWith('.gif');
+
+    if (isGifCandidate && !isWide) {
+      const msg =
+        'GIF / animasyonlu reklam formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarını kapsayan Yan + Üst Reklam Paketi için kullanılabilir.';
+      setPlacementCardStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'err', text: msg },
+      }));
+      setActionMsg({ type: 'err', text: msg });
+      return;
+    }
+
+    const allowedMimes = isWide
+      ? new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+      : new Set(['image/jpeg', 'image/png', 'image/webp']);
+    const effectiveMime = inspected.mimeType || file.type;
+    if (!effectiveMime || !allowedMimes.has(effectiveMime)) {
+      const msg = isWide
+        ? 'Yalnızca gerçek JPG, JPEG, PNG, WebP veya GIF görselleri yüklenebilir.'
+        : 'Yalnızca gerçek JPG, JPEG, PNG veya WebP görselleri yüklenebilir.';
+      setPlacementCardStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'err', text: msg },
+      }));
+      setActionMsg({ type: 'err', text: msg });
+      return;
+    }
+
+    const maxBytes = isGifCandidate ? 6 * 1024 * 1024 : 4 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      const msg = isGifCandidate
+        ? 'GIF reklam dosyası en fazla 6 MB olabilir.'
+        : 'Görsel boyutu en fazla 4 MB olabilir.';
+      setPlacementCardStatus((prev) => ({
+        ...prev,
+        [product.product_key]: { type: 'err', text: msg },
+      }));
+      setActionMsg({ type: 'err', text: msg });
+      return;
+    }
+
     const uploadKey = targetAreaKey ? `${product.product_key}:${targetAreaKey}` : product.product_key;
     setPlacementUploadingKey(uploadKey);
     try {
-      const res = await apiUploadFile<{ asset: { id: number; url: string } }>(
-        '/api/admin/ad-uploads',
-        file
-      );
+      const res = await apiUploadFile<{
+        asset: {
+          id: number;
+          url: string;
+          mime_type?: string;
+          is_animated?: boolean;
+          frame_count?: number;
+          width?: number | null;
+          height?: number | null;
+        };
+      }>('/api/admin/ad-uploads', file, {
+        product_key: product.product_key,
+        ...(targetAreaKey ? { area_key: targetAreaKey } : {}),
+      });
+      const resIsGif =
+        res.asset.mime_type === 'image/gif' ||
+        isGifUrl(res.asset.url) ||
+        inspected.isGif;
+      const resIsAnimated = resIsGif && (res.asset.is_animated ?? inspected.isAnimated);
+      const formatLabel = resIsAnimated
+        ? `Animasyonlu GIF (${res.asset.frame_count || inspected.frameCount} kare · Otomatik Döngü)`
+        : resIsGif
+          ? 'Statik GIF (Tek Kare)'
+          : `Statik Görsel (${inspected.formatLabel})`;
+
+      setAdFormatMetaByUrl((prev) => ({
+        ...prev,
+        [res.asset.url]: {
+          isGif: resIsGif,
+          isAnimated: resIsAnimated,
+          label: formatLabel,
+          frameCount: res.asset.frame_count ?? inspected.frameCount,
+          width: res.asset.width ?? null,
+          height: res.asset.height ?? null,
+        },
+      }));
+
       if (targetAreaKey) {
         updateLocalAdProductAreaImage(product.product_key, targetAreaKey, res.asset.url);
         await handleSaveAdProduct(
           product,
           { area_creatives: { [targetAreaKey]: { image_url: res.asset.url } } },
-          'Alan görseli yüklendi ve kaydedildi.'
+          resIsAnimated
+            ? 'Animasyonlu GIF doğrulandı, alana yüklendi ve kaydedildi.'
+            : 'Alan görseli yüklendi ve kaydedildi.'
         );
       } else {
         updateLocalAdProductBanner(product.product_key, { image_url: res.asset.url });
         await handleSaveAdProduct(
           product,
           { image_url: res.asset.url },
-          'Reklam görseli yüklendi ve ürüne uygulandı.'
+          resIsAnimated
+            ? 'Animasyonlu GIF doğrulandı ve 3 alana uygulandı.'
+            : 'Reklam görseli yüklendi ve ürüne uygulandı.'
         );
       }
     } catch (err) {
@@ -1186,11 +1318,27 @@ export function AdminDashboardPage() {
 
   const handlePlacementUpload = async (slotKey: string, file: File | null) => {
     if (!file) return;
+    const slotSupportsGif = isGifEnabledSlotKey(slotKey);
+    const inspected = await inspectClientImageFile(file);
+    const isGifCandidate =
+      file.type === 'image/gif' ||
+      inspected.isGif ||
+      file.name.toLowerCase().endsWith('.gif');
+    if (isGifCandidate && !slotSupportsGif) {
+      setPlacementNotice(
+        slotKey,
+        'err',
+        'GIF formatı yalnızca Üst Banner, Sol Sidebar ve Sağ Sidebar alanlarında kullanılabilir.'
+      );
+      return;
+    }
+
     setPlacementUploadingKey(slotKey);
     try {
       const res = await apiUploadFile<{ asset: { id: number; url: string } }>(
         '/api/admin/ad-uploads',
-        file
+        file,
+        { slot_key: slotKey }
       );
       updateLocalPlacement(slotKey, { image_url: res.asset.url });
       const patchRes = await apiRequest<{ message: string; placement: AdPlacement }>(
@@ -2785,7 +2933,7 @@ export function AdminDashboardPage() {
                                     alt={order.ad_title || order.server_name}
                                     fallbackTitle={order.server_name}
                                     useBearerAuth
-                                    className="w-full h-full object-cover"
+                                    className={`w-full h-full ${isGifUrl(order.image_url) ? 'object-contain' : 'object-cover'}`}
                                   />
                                 </div>
 
@@ -2804,6 +2952,17 @@ export function AdminDashboardPage() {
                                     <span className="px-2 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966] font-mono-tabular text-[10px] font-semibold">
                                       Sabit 7 Gün
                                     </span>
+                                    {order.image_url && (
+                                      <span
+                                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                          isGifUrl(order.image_url)
+                                            ? 'bg-[#D4AF37]/15 border-[#D4AF37]/35 text-[#E8C966]'
+                                            : 'bg-[#161A24] border-white/[0.08] text-[#9A958C]'
+                                        }`}
+                                      >
+                                        {isGifUrl(order.image_url) ? 'Animasyonlu GIF' : 'Statik Görsel'}
+                                      </span>
+                                    )}
                                   </div>
 
                                   <div className="flex flex-wrap items-center gap-2 text-[11px]">
@@ -2861,43 +3020,69 @@ export function AdminDashboardPage() {
                                             item.area_key === 'top_banner' ||
                                             item.area_key === 'left_sidebar' ||
                                             item.area_key === 'right_sidebar';
+                                          const itemImg = (item.image_url || '').trim();
+                                          const itemIsGif = isGifUrl(itemImg);
                                           return (
                                             <div
                                               key={item.id}
                                               className="flex flex-wrap items-center justify-between gap-2 bg-[#101218] border border-white/[0.05] rounded px-2.5 py-2 text-[11px]"
                                             >
-                                              <div className="min-w-0 space-y-0.5">
-                                                <div className="flex flex-wrap items-center gap-2">
-                                                  <span className="font-semibold text-[#F5F2EB]">
-                                                    {item.area_name_snapshot}
-                                                  </span>
-                                                  {isWideItem && (
-                                                    <span className="px-1.5 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966] text-[10px]">
-                                                      Yan + Üst Paket (Birlikte)
+                                              <div className="flex items-center gap-2.5 min-w-0">
+                                                {itemImg && (
+                                                  <div className="w-16 h-10 rounded overflow-hidden bg-[#08090D] border border-white/[0.08] shrink-0">
+                                                    <ResilientImage
+                                                      src={itemImg}
+                                                      alt={item.area_name_snapshot}
+                                                      fallbackTitle={item.area_name_snapshot}
+                                                      useBearerAuth
+                                                      className={`w-full h-full ${itemIsGif ? 'object-contain' : 'object-cover'}`}
+                                                    />
+                                                  </div>
+                                                )}
+                                                <div className="min-w-0 space-y-0.5">
+                                                  <div className="flex flex-wrap items-center gap-2">
+                                                    <span className="font-semibold text-[#F5F2EB]">
+                                                      {item.area_name_snapshot}
                                                     </span>
-                                                  )}
-                                                  <span className="text-[#9A958C]">
-                                                    7 Gün (Sabit) · {formatTL(item.unit_price_tl)}
-                                                  </span>
-                                                  <span
-                                                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                                      item.item_status === 'active'
-                                                        ? 'bg-emerald-500/15 text-emerald-300'
-                                                        : item.item_status === 'paused'
-                                                          ? 'bg-amber-500/15 text-amber-300'
-                                                          : item.item_status === 'rejected'
-                                                            ? 'bg-rose-500/15 text-rose-300'
-                                                            : 'bg-white/10 text-[#9A958C]'
-                                                    }`}
-                                                  >
-                                                    {getStatusLabel(item.item_status)}
-                                                  </span>
-                                                </div>
-                                                <div className="font-mono-tabular text-[10px] text-[#9A958C]">
-                                                  Gösterim: {item.impressions ?? 0} · Tık: {item.clicks ?? 0} · CTR: %{item.ctr ?? 0}
-                                                  {item.starts_at && item.ends_at
-                                                    ? ` · ${formatDateTimeTr(item.starts_at)} – ${formatDateTimeTr(item.ends_at)}`
-                                                    : ''}
+                                                    {isWideItem && (
+                                                      <span className="px-1.5 py-0.5 rounded bg-[#D4AF37]/15 text-[#E8C966] text-[10px]">
+                                                        Yan + Üst Paket (Birlikte)
+                                                      </span>
+                                                    )}
+                                                    {itemImg && (
+                                                      <span
+                                                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                                          itemIsGif
+                                                            ? 'bg-[#D4AF37]/15 border-[#D4AF37]/35 text-[#E8C966]'
+                                                            : 'bg-[#161A24] border-white/[0.08] text-[#9A958C]'
+                                                        }`}
+                                                      >
+                                                        {itemIsGif ? 'Animasyonlu GIF' : 'Statik Görsel'}
+                                                      </span>
+                                                    )}
+                                                    <span className="text-[#9A958C]">
+                                                      7 Gün (Sabit) · {formatTL(item.unit_price_tl)}
+                                                    </span>
+                                                    <span
+                                                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                                        item.item_status === 'active'
+                                                          ? 'bg-emerald-500/15 text-emerald-300'
+                                                          : item.item_status === 'paused'
+                                                            ? 'bg-amber-500/15 text-amber-300'
+                                                            : item.item_status === 'rejected'
+                                                              ? 'bg-rose-500/15 text-rose-300'
+                                                              : 'bg-white/10 text-[#9A958C]'
+                                                      }`}
+                                                    >
+                                                      {getStatusLabel(item.item_status)}
+                                                    </span>
+                                                  </div>
+                                                  <div className="font-mono-tabular text-[10px] text-[#9A958C]">
+                                                    Gösterim: {item.impressions ?? 0} · Tık: {item.clicks ?? 0} · CTR: %{item.ctr ?? 0}
+                                                    {item.starts_at && item.ends_at
+                                                      ? ` · ${formatDateTimeTr(item.starts_at)} – ${formatDateTimeTr(item.ends_at)}`
+                                                      : ''}
+                                                  </div>
                                                 </div>
                                               </div>
 
@@ -3579,8 +3764,13 @@ export function AdminDashboardPage() {
                             {/* For wide_package show all 3 bundled area images; for single products show one image upload */}
                             {isWideBundle && (product.direct_placements?.length ?? 0) > 0 ? (
                               <div className="space-y-3">
-                                <div className="flex items-center justify-between gap-2 text-[11px] text-[#9A958C]">
-                                  <span>Pakete Dahil 3 Alan Görselleri (Üst Banner + Sol Sidebar + Sağ Sidebar)</span>
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9A958C]">
+                                  <div>
+                                    <div>Pakete Dahil 3 Alan Görselleri (Üst Banner + Sol Sidebar + Sağ Sidebar)</div>
+                                    <div className="text-[10px] text-[#7D786F]">
+                                      Desteklenen formatlar: JPG, PNG, WebP (maks. 4 MB) ve GIF / Animasyonlu GIF (maks. 6 MB)
+                                    </div>
+                                  </div>
                                   <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[#E8C966] cursor-pointer hover:border-[#D4AF37]">
                                     <ImagePlus className="w-3.5 h-3.5" />
                                     <span>
@@ -3590,7 +3780,7 @@ export function AdminDashboardPage() {
                                     </span>
                                     <input
                                       type="file"
-                                      accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                                      accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif"
                                       className="hidden"
                                       onChange={(e) => {
                                         const f = e.target.files?.[0] ?? null;
@@ -3605,6 +3795,7 @@ export function AdminDashboardPage() {
                                     const ak = (dp.area_key || 'top_banner') as AdAreaKey;
                                     const areaDetail = product.area_details?.find((a) => a.area_key === ak);
                                     const upKey = `${product.product_key}:${ak}`;
+                                    const fmtBadge = resolveCreativeFormatBadge(dp.image_url);
                                     return (
                                       <div
                                         key={dp.slot_key}
@@ -3619,13 +3810,28 @@ export function AdminDashboardPage() {
                                           </span>
                                         </div>
                                         {dp.image_url ? (
-                                          <div className="w-full h-24 rounded border border-white/[0.08] bg-[#101218] overflow-hidden p-1">
-                                            <ResilientImage
-                                              src={dp.image_url}
-                                              alt={areaDetail?.name || dp.name}
-                                              useBearerAuth
-                                              className="w-full h-full object-contain"
-                                            />
+                                          <div className="space-y-1.5">
+                                            <div className="w-full h-24 rounded border border-white/[0.08] bg-[#101218] overflow-hidden p-1">
+                                              <ResilientImage
+                                                src={dp.image_url}
+                                                alt={areaDetail?.name || dp.name}
+                                                useBearerAuth
+                                                className="w-full h-full object-contain"
+                                              />
+                                            </div>
+                                            {fmtBadge && (
+                                              <div className="flex items-center justify-between gap-1.5">
+                                                <span
+                                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                                    fmtBadge.isAnimated
+                                                      ? 'bg-[#D4AF37]/15 border-[#D4AF37]/40 text-[#E8C966]'
+                                                      : 'bg-[#161A24] border-white/[0.08] text-[#9A958C]'
+                                                  }`}
+                                                >
+                                                  {fmtBadge.label}
+                                                </span>
+                                              </div>
+                                            )}
                                           </div>
                                         ) : (
                                           <div className="w-full h-20 rounded border border-dashed border-white/[0.1] bg-[#101218] flex items-center justify-center text-[10px] text-[#7D786F]">
@@ -3644,7 +3850,7 @@ export function AdminDashboardPage() {
                                             </span>
                                             <input
                                               type="file"
-                                              accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                                              accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif"
                                               className="hidden"
                                               onChange={(e) => {
                                                 const f = e.target.files?.[0] ?? null;
@@ -3673,7 +3879,7 @@ export function AdminDashboardPage() {
                             ) : (
                               <div className="space-y-2">
                                 <div className="flex items-center justify-between gap-2 text-[11px] text-[#9A958C]">
-                                  <span>Reklam Görseli</span>
+                                  <span>Reklam Görseli (JPG / PNG / WebP)</span>
                                   <div className="flex items-center gap-2">
                                     {direct.image_url && (
                                       <button
@@ -3710,13 +3916,18 @@ export function AdminDashboardPage() {
                                 </div>
 
                                 {direct.image_url ? (
-                                  <div className="w-full h-28 rounded-lg border border-white/[0.08] bg-[#0B0D13] overflow-hidden p-1.5">
-                                    <ResilientImage
-                                      src={direct.image_url}
-                                      alt={product.name}
-                                      useBearerAuth
-                                      className="w-full h-full object-contain"
-                                    />
+                                  <div className="space-y-1.5">
+                                    <div className="w-full h-28 rounded-lg border border-white/[0.08] bg-[#0B0D13] overflow-hidden p-1.5">
+                                      <ResilientImage
+                                        src={direct.image_url}
+                                        alt={product.name}
+                                        useBearerAuth
+                                        className="w-full h-full object-contain"
+                                      />
+                                    </div>
+                                    <span className="inline-block px-2 py-0.5 rounded text-[10px] font-medium bg-[#161A24] border border-white/[0.08] text-[#9A958C]">
+                                      Statik Görsel (JPG / PNG / WebP)
+                                    </span>
                                   </div>
                                 ) : (
                                   <div className="w-full h-16 rounded-lg border border-dashed border-white/[0.1] bg-[#08090D] flex items-center justify-center text-[11px] text-[#7D786F]">

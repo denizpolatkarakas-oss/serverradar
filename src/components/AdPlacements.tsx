@@ -2,7 +2,13 @@ import { ArrowRight, ChevronLeft, ChevronRight, ExternalLink, X } from 'lucide-r
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { AD_SLOT_CONFIGS } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
-import { apiRequest, getClientDeviceType, parseTimestampUtcMs, safeExternalUrl } from '../lib/api.ts';
+import {
+  apiRequest,
+  getClientDeviceType,
+  isGifUrl,
+  parseTimestampUtcMs,
+  safeExternalUrl,
+} from '../lib/api.ts';
 import type { AdAreaKey, AdPlacement } from '../types/index.ts';
 import { ResilientImage } from './ResilientImage.tsx';
 
@@ -163,6 +169,24 @@ function useClientDeviceType(): 'desktop' | 'mobile' {
   }, []);
 
   return deviceType;
+}
+
+function useMediaQueryMatch(query: string, defaultMatch: boolean): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return defaultMatch;
+    return window.matchMedia(query).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia(query);
+    setMatches(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [query]);
+
+  return matches;
 }
 
 function useRotatingIndex(count: number, intervalMs = 6000, initialIndex = 0) {
@@ -348,15 +372,18 @@ export function DesktopSideRailAd({
   side: 'left' | 'right';
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const isLgViewport = useMediaQueryMatch('(min-width: 1024px)', true);
   const resolvedList = useMemo(() => resolvePlacementList(ads, placement), [ads, placement]);
   const { activeIndex, prev, next } = useRotatingIndex(resolvedList.length, 6500);
   const resolved = resolvedList[activeIndex] ?? null;
   const slotConfig = AD_SLOT_CONFIGS[side === 'left' ? 'desktop_left' : 'desktop_right'];
-  usePlacementViewportImpression(containerRef, resolved, 'desktop');
+  usePlacementViewportImpression(containerRef, isLgViewport ? resolved : null, 'desktop');
 
-  if (!resolved) {
+  if (!isLgViewport || !resolved) {
     return null;
   }
+
+  const isGifCreative = isGifUrl(resolved.imageUrl);
 
   return (
     <aside
@@ -367,15 +394,20 @@ export function DesktopSideRailAd({
       <div className="sticky top-[76px]">
         <div className="relative rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218] hover:border-[#D4AF37]/80 transition-colors shadow-lg">
           <PlacementLinkWrapper resolved={resolved} deviceType="desktop" className="group block">
-            <div className={`relative ${slotConfig.desktopFrameClass} bg-[#0B0D13] overflow-hidden`}>
+            <div className={`relative ${slotConfig.desktopFrameClass} bg-[#0B0D13] overflow-hidden flex items-center justify-center`}>
               {resolved.imageUrl ? (
                 <ResilientImage
                   src={resolved.imageUrl}
                   alt={resolved.title}
                   fallbackTitle={resolved.title}
-                  className={`${
-                    slotConfig.desktopImageClass || `w-full h-full ${slotConfig.objectFitClass}`
-                  } group-hover:scale-[1.02] transition-transform duration-300`}
+                  respectReducedMotion
+                  className={
+                    isGifCreative
+                      ? 'w-full h-full block object-contain object-center'
+                      : `${
+                          slotConfig.desktopImageClass || `w-full h-full ${slotConfig.objectFitClass}`
+                        } group-hover:scale-[1.02] transition-transform duration-300`
+                  }
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center p-4 text-center">
@@ -434,6 +466,7 @@ export function TopPlacementBanner({
 }) {
   const desktopRef = useRef<HTMLDivElement | null>(null);
   const mobileRef = useRef<HTMLDivElement | null>(null);
+  const isMdViewport = useMediaQueryMatch('(min-width: 768px)', true);
   const slotConfig = AD_SLOT_CONFIGS.desktop_top;
 
   const resolvedList = useMemo(
@@ -443,124 +476,134 @@ export function TopPlacementBanner({
   const { activeIndex, prev, next } = useRotatingIndex(resolvedList.length, 6500);
   const activeResolved = resolvedList[activeIndex] ?? null;
 
-  usePlacementViewportImpression(desktopRef, activeResolved, 'desktop');
-  usePlacementViewportImpression(mobileRef, activeResolved, 'mobile');
+  usePlacementViewportImpression(desktopRef, isMdViewport ? activeResolved : null, 'desktop');
+  usePlacementViewportImpression(mobileRef, !isMdViewport ? activeResolved : null, 'mobile');
 
   if (!activeResolved) {
     return null;
   }
 
+  const isGifCreative = isGifUrl(activeResolved.imageUrl);
+
   return (
     <div className="border-b border-white/[0.06]">
-      <div ref={desktopRef} className="hidden md:block max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3">
-        <div className="relative rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218] hover:border-[#D4AF37]/80 transition-colors shadow-lg">
-          <PlacementLinkWrapper resolved={activeResolved} deviceType="desktop" className="group block">
-            <div className={`relative ${slotConfig.desktopFrameClass} bg-[#0B0D13] overflow-hidden`}>
-              {activeResolved.imageUrl ? (
-                <ResilientImage
-                  src={activeResolved.imageUrl}
-                  alt={activeResolved.title}
-                  fallbackTitle={activeResolved.title}
-                  className={
-                    slotConfig.desktopImageClass ||
-                    `w-full h-full ${slotConfig.objectFitClass} group-hover:scale-[1.01] transition-transform duration-300`
-                  }
-                />
-              ) : (
-                <div className="w-full h-[120px] flex items-center justify-center px-6">
-                  <span className="font-display text-lg font-bold text-[#E8C966]">
-                    {activeResolved.title}
-                  </span>
-                </div>
-              )}
-              <span className="pointer-events-none absolute top-2.5 left-3 px-2 py-0.5 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[10px] font-semibold text-[#E8C966]">
-                Sponsorlu
-              </span>
-            </div>
-
-            <div className="px-4 py-2.5 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-4">
-              <div className="min-w-0 flex items-center gap-3">
-                <span className="font-display text-sm font-bold text-[#F5F2EB] truncate group-hover:text-[#E8C966] transition-colors">
-                  {activeResolved.title}
-                </span>
-                {activeResolved.subtitle && (
-                  <span className="text-xs text-[#9A958C] truncate hidden lg:inline">
-                    · {activeResolved.subtitle}
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <RotationMiniControls
-                  count={resolvedList.length}
-                  activeIndex={activeIndex}
-                  onPrev={prev}
-                  onNext={next}
-                />
-                {activeResolved.targetUrl && (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#D4AF37] text-[#08090D] text-xs font-semibold shrink-0 group-hover:bg-[#E8C966] transition-colors">
-                    <span>İncele</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </span>
-                )}
-              </div>
-            </div>
-          </PlacementLinkWrapper>
-        </div>
-      </div>
-
-      <div ref={mobileRef} className="md:hidden px-3 py-2.5">
-        <div className="rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218]">
-          <PlacementLinkWrapper resolved={activeResolved} deviceType="mobile" className="group block">
-            <div className={`relative ${slotConfig.mobileFrameClass} bg-[#0B0D13] overflow-hidden`}>
-              {activeResolved.imageUrl ? (
-                <ResilientImage
-                  src={activeResolved.imageUrl}
-                  alt={activeResolved.title}
-                  fallbackTitle={activeResolved.title}
-                  className={
-                    slotConfig.mobileImageClass || `w-full h-full ${slotConfig.objectFitClass}`
-                  }
-                />
-              ) : (
-                <div className="w-full h-[96px] flex items-center justify-center px-4 text-center">
-                  <span className="font-display text-sm font-bold text-[#E8C966]">
-                    {activeResolved.title}
-                  </span>
-                </div>
-              )}
-              <span className="pointer-events-none absolute top-2 left-2 px-2 py-0.5 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[10px] font-semibold text-[#E8C966]">
-                Sponsorlu
-              </span>
-            </div>
-
-            <div className="px-3 py-2 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-2.5">
-              <div className="min-w-0">
-                <div className="font-display text-xs font-bold text-[#F5F2EB] truncate">
-                  {activeResolved.title}
-                </div>
-                {activeResolved.subtitle && (
-                  <div className="text-[11px] text-[#9A958C] truncate">
-                    {activeResolved.subtitle}
+      {isMdViewport ? (
+        <div ref={desktopRef} className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3">
+          <div className="relative rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218] hover:border-[#D4AF37]/80 transition-colors shadow-lg">
+            <PlacementLinkWrapper resolved={activeResolved} deviceType="desktop" className="group block">
+              <div className={`relative ${slotConfig.desktopFrameClass} bg-[#0B0D13] overflow-hidden flex items-center justify-center`}>
+                {activeResolved.imageUrl ? (
+                  <ResilientImage
+                    src={activeResolved.imageUrl}
+                    alt={activeResolved.title}
+                    fallbackTitle={activeResolved.title}
+                    respectReducedMotion
+                    className={
+                      isGifCreative
+                        ? 'w-full h-full block object-contain object-center'
+                        : slotConfig.desktopImageClass ||
+                          `w-full h-full ${slotConfig.objectFitClass} group-hover:scale-[1.01] transition-transform duration-300`
+                    }
+                  />
+                ) : (
+                  <div className="w-full h-[120px] flex items-center justify-center px-6">
+                    <span className="font-display text-lg font-bold text-[#E8C966]">
+                      {activeResolved.title}
+                    </span>
                   </div>
                 )}
+                <span className="pointer-events-none absolute top-2.5 left-3 px-2 py-0.5 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[10px] font-semibold text-[#E8C966]">
+                  Sponsorlu
+                </span>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <RotationMiniControls
-                  count={resolvedList.length}
-                  activeIndex={activeIndex}
-                  onPrev={prev}
-                  onNext={next}
-                />
-                {activeResolved.targetUrl && (
-                  <span className="px-2.5 py-1 rounded-md bg-[#D4AF37] text-[#08090D] text-[11px] font-semibold shrink-0">
-                    Aç
+
+              <div className="px-4 py-2.5 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-4">
+                <div className="min-w-0 flex items-center gap-3">
+                  <span className="font-display text-sm font-bold text-[#F5F2EB] truncate group-hover:text-[#E8C966] transition-colors">
+                    {activeResolved.title}
                   </span>
-                )}
+                  {activeResolved.subtitle && (
+                    <span className="text-xs text-[#9A958C] truncate hidden lg:inline">
+                      · {activeResolved.subtitle}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <RotationMiniControls
+                    count={resolvedList.length}
+                    activeIndex={activeIndex}
+                    onPrev={prev}
+                    onNext={next}
+                  />
+                  {activeResolved.targetUrl && (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#D4AF37] text-[#08090D] text-xs font-semibold shrink-0 group-hover:bg-[#E8C966] transition-colors">
+                      <span>İncele</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </span>
+                  )}
+                </div>
               </div>
-            </div>
-          </PlacementLinkWrapper>
+            </PlacementLinkWrapper>
+          </div>
         </div>
-      </div>
+      ) : (
+        <div ref={mobileRef} className="px-3 py-2.5">
+          <div className="rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218]">
+            <PlacementLinkWrapper resolved={activeResolved} deviceType="mobile" className="group block">
+              <div className={`relative ${slotConfig.mobileFrameClass} bg-[#0B0D13] overflow-hidden flex items-center justify-center`}>
+                {activeResolved.imageUrl ? (
+                  <ResilientImage
+                    src={activeResolved.imageUrl}
+                    alt={activeResolved.title}
+                    fallbackTitle={activeResolved.title}
+                    respectReducedMotion
+                    className={
+                      isGifCreative
+                        ? 'w-full h-full block object-contain object-center'
+                        : slotConfig.mobileImageClass || `w-full h-full ${slotConfig.objectFitClass}`
+                    }
+                  />
+                ) : (
+                  <div className="w-full h-[96px] flex items-center justify-center px-4 text-center">
+                    <span className="font-display text-sm font-bold text-[#E8C966]">
+                      {activeResolved.title}
+                    </span>
+                  </div>
+                )}
+                <span className="pointer-events-none absolute top-2 left-2 px-2 py-0.5 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[10px] font-semibold text-[#E8C966]">
+                  Sponsorlu
+                </span>
+              </div>
+
+              <div className="px-3 py-2 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="font-display text-xs font-bold text-[#F5F2EB] truncate">
+                    {activeResolved.title}
+                  </div>
+                  {activeResolved.subtitle && (
+                    <div className="text-[11px] text-[#9A958C] truncate">
+                      {activeResolved.subtitle}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <RotationMiniControls
+                    count={resolvedList.length}
+                    activeIndex={activeIndex}
+                    onPrev={prev}
+                    onNext={next}
+                  />
+                  {activeResolved.targetUrl && (
+                    <span className="px-2.5 py-1 rounded-md bg-[#D4AF37] text-[#08090D] text-[11px] font-semibold shrink-0">
+                      Aç
+                    </span>
+                  )}
+                </div>
+              </div>
+            </PlacementLinkWrapper>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -588,19 +631,24 @@ function MobileSideCard({
 
   if (!resolved) return null;
 
+  const isGifCreative = isGifUrl(resolved.imageUrl);
+
   return (
     <div ref={ref}>
       <div className="rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218] hover:border-[#D4AF37]/75 transition-colors">
         <PlacementLinkWrapper resolved={resolved} deviceType="mobile" className="group block">
           {resolved.imageUrl && (
-            <div className={`relative ${slotConfig.mobileFrameClass} bg-[#0B0D13] overflow-hidden`}>
+            <div className={`relative ${slotConfig.mobileFrameClass} bg-[#0B0D13] overflow-hidden flex items-center justify-center`}>
               <ResilientImage
                 src={resolved.imageUrl}
                 alt={resolved.title}
                 fallbackTitle={resolved.title}
+                respectReducedMotion
                 className={
-                  slotConfig.mobileImageClass ||
-                  `w-full h-full block ${slotConfig.objectFitClass} object-center`
+                  isGifCreative
+                    ? 'w-full h-full block object-contain object-center'
+                    : slotConfig.mobileImageClass ||
+                      `w-full h-full block ${slotConfig.objectFitClass} object-center`
                 }
               />
               <span className="pointer-events-none absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-[#08090D]/85 border border-[#D4AF37]/40 text-[10px] font-semibold text-[#E8C966]">
@@ -652,6 +700,7 @@ export function MobileInlineAd({
   leftAds?: AdPlacement[];
   rightAds?: AdPlacement[];
 }) {
+  const isLgViewport = useMediaQueryMatch('(min-width: 1024px)', true);
   const leftList = useMemo(
     () => resolvePlacementList(leftAds, leftPlacement),
     [leftAds, leftPlacement]
@@ -664,11 +713,11 @@ export function MobileInlineAd({
   const hasLeft = leftList.length > 0;
   const hasRight = rightList.length > 0;
 
-  if (!hasLeft && !hasRight) return null;
+  if (isLgViewport || (!hasLeft && !hasRight)) return null;
 
   return (
     <div
-      className={`lg:hidden my-6 grid gap-4 ${
+      className={`my-6 grid gap-4 ${
         hasLeft && hasRight ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'
       }`}
     >
