@@ -503,6 +503,12 @@ export function createApiApp(
     return c.json(result);
   });
 
+  app.get('/api/servers/wheel', requireStore, async (c) => {
+    const servers = await getStoreOrThrow(c).listWheelServers();
+    c.header('Cache-Control', 'no-store');
+    return c.json({ servers, total: servers.length });
+  });
+
   app.get('/api/servers/:slug', requireStore, async (c) => {
     const slug = String(c.req.param('slug') || '').trim();
     const result = await getStoreOrThrow(c).getServerBySlug(slug);

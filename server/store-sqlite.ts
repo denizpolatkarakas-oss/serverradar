@@ -1716,6 +1716,33 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
       };
     },
 
+    async listWheelServers() {
+      expireEndedSqliteAds();
+      const nowIso = new Date().toISOString();
+      const rows = db
+        .prepare(
+          `SELECT id, name, slug, short_description, server_type, level_range, status, cover_image, logo_variant, opening_date
+           FROM servers
+           WHERE COALESCE(listing_status, 'active') = 'active'
+             AND (listing_ends_at IS NULL OR datetime(listing_ends_at) > datetime(?))
+           ORDER BY id ASC`
+        )
+        .all(nowIso) as Array<Record<string, unknown>>;
+
+      return rows.map((row) => ({
+        id: Number(row.id),
+        name: String(row.name),
+        slug: String(row.slug),
+        short_description: String(row.short_description || ''),
+        server_type: String(row.server_type || ''),
+        level_range: String(row.level_range || ''),
+        status: String(row.status || 'upcoming'),
+        cover_image: String(row.cover_image || ''),
+        logo_variant: String(row.logo_variant || 'dragon'),
+        opening_date: String(row.opening_date || ''),
+      }));
+    },
+
     async getServerBySlug(slug) {
       expireEndedSqliteAds();
       advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });

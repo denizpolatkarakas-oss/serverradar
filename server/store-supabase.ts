@@ -2350,6 +2350,56 @@ export function createSupabaseStore(
       };
     },
 
+    async listWheelServers() {
+      await expireEndedSupabaseAds();
+      const supabase = client();
+      const nowMs = Date.now();
+
+      const primaryRes = await supabase
+        .from('servers')
+        .select(
+          'id, name, slug, short_description, server_type, level_range, status, cover_image, logo_variant, opening_date, listing_status, listing_ends_at'
+        )
+        .eq('listing_status', 'active')
+        .order('id', { ascending: true })
+        .range(0, 999);
+
+      const rows = isSchemaNotMigratedError(primaryRes.error)
+        ? ((assertOk(
+            await supabase
+              .from('servers')
+              .select(
+                'id, name, slug, short_description, server_type, level_range, status, cover_image, logo_variant, opening_date'
+              )
+              .order('id', { ascending: true })
+              .range(0, 999),
+            'listWheelServersFallback'
+          ) || []) as Array<Record<string, unknown>>)
+        : ((assertOk(primaryRes, 'listWheelServers') || []) as Array<Record<string, unknown>>);
+
+      return rows
+        .filter((row) => {
+          if (!isServerListingActiveRow(row)) return false;
+          if (row.listing_ends_at) {
+            const endsMs = Date.parse(String(row.listing_ends_at));
+            if (Number.isFinite(endsMs) && endsMs <= nowMs) return false;
+          }
+          return true;
+        })
+        .map((row) => ({
+          id: Number(row.id),
+          name: String(row.name),
+          slug: String(row.slug),
+          short_description: String(row.short_description || ''),
+          server_type: String(row.server_type || ''),
+          level_range: String(row.level_range || ''),
+          status: String(row.status || 'upcoming'),
+          cover_image: String(row.cover_image || ''),
+          logo_variant: String(row.logo_variant || 'dragon'),
+          opening_date: String(row.opening_date || ''),
+        }));
+    },
+
     async getServerBySlug(slug) {
       await expireEndedSupabaseAds();
       const supabase = client();

@@ -521,6 +521,20 @@ export interface DataStore {
     servers: Array<Record<string, unknown>>;
     pagination: { page: number; limit: number; total: number; totalPages: number };
   }>;
+  listWheelServers(): Promise<
+    Array<{
+      id: EntityId;
+      name: string;
+      slug: string;
+      short_description: string;
+      server_type: string;
+      level_range: string;
+      status: string;
+      cover_image: string;
+      logo_variant: string;
+      opening_date: string;
+    }>
+  >;
   getServerBySlug(slug: string): Promise<{
     server: Record<string, unknown>;
     related: Array<Record<string, unknown>>;

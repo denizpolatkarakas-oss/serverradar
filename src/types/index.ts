@@ -85,6 +85,19 @@ export interface ServerItem {
   created_at: string;
 }
 
+export interface WheelServerItem {
+  id: EntityId;
+  name: string;
+  slug: string;
+  short_description: string;
+  server_type: string;
+  level_range: string;
+  status: ServerStatus;
+  cover_image: string;
+  logo_variant: string;
+  opening_date: string;
+}
+
 export interface ServerSubmission {
   id: EntityId;
   user_id: EntityId;

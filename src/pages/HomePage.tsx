@@ -2,6 +2,7 @@ import { ArrowRight, Calendar, ChevronRight, Crown, Flame, Layers, Search, Spark
 import { useEffect, useState, type FormEvent } from 'react';
 import { AdBanner } from '../components/AdBanner.tsx';
 import { HomeAdSlider, InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
+import { LuckyWheelMiniIcon, LuckyWheelModal } from '../components/LuckyWheelModal.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { hasUsablePlacement } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
@@ -63,6 +64,7 @@ export function HomePage({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchType, setSearchType] = useState('Tümü');
   const [listTab, setListTab] = useState<'all' | 'recent' | 'popular'>('all');
+  const [luckyWheelOpen, setLuckyWheelOpen] = useState(false);
 
   useEffect(() => {
     setSeoMeta(
@@ -220,6 +222,21 @@ export function HomePage({
               Sunucu Ara
             </button>
           </form>
+
+          {/* Lucky Wheel Trigger */}
+          <div className="flex justify-center pt-0.5">
+            <button
+              type="button"
+              onClick={() => setLuckyWheelOpen(true)}
+              aria-label="Şansını Dene! Rastgele Sunucu Çarkını Aç"
+              className="group inline-flex items-center gap-2.5 px-4 py-2 min-h-[44px] rounded-xl bg-[#101420] border border-[#D4AF37]/35 hover:border-[#D4AF37]/80 hover:bg-[#141A29] shadow-[0_6px_20px_rgba(0,0,0,0.4)] transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D4AF37]"
+            >
+              <LuckyWheelMiniIcon className="w-6 h-6 shrink-0 transition-transform duration-500 group-hover:rotate-45" />
+              <span className="font-display text-sm font-bold text-[#E8C966] group-hover:text-[#F8E6AC] transition-colors">
+                Şansını Dene!
+              </span>
+            </button>
+          </div>
         </div>
       </section>
 
@@ -573,6 +590,12 @@ export function HomePage({
           </div>
         </section>
       </main>
+
+      <LuckyWheelModal
+        open={luckyWheelOpen}
+        onClose={() => setLuckyWheelOpen(false)}
+        onNavigateToServer={(slug) => navigate(`/sunucular/${slug}`)}
+      />
     </div>
   );
 }
