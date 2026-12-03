@@ -400,7 +400,7 @@ export function DesktopSideRailAd({
                   src={resolved.imageUrl}
                   alt={resolved.title}
                   fallbackTitle={resolved.title}
-                  respectReducedMotion
+                  eager={isGifCreative}
                   className={
                     isGifCreative
                       ? 'w-full h-full block object-contain object-center'
@@ -497,7 +497,7 @@ export function TopPlacementBanner({
                     src={activeResolved.imageUrl}
                     alt={activeResolved.title}
                     fallbackTitle={activeResolved.title}
-                    respectReducedMotion
+                    eager
                     className={
                       isGifCreative
                         ? 'w-full h-full block object-contain object-center'
@@ -556,7 +556,7 @@ export function TopPlacementBanner({
                     src={activeResolved.imageUrl}
                     alt={activeResolved.title}
                     fallbackTitle={activeResolved.title}
-                    respectReducedMotion
+                    eager
                     className={
                       isGifCreative
                         ? 'w-full h-full block object-contain object-center'
@@ -643,7 +643,7 @@ function MobileSideCard({
                 src={resolved.imageUrl}
                 alt={resolved.title}
                 fallbackTitle={resolved.title}
-                respectReducedMotion
+                eager={isGifCreative}
                 className={
                   isGifCreative
                     ? 'w-full h-full block object-contain object-center'

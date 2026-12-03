@@ -1,5 +1,5 @@
 import { Shield } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { getAuthToken, isGifUrl } from '../lib/api.ts';
 
 interface ResilientImageProps {
@@ -8,28 +8,7 @@ interface ResilientImageProps {
   className?: string;
   fallbackTitle?: string;
   useBearerAuth?: boolean;
-  respectReducedMotion?: boolean;
-}
-
-function usePrefersReducedMotion(enabled: boolean): boolean {
-  const [reduced, setReduced] = useState<boolean>(() => {
-    if (!enabled || typeof window === 'undefined' || !window.matchMedia) return false;
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  });
-
-  useEffect(() => {
-    if (!enabled || typeof window === 'undefined' || !window.matchMedia) {
-      setReduced(false);
-      return;
-    }
-    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    setReduced(mq.matches);
-    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, [enabled]);
-
-  return reduced;
+  eager?: boolean;
 }
 
 export function ResilientImage({
@@ -38,23 +17,17 @@ export function ResilientImage({
   className = '',
   fallbackTitle,
   useBearerAuth = false,
-  respectReducedMotion = false,
+  eager = false,
 }: ResilientImageProps) {
   const [failed, setFailed] = useState(false);
   const [resolvedSrc, setResolvedSrc] = useState<string>(src);
   const [detectedMime, setDetectedMime] = useState<string>('');
-  const [pausedFrameReady, setPausedFrameReady] = useState(false);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
 
-  const prefersReducedMotion = usePrefersReducedMotion(respectReducedMotion);
   const isGifSource = isGifUrl(src) || detectedMime === 'image/gif';
-  const shouldFreezeGif = Boolean(respectReducedMotion && prefersReducedMotion && isGifSource);
 
   useEffect(() => {
     setFailed(false);
     setDetectedMime('');
-    setPausedFrameReady(false);
     if (!src) {
       setResolvedSrc('');
       return;
@@ -99,36 +72,6 @@ export function ResilientImage({
     };
   }, [src, useBearerAuth]);
 
-  const handleImageLoad = () => {
-    if (!shouldFreezeGif || !imgRef.current || !canvasRef.current) {
-      setPausedFrameReady(false);
-      return;
-    }
-    const img = imgRef.current;
-    const canvas = canvasRef.current;
-    if (!img.naturalWidth || !img.naturalHeight) return;
-    try {
-      canvas.width = img.naturalWidth;
-      canvas.height = img.naturalHeight;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(img, 0, 0);
-        setPausedFrameReady(true);
-      }
-    } catch {
-      setPausedFrameReady(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!shouldFreezeGif) {
-      setPausedFrameReady(false);
-    } else if (imgRef.current?.complete) {
-      handleImageLoad();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shouldFreezeGif, resolvedSrc]);
-
   if (!src || !resolvedSrc || failed) {
     return (
       <div
@@ -147,26 +90,14 @@ export function ResilientImage({
   }
 
   return (
-    <>
-      {shouldFreezeGif && (
-        <canvas
-          ref={canvasRef}
-          aria-label={alt}
-          role="img"
-          className={pausedFrameReady ? className : 'hidden'}
-        />
-      )}
-      <img
-        ref={imgRef}
-        src={resolvedSrc}
-        alt={alt}
-        referrerPolicy="no-referrer"
-        decoding="async"
-        onLoad={handleImageLoad}
-        onError={() => setFailed(true)}
-        className={shouldFreezeGif && pausedFrameReady ? 'hidden' : className}
-        loading="lazy"
-      />
-    </>
+    <img
+      src={resolvedSrc}
+      alt={alt}
+      referrerPolicy="no-referrer"
+      decoding={isGifSource ? 'auto' : 'async'}
+      loading={eager || isGifSource ? 'eager' : 'lazy'}
+      onError={() => setFailed(true)}
+      className={className}
+    />
   );
 }

@@ -603,13 +603,29 @@ export function createApiApp(
       return c.json({ error: 'Görsel dosyası depolama alanında bulunamadı.' }, 404);
     }
 
+    const isGifBytes =
+      obj.data.length >= 6 &&
+      obj.data[0] === 0x47 &&
+      obj.data[1] === 0x49 &&
+      obj.data[2] === 0x46 &&
+      obj.data[3] === 0x38 &&
+      (obj.data[4] === 0x37 || obj.data[4] === 0x39) &&
+      obj.data[5] === 0x61;
+    const resolvedMime =
+      isGifBytes || isGifImageReference(storageKey)
+        ? 'image/gif'
+        : asset.mime_type || obj.mimeType || 'application/octet-stream';
+
     return new Response(new Uint8Array(obj.data), {
       status: 200,
       headers: {
-        'Content-Type': asset.mime_type || obj.mimeType || 'application/octet-stream',
+        'Content-Type': resolvedMime,
+        'Content-Disposition': 'inline',
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control':
-          asset.approval_status === 'approved' ? 'public, max-age=86400' : 'private, no-store',
+          asset.approval_status === 'approved'
+            ? 'public, max-age=86400, no-transform'
+            : 'private, no-store, no-transform',
       },
     });
   });
