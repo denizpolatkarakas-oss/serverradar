@@ -5046,6 +5046,78 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
       };
     },
 
+    async updateAdminAdOrderTitle(orderId, input) {
+      const idNum = toPositiveIntOrNull(orderId);
+      if (!idNum) {
+        return { ok: false, code: 'INVALID', error: 'Geçersiz sipariş kimliği.' };
+      }
+      const nextTitle = String(input.ad_title || '').trim();
+      if (nextTitle.length < 2 || nextTitle.length > 160) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          error: 'Reklam başlığı 2 ile 160 karakter arasında olmalıdır.',
+        };
+      }
+
+      const existing = db
+        .prepare('SELECT id, ad_title FROM ad_orders WHERE id = ?')
+        .get(idNum) as { id: number; ad_title: string | null } | undefined;
+      if (!existing) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam siparişi bulunamadı.' };
+      }
+
+      const nowIso = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        db.prepare('UPDATE ad_orders SET ad_title = ?, updated_at = ? WHERE id = ?').run(
+          nextTitle,
+          nowIso,
+          idNum
+        );
+
+        const itemRows = db
+          .prepare('SELECT id, ad_title FROM ad_order_items WHERE order_id = ?')
+          .all(idNum) as Array<{ id: number; ad_title: string | null }>;
+        const updItem = db.prepare('UPDATE ad_order_items SET ad_title = ?, updated_at = ? WHERE id = ?');
+        for (const item of itemRows) {
+          const itemOverride = input.item_titles?.[item.id];
+          const resolvedItemTitle =
+            typeof itemOverride === 'string' && itemOverride.trim().length >= 2
+              ? itemOverride.trim().slice(0, 160)
+              : nextTitle;
+          updItem.run(resolvedItemTitle, nowIso, Number(item.id));
+        }
+
+        db.prepare('UPDATE ad_placements SET title = ?, updated_at = ? WHERE order_id = ?').run(
+          nextTitle,
+          nowIso,
+          idNum
+        );
+
+        db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+
+      const updated = db
+        .prepare(
+          'SELECT o.*, u.username as user_username, u.email as user_email FROM ad_orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?'
+        )
+        .get(idNum) as Record<string, unknown>;
+      const itemsMap = fetchOrderItemsWithStatsSqlite([idNum]);
+      const statsMap = fetchOrderDirectStatsMapSqlite([idNum]);
+      return {
+        ok: true,
+        order: formatAdminAdOrderSqlite(updated, itemsMap.get(idNum) || [], statsMap.get(idNum)),
+      };
+    },
+
     async deleteAdminRejectedAdOrder(orderId) {
       const idNum = toPositiveIntOrNull(orderId);
       if (!idNum) {

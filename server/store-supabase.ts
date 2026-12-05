@@ -7128,6 +7128,89 @@ export function createSupabaseStore(
       };
     },
 
+    async updateAdminAdOrderTitle(orderId, input) {
+      const idNum = toPositiveInt(orderId);
+      if (!idNum) {
+        return { ok: false, code: 'INVALID', error: 'Geçersiz sipariş kimliği.' };
+      }
+      const nextTitle = String(input.ad_title || '').trim();
+      if (nextTitle.length < 2 || nextTitle.length > 160) {
+        return {
+          ok: false,
+          code: 'INVALID',
+          error: 'Reklam başlığı 2 ile 160 karakter arasında olmalıdır.',
+        };
+      }
+
+      const supabase = client();
+      const getRes = await supabase.from('ad_orders').select('*').eq('id', idNum).maybeSingle();
+      if (getRes.error) {
+        if (isSchemaNotMigratedError(getRes.error)) {
+          return { ok: false, code: 'NOT_FOUND', error: 'Reklam sipariş tabloları henüz güncellenmedi.' };
+        }
+        throw new Error(formatPgError(getRes.error, 'updateAdminAdOrderTitle:get', getRes.status));
+      }
+      if (!getRes.data) {
+        return { ok: false, code: 'NOT_FOUND', error: 'Reklam siparişi bulunamadı.' };
+      }
+
+      const nowIso = new Date().toISOString();
+      const updatedOrd = assertSingle(
+        await supabase
+          .from('ad_orders')
+          .update({ ad_title: nextTitle, updated_at: nowIso })
+          .eq('id', idNum)
+          .select('*')
+          .single(),
+        'updateAdminAdOrderTitle:order'
+      );
+
+      const itemsRes = await supabase
+        .from('ad_order_items')
+        .select('id, ad_title')
+        .eq('order_id', idNum);
+      if (!isSchemaNotMigratedError(itemsRes.error) && itemsRes.data) {
+        if (input.item_titles && Object.keys(input.item_titles).length > 0) {
+          for (const it of itemsRes.data as Array<{ id: number }>) {
+            const override = input.item_titles[Number(it.id)];
+            const resolved =
+              typeof override === 'string' && override.trim().length >= 2
+                ? override.trim().slice(0, 160)
+                : nextTitle;
+            await supabase
+              .from('ad_order_items')
+              .update({ ad_title: resolved, updated_at: nowIso })
+              .eq('id', Number(it.id));
+          }
+        } else {
+          await supabase
+            .from('ad_order_items')
+            .update({ ad_title: nextTitle, updated_at: nowIso })
+            .eq('order_id', idNum);
+        }
+      }
+
+      await supabase
+        .from('ad_placements')
+        .update({ title: nextTitle, updated_at: nowIso })
+        .eq('order_id', idNum);
+
+      const [usersMap, itemsMap, statsMap] = await Promise.all([
+        fetchUsersMap([String(updatedOrd.user_id || '')].filter(Boolean)),
+        fetchOrderItemsWithStatsSupabase([idNum]),
+        fetchOrderDirectStatsMapSupabase([idNum]),
+      ]);
+      return {
+        ok: true,
+        order: formatAdminAdOrderSupabase(
+          updatedOrd,
+          usersMap.get(String(updatedOrd.user_id || '')),
+          itemsMap.get(idNum) || [],
+          statsMap.get(idNum)
+        ),
+      };
+    },
+
     async deleteAdminRejectedAdOrder(orderId) {
       const idNum = toPositiveInt(orderId);
       if (!idNum) {

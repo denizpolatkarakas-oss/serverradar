@@ -184,12 +184,16 @@ export function AdminDashboardPage() {
   const [bannerDeviceTarget, setBannerDeviceTarget] = useState<'all' | 'desktop' | 'mobile'>('all');
   const [bannerTargetUrl, setBannerTargetUrl] = useState('/sunucular');
 
-  // Ad Orders & Payments filters & schedule drafts
+  // Ad Orders & Payments filters & schedule/title drafts
   const [orderFilter, setOrderFilter] = useState<'all' | AdOrderStatus>('all');
   const [orderSavingId, setOrderSavingId] = useState<number | null>(null);
   const [orderScheduleDrafts, setOrderScheduleDrafts] = useState<
     Record<number, { starts_at: string }>
   >({});
+  const [orderTitleDrafts, setOrderTitleDrafts] = useState<Record<number, string>>({});
+  const [orderTitleSavingId, setOrderTitleSavingId] = useState<number | null>(null);
+  const [campaignTitleDrafts, setCampaignTitleDrafts] = useState<Record<string, string>>({});
+  const [campaignSavingId, setCampaignSavingId] = useState<EntityId | null>(null);
   const [paymentFilter, setPaymentFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'cancelled'>('all');
   const [rejectModal, setRejectModal] = useState<{
     type: 'payment' | 'campaign' | 'ad_order';
@@ -319,8 +323,16 @@ export function AdminDashboardPage() {
         }
         return next;
       });
-      setAdOrders(adOrdRes.orders || []);
-      setCampaigns(cmpRes.campaigns);
+      const loadedOrders = adOrdRes.orders || [];
+      const loadedCampaigns = cmpRes.campaigns || [];
+      setAdOrders(loadedOrders);
+      setOrderTitleDrafts(
+        Object.fromEntries(loadedOrders.map((o) => [o.id, o.ad_title || '']))
+      );
+      setCampaigns(loadedCampaigns);
+      setCampaignTitleDrafts(
+        Object.fromEntries(loadedCampaigns.map((c) => [String(c.id), c.banner_title || '']))
+      );
       setPayments(payRes.payments);
       setPlacements(placementsRes.placements);
       if (bankRes.settings) {
@@ -793,6 +805,30 @@ export function AdminDashboardPage() {
     }
   };
 
+  const handleSaveCampaignTitle = async (campaign: AdvertisingCampaign) => {
+    const nextTitle = (campaignTitleDrafts[String(campaign.id)] ?? campaign.banner_title ?? '').trim();
+    if (nextTitle.length < 2) {
+      notify('err', 'Reklam başlığı en az 2 karakter olmalıdır.');
+      return;
+    }
+    setCampaignSavingId(campaign.id);
+    try {
+      await apiRequest(`/api/admin/campaigns/${campaign.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ banner_title: nextTitle }),
+      });
+      setCampaigns((prev) =>
+        prev.map((c) => (c.id === campaign.id ? { ...c, banner_title: nextTitle } : c))
+      );
+      notify('ok', 'Kampanya reklam başlığı güncellendi.');
+      window.dispatchEvent(new Event('serverradar:placements-updated'));
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Reklam başlığı güncellenemedi.');
+    } finally {
+      setCampaignSavingId(null);
+    }
+  };
+
   const handleVerifyPayment = async (
     id: EntityId,
     action: 'approve' | 'reject' | 'cancel',
@@ -898,6 +934,35 @@ export function AdminDashboardPage() {
     }
   };
 
+  const handleSaveAdOrderTitle = async (order: AdminAdOrder) => {
+    const nextTitle = (orderTitleDrafts[order.id] ?? order.ad_title ?? '').trim();
+    if (nextTitle.length < 2) {
+      notify('err', 'Reklam başlığı en az 2 karakter olmalıdır.');
+      return;
+    }
+    setOrderTitleSavingId(order.id);
+    try {
+      const res = await apiRequest<{ ok: boolean; order: AdminAdOrder; message: string }>(
+        `/api/admin/ad-orders/${order.id}`,
+        {
+          method: 'PATCH',
+          cache: 'no-store',
+          body: JSON.stringify({ ad_title: nextTitle }),
+        }
+      );
+      if (res.order) {
+        setAdOrders((prev) => prev.map((o) => (o.id === order.id ? res.order : o)));
+        setOrderTitleDrafts((prev) => ({ ...prev, [order.id]: res.order.ad_title || nextTitle }));
+      }
+      notify('ok', res.message || 'Reklam başlığı güncellendi.');
+      window.dispatchEvent(new Event('serverradar:placements-updated'));
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Reklam başlığı güncellenemedi.');
+    } finally {
+      setOrderTitleSavingId(null);
+    }
+  };
+
   const updateLocalAdProduct = (productKey: string, patch: Partial<AdminAdProduct>) => {
     setAdProducts((prev) =>
       prev.map((p) => (p.product_key === productKey ? { ...p, ...patch } : p))
@@ -919,20 +984,20 @@ export function AdminDashboardPage() {
     );
   };
 
-  const updateLocalAdProductAreaImage = (
+  const updateLocalAdProductAreaCreative = (
     productKey: string,
     areaKey: AdAreaKey,
-    imageUrl: string
+    patch: Partial<AdPlacement>
   ) => {
     setAdProducts((prev) =>
       prev.map((p) => {
         if (p.product_key !== productKey) return p;
         const nextDirects = (p.direct_placements || []).map((dp) =>
-          dp.area_key === areaKey ? { ...dp, image_url: imageUrl } : dp
+          dp.area_key === areaKey ? { ...dp, ...patch } : dp
         );
         const nextDirect =
           p.direct_placement && p.direct_placement.area_key === areaKey
-            ? { ...p.direct_placement, image_url: imageUrl }
+            ? { ...p.direct_placement, ...patch }
             : p.direct_placement;
         return {
           ...p,
@@ -941,6 +1006,14 @@ export function AdminDashboardPage() {
         };
       })
     );
+  };
+
+  const updateLocalAdProductAreaImage = (
+    productKey: string,
+    areaKey: AdAreaKey,
+    imageUrl: string
+  ) => {
+    updateLocalAdProductAreaCreative(productKey, areaKey, { image_url: imageUrl });
   };
 
   const handleSaveAdProduct = async (
@@ -953,10 +1026,13 @@ export function AdminDashboardPage() {
       const direct = product.direct_placement;
       let body = overrideBody;
       if (!body) {
-        const areaCreatives: Partial<Record<AdAreaKey, { image_url: string }>> = {};
+        const areaCreatives: Partial<Record<AdAreaKey, { image_url: string; title: string }>> = {};
         for (const dp of product.direct_placements || []) {
           if (dp.area_key) {
-            areaCreatives[dp.area_key] = { image_url: dp.image_url || '' };
+            areaCreatives[dp.area_key] = {
+              image_url: dp.image_url || '',
+              title: dp.title ?? '',
+            };
           }
         }
         body = {
@@ -2411,14 +2487,19 @@ export function AdminDashboardPage() {
                     placeholder="Sunucu Adı"
                     className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
                   />
-                  <input
-                    type="text"
-                    required
-                    value={bannerTitle}
-                    onChange={(e) => setBannerTitle(e.target.value)}
-                    placeholder="Afiş Başlığı"
-                    className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
-                  />
+                  <div>
+                    <label className="block text-[11px] text-[#9A958C] mb-1">
+                      Reklam Başlığı
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={bannerTitle}
+                      onChange={(e) => setBannerTitle(e.target.value)}
+                      placeholder="Reklam Başlığı"
+                      className="w-full rounded-lg bg-[#08090D] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                    />
+                  </div>
                   <input
                     type="text"
                     value={bannerSubtitle}
@@ -2542,8 +2623,30 @@ export function AdminDashboardPage() {
                                       : 'İnceleniyor'}
                                 </span>
                               </div>
-                              <div className="text-xs font-medium text-[#D1CCC2] truncate">
-                                {c.banner_title}
+                              <div className="flex flex-wrap items-center gap-2">
+                                <label className="text-[11px] text-[#9A958C] shrink-0">
+                                  Reklam Başlığı:
+                                </label>
+                                <input
+                                  type="text"
+                                  value={campaignTitleDrafts[String(c.id)] ?? c.banner_title ?? ''}
+                                  onChange={(e) =>
+                                    setCampaignTitleDrafts((prev) => ({
+                                      ...prev,
+                                      [String(c.id)]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Reklam Başlığı"
+                                  className="flex-1 min-w-[160px] rounded bg-[#08090D] border border-white/[0.1] px-2 py-1 text-xs text-[#F5F2EB]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={campaignSavingId === c.id}
+                                  onClick={() => void handleSaveCampaignTitle(c)}
+                                  className="px-2.5 py-1 rounded bg-[#161A24] border border-[#D4AF37]/40 text-[#E8C966] hover:bg-[#D4AF37] hover:text-[#08090D] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  {campaignSavingId === c.id ? 'Kaydediliyor...' : 'Başlığı Kaydet'}
+                                </button>
                               </div>
                               <div className="text-[11px] text-[#7D786F] flex flex-wrap gap-x-4 gap-y-1">
                                 <span>Hedef: {c.target_url}</span>
@@ -3008,9 +3111,37 @@ export function AdminDashboardPage() {
                                     </div>
                                   </div>
 
-                                  <div className="text-xs text-[#D1CCC2]">
-                                    <strong>{order.ad_title}</strong>
-                                    {order.ad_description ? ` — ${order.ad_description}` : ''}
+                                  <div className="rounded-lg bg-[#08090D] border border-white/[0.06] p-2.5 space-y-1.5">
+                                    <label className="block text-[10px] font-medium text-[#9A958C]">
+                                      Reklam Başlığı
+                                    </label>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <input
+                                        type="text"
+                                        value={orderTitleDrafts[order.id] ?? order.ad_title ?? ''}
+                                        onChange={(e) =>
+                                          setOrderTitleDrafts((prev) => ({
+                                            ...prev,
+                                            [order.id]: e.target.value,
+                                          }))
+                                        }
+                                        placeholder="Reklam Başlığı"
+                                        className="flex-1 min-w-[180px] rounded bg-[#101218] border border-white/[0.1] px-2.5 py-1.5 text-xs text-[#F5F2EB] focus:outline-none focus:border-[#D4AF37]"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={busy || orderTitleSavingId === order.id}
+                                        onClick={() => void handleSaveAdOrderTitle(order)}
+                                        className="px-3 py-1.5 rounded bg-[#D4AF37] hover:bg-[#E8C966] text-[#08090D] text-[11px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                                      >
+                                        {orderTitleSavingId === order.id ? 'Kaydediliyor...' : 'Başlığı Kaydet'}
+                                      </button>
+                                    </div>
+                                    {order.ad_description && (
+                                      <div className="text-[11px] text-[#9A958C]">
+                                        {order.ad_description}
+                                      </div>
+                                    )}
                                   </div>
 
                                   {/* Itemized Areas inside Order */}
@@ -3740,6 +3871,17 @@ export function AdminDashboardPage() {
                                       is_active: nextActive,
                                       status: nextActive ? 'active' : 'inactive',
                                     });
+                                    const areaCreatives: Partial<
+                                      Record<AdAreaKey, { image_url: string; title: string }>
+                                    > = {};
+                                    for (const dp of product.direct_placements || []) {
+                                      if (dp.area_key) {
+                                        areaCreatives[dp.area_key] = {
+                                          image_url: dp.image_url || '',
+                                          title: dp.title ?? '',
+                                        };
+                                      }
+                                    }
                                     void handleSaveAdProduct(
                                       product,
                                       {
@@ -3749,6 +3891,10 @@ export function AdminDashboardPage() {
                                         subtitle: direct.subtitle ?? '',
                                         image_url: direct.image_url ?? '',
                                         target_url: direct.target_url ?? '',
+                                        area_creatives:
+                                          Object.keys(areaCreatives).length > 0
+                                            ? areaCreatives
+                                            : undefined,
                                       },
                                       nextActive
                                         ? `${product.name} 7 gün süreyle yayına alındı.`
@@ -3843,6 +3989,24 @@ export function AdminDashboardPage() {
                                             Görsel yok
                                           </div>
                                         )}
+                                        <div>
+                                          <label className="block text-[10px] text-[#9A958C] mb-1">
+                                            Reklam Başlığı
+                                          </label>
+                                          <input
+                                            type="text"
+                                            value={dp.title || ''}
+                                            onChange={(e) =>
+                                              updateLocalAdProductAreaCreative(
+                                                product.product_key,
+                                                ak,
+                                                { title: e.target.value }
+                                              )
+                                            }
+                                            placeholder="Örn: Sezon Açılışı"
+                                            className="w-full rounded bg-[#101218] border border-white/[0.1] px-2 py-1 text-[11px] text-white"
+                                          />
+                                        </div>
                                         <div className="flex items-center justify-between gap-2">
                                           <label className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#161A24] border border-white/[0.1] text-[10px] text-[#E8C966] cursor-pointer">
                                             <ImagePlus className="w-3 h-3" />
@@ -3945,7 +4109,7 @@ export function AdminDashboardPage() {
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                               <div>
                                 <label className="block text-[10px] text-[#9A958C] mb-1">
-                                  Başlık
+                                  Reklam Başlığı
                                 </label>
                                 <input
                                   type="text"
