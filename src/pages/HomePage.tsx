@@ -68,7 +68,7 @@ export function HomePage({
 
   useEffect(() => {
     setSeoMeta(
-      'ServerRadar – Metin2 Private Server Listesi ve Açılış Takvimi',
+      'Server Bul – Metin2 Private Server Listesi ve Açılış Takvimi',
       'Yeni Dünyalar. Yeni Maceralar. Güncel Metin2 private server listesi, yaklaşan açılışlar, Emek, Farm, PvP sunucu rehberi.'
     );
     let mounted = true;
@@ -556,7 +556,7 @@ export function HomePage({
             <div>
               <h2 className="font-display text-2xl font-bold text-[#F5F2EB]">Son Duyurular</h2>
               <p className="mt-1 text-sm text-[#9A958C]">
-                ServerRadar geliştirme notları ve sunucu sahipleri için bilgilendirmeler.
+                Server Bul geliştirme notları ve sunucu sahipleri için bilgilendirmeler.
               </p>
             </div>
             <button

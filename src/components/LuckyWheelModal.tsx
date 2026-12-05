@@ -540,7 +540,7 @@ export function LuckyWheelModal({
                     viewBox={`0 0 ${WHEEL_SIZE} ${WHEEL_SIZE}`}
                     className="w-full h-full drop-shadow-[0_14px_38px_rgba(0,0,0,0.75)]"
                     role="img"
-                    aria-label={`${total} sunuculu ServerRadar Şans Çarkı`}
+                    aria-label={`${total} sunuculu Server Bul Şans Çarkı`}
                   >
                     <defs>
                       <linearGradient id="wheelBezelGold" x1="0%" y1="0%" x2="100%" y2="100%">

@@ -694,7 +694,7 @@ export function LiveSupportWidget() {
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="ServerRadar Canlı Destek"
+          aria-label="Server Bul Canlı Destek"
           className="fixed inset-0 sm:inset-auto sm:bottom-6 sm:right-6 z-[60] w-full sm:w-[400px] h-[100dvh] sm:h-[580px] sm:max-h-[calc(100vh-3rem)] bg-[#101218] border-0 sm:border sm:border-white/12 sm:rounded-2xl shadow-2xl shadow-black/70 flex flex-col overflow-hidden"
         >
           {/* Header */}
@@ -705,7 +705,7 @@ export function LiveSupportWidget() {
               </div>
               <div className="min-w-0">
                 <h2 className="font-display text-sm font-bold text-[#F5F2EB] truncate">
-                  ServerRadar Destek
+                  Server Bul Destek
                 </h2>
                 <p className="text-[11px] text-[#9C968B] truncate">
                   {user ? `${user.username} olarak bağlısınız` : 'Misafir destek oturumu'}
@@ -784,7 +784,10 @@ export function LiveSupportWidget() {
                             : 'text-[#D5CFC4]'
                       }`}
                     >
-                      {isUser ? 'Siz' : msg.sender_label || (isAdmin ? 'Yönetici' : 'ServerRadar AI')}
+                      {isUser
+                        ? 'Siz'
+                        : (msg.sender_label === 'ServerRadar AI' ? 'Server Bul AI' : msg.sender_label) ||
+                          (isAdmin ? 'Yönetici' : 'Server Bul AI')}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="tabular-nums">{formatMessageTime(msg.created_at)}</span>
@@ -824,7 +827,7 @@ export function LiveSupportWidget() {
               <div className="flex flex-col items-start">
                 <div className="flex items-center gap-1.5 mb-1 px-1 text-[11px] text-[#8F897E]">
                   <Bot className="w-3.5 h-3.5 text-[#D4AF37]" />
-                  <span className="font-medium text-[#D5CFC4]">ServerRadar AI</span>
+                  <span className="font-medium text-[#D5CFC4]">Server Bul AI</span>
                 </div>
                 <div className="rounded-xl px-3.5 py-2.5 bg-[#141824] border border-white/10 text-xs text-[#C2BCB0] flex items-center gap-2">
                   <Loader2 className="w-3.5 h-3.5 text-[#D4AF37] animate-spin shrink-0" />

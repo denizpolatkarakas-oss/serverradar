@@ -43,7 +43,7 @@ export function ServerDetailPage({ slug }: { slug: string }) {
         if (!mounted) return;
         setData(res);
         setSeoMeta(
-          `${res.server.name} (${res.server.server_type}) – ServerRadar`,
+          `${res.server.name} (${res.server.server_type}) – Server Bul`,
           res.server.short_description
         );
         // Record genuine server detail view (deduped server-side per visitor)

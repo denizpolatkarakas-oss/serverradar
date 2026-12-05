@@ -150,8 +150,8 @@ export function AdvertisingPage() {
 
   useEffect(() => {
     setSeoMeta(
-      'Reklam Ver – ServerRadar Reklam Paketleri ve Alanları',
-      'ServerRadar üzerinde 5 reklam ürününü (Yan + Üst Paket, Giriş Popup, Orta Alan, Liste İçi, Footer Üstü) sabit 7 günlük yayın süresiyle satın alın.'
+      'Reklam Ver – Server Bul Reklam Paketleri ve Alanları',
+      'Server Bul üzerinde 5 reklam ürününü (Yan + Üst Paket, Giriş Popup, Orta Alan, Liste İçi, Footer Üstü) sabit 7 günlük yayın süresiyle satın alın.'
     );
     loadProductsAndBank()
       .then((loadedProducts) => {
@@ -850,7 +850,7 @@ export function AdvertisingPage() {
                 <span>5 Reklam Ürünü · Sabit 7 Günlük Yayın · Çoklu Seçim Destekli</span>
               </div>
               <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
-                ServerRadar Reklam Ürünleri
+                Server Bul Reklam Ürünleri
               </h2>
               <p className="mt-2 text-sm sm:text-base text-[#A8A298] leading-relaxed">
                 Üst Banner, Sol Sidebar ve Sağ Sidebar alanları{' '}

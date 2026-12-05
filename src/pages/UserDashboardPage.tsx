@@ -137,7 +137,7 @@ export function UserDashboardPage() {
   const [seriesPeriod, setSeriesPeriod] = useState<'daily' | 'weekly'>('daily');
 
   useEffect(() => {
-    setSeoMeta('Kullanıcı Paneli – ServerRadar', 'Sunucu başvurularınızı ve profilinizi yönetin.');
+    setSeoMeta('Kullanıcı Paneli – Server Bul', 'Sunucu başvurularınızı ve profilinizi yönetin.');
   }, [setSeoMeta]);
 
   useEffect(() => {

@@ -2,6 +2,7 @@ import { Menu, X } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
+import { BrandLogo } from './BrandLogo.tsx';
 
 export function Navbar() {
   const { pathname, navigate } = useRouter();
@@ -24,13 +25,14 @@ export function Navbar() {
   return (
     <header className="sticky top-0 z-40 h-16 bg-[#08090D]/90 backdrop-blur-md border-b border-white/[0.08]">
       <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8">
-        {/* Zone 1: Single text element wordmark */}
+        {/* Zone 1: Brand logo + wordmark */}
         <button
           type="button"
           onClick={() => handleNav('/')}
-          className="font-display text-xl font-bold tracking-wider text-[#E8C966] hover:text-[#F4E3A1] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          aria-label="Server Bul Ana Sayfa"
+          className="group inline-flex items-center whitespace-nowrap shrink-0 cursor-pointer focus:outline-none"
         >
-          ServerRadar
+          <BrandLogo size="md" />
         </button>
 
         {/* Zone 2: 5 concise single-line nav links */}

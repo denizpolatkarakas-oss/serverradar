@@ -33,7 +33,7 @@ export function LoginPage() {
   const [adminSubmitting, setAdminSubmitting] = useState(false);
 
   useEffect(() => {
-    setSeoMeta('Giriş Yap – ServerRadar', 'ServerRadar hesabınıza giriş yapın.');
+    setSeoMeta('Giriş Yap – Server Bul', 'Server Bul hesabınıza giriş yapın.');
     refreshBootstrap();
   }, [setSeoMeta, refreshBootstrap]);
 
@@ -257,7 +257,7 @@ export function RegisterPage() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    setSeoMeta('Kayıt Ol – ServerRadar', 'ServerRadar üzerinde ücretsiz hesap oluşturun.');
+    setSeoMeta('Kayıt Ol – Server Bul', 'Server Bul üzerinde ücretsiz hesap oluşturun.');
   }, [setSeoMeta]);
 
   const handleSubmit = async (e: FormEvent) => {
@@ -426,7 +426,7 @@ export function PasswordResetPage() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    setSeoMeta('Şifre Sıfırlama – ServerRadar', 'ServerRadar hesap şifrenizi yenileyin.');
+    setSeoMeta('Şifre Sıfırlama – Server Bul', 'Server Bul hesap şifrenizi yenileyin.');
   }, [setSeoMeta]);
 
   const handleRequest = async (e: FormEvent) => {

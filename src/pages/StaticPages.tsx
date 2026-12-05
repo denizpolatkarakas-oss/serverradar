@@ -34,8 +34,8 @@ export function AboutPage() {
 
   useEffect(() => {
     setSeoMeta(
-      'Hakkımızda – ServerRadar',
-      'ServerRadar hakkında bilgi edinin. Türkiye Metin2 private server topluluğu için güvenilir listeleme ve açılış takvimi platformu.'
+      'Hakkımızda – Server Bul',
+      'Server Bul hakkında bilgi edinin. Türkiye Metin2 private server topluluğu için güvenilir listeleme ve açılış takvimi platformu.'
     );
   }, [setSeoMeta]);
 
@@ -47,13 +47,13 @@ export function AboutPage() {
             Kurumsal
           </p>
           <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#F5F2EB]">
-            ServerRadar Hakkında
+            Server Bul Hakkında
           </h1>
         </div>
 
         <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-7 sm:p-10 space-y-5 text-sm sm:text-base text-[#C6C0B5] leading-relaxed">
           <p>
-            <strong className="text-[#F5F2EB]">ServerRadar</strong>, Türkiye’deki Metin2 private
+            <strong className="text-[#F5F2EB]">Server Bul</strong>, Türkiye’deki Metin2 private
             server oyuncularını ve proje yöneticilerini şeffaf, düzenli ve doğrulanmış bir rehber
             çatısı altında buluşturmak amacıyla geliştirilmiştir.
           </p>
@@ -102,7 +102,7 @@ export function ContactPage() {
   const [copiedDiscord, setCopiedDiscord] = useState(false);
 
   useEffect(() => {
-    setSeoMeta('İletişim – ServerRadar', 'ServerRadar destek ve reklam ekibi ile iletişime geçin.');
+    setSeoMeta('İletişim – Server Bul', 'Server Bul destek ve reklam ekibi ile iletişime geçin.');
   }, [setSeoMeta]);
 
   const handleCopyDiscord = async () => {
@@ -317,7 +317,7 @@ export function ContactPage() {
 export function PrivacyPage() {
   const { setSeoMeta } = useRouter();
   useEffect(() => {
-    setSeoMeta('Gizlilik Politikası – ServerRadar', 'ServerRadar gizlilik ve veri koruma ilkeleri.');
+    setSeoMeta('Gizlilik Politikası – Server Bul', 'Server Bul gizlilik ve veri koruma ilkeleri.');
   }, [setSeoMeta]);
 
   return (
@@ -325,7 +325,7 @@ export function PrivacyPage() {
       <div className="max-w-4xl mx-auto rounded-xl bg-[#101218] border border-white/[0.08] p-7 sm:p-10 space-y-5 text-sm text-[#C6C0B5] leading-relaxed">
         <h1 className="font-display text-3xl font-bold text-[#F5F2EB]">Gizlilik Politikası</h1>
         <p>
-          ServerRadar olarak kullanıcılarımızın hesap güvenliğine ve kişisel verilerinin gizliliğine
+          Server Bul olarak kullanıcılarımızın hesap güvenliğine ve kişisel verilerinin gizliliğine
           büyük önem veriyoruz. Kayıt sırasında paylaşılan e-posta adresi, kullanıcı adı ve Discord
           bilgileri yalnızca sunucu başvurularının yönetilmesi ve kullanıcı doğrulaması amacıyla
           işlenir.
@@ -347,7 +347,7 @@ export function PrivacyPage() {
 export function TermsPage() {
   const { setSeoMeta } = useRouter();
   useEffect(() => {
-    setSeoMeta('Kullanım Koşulları – ServerRadar', 'ServerRadar platform kullanım şartları ve kuralları.');
+    setSeoMeta('Kullanım Koşulları – Server Bul', 'Server Bul platform kullanım şartları ve kuralları.');
   }, [setSeoMeta]);
 
   return (
@@ -355,7 +355,7 @@ export function TermsPage() {
       <div className="max-w-4xl mx-auto rounded-xl bg-[#101218] border border-white/[0.08] p-7 sm:p-10 space-y-5 text-sm text-[#C6C0B5] leading-relaxed">
         <h1 className="font-display text-3xl font-bold text-[#F5F2EB]">Kullanım Koşulları</h1>
         <p>
-          ServerRadar üzerinde listelenen tüm sunucular bağımsız topluluk projeleridir. Sunucu
+          Server Bul üzerinde listelenen tüm sunucular bağımsız topluluk projeleridir. Sunucu
           sahipleri ekledikleri tanıtım içeriklerinin, açılış tarihlerinin ve harici web/Discord
           bağlantılarının doğruluğundan sorumludur.
         </p>

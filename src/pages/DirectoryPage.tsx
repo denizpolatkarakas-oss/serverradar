@@ -50,7 +50,7 @@ export function DirectoryPage({
 
   useEffect(() => {
     setSeoMeta(
-      'Sunucu Rehberi – ServerRadar Metin2 Private Server Listesi',
+      'Sunucu Rehberi – Server Bul Metin2 Private Server Listesi',
       'Metin2 private serverları türüne, açılış tarihine ve durumuna göre filtreleyin, en yeni ve popüler sunucuları keşfedin.'
     );
   }, [setSeoMeta]);

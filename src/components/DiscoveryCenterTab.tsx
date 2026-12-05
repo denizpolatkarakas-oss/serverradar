@@ -1300,7 +1300,7 @@ export function DiscoveryCenterTab({
                                 }
                                 title={
                                   cand.is_real_server
-                                    ? 'Onayla ve ServerRadar vitrininde yayınla'
+                                    ? 'Onayla ve Server Bul vitrininde yayınla'
                                     : 'Sunucu dışı uyarısı var — önce inceleyerek yayınlayın'
                                 }
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
@@ -2595,7 +2595,7 @@ export function DiscoveryCenterTab({
             </h3>
             <p className="text-xs text-[#C8C3BA] leading-relaxed">
               {bulkConfirmState.action === 'publish'
-                ? `Seçili ${bulkConfirmState.ids.length} aday ServerRadar vitrininde yayına alınacak. Gerçek sunucu olarak doğrulanmamış veya web sitesi eksik kayıtlar güvenlik amacıyla otomatik olarak atlanır.`
+                ? `Seçili ${bulkConfirmState.ids.length} aday Server Bul vitrininde yayına alınacak. Gerçek sunucu olarak doğrulanmamış veya web sitesi eksik kayıtlar güvenlik amacıyla otomatik olarak atlanır.`
                 : `Seçili ${bulkConfirmState.ids.length} aday reddedilecek ve sonraki taramalarda tekrar aktif aday listesine eklenmemesi için işaretlenecek.`}
             </p>
             {bulkConfirmState.action === 'reject' && (

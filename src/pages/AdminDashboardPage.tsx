@@ -249,7 +249,7 @@ export function AdminDashboardPage() {
   const [annSummary, setAnnSummary] = useState('');
 
   useEffect(() => {
-    setSeoMeta('Yönetici Paneli – ServerRadar', 'ServerRadar platform yönetim ve analitik merkezi.');
+    setSeoMeta('Yönetici Paneli – Server Bul', 'Server Bul platform yönetim ve analitik merkezi.');
   }, [setSeoMeta]);
 
   const loadAllAdminData = useCallback(async () => {
@@ -1599,7 +1599,7 @@ export function AdminDashboardPage() {
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-white/[0.08]">
           <div>
             <div className="text-xs text-[#9A958C]">
-              ServerRadar / Yönetim / {sidebarItems.find((s) => s.id === tab)?.label}
+              Server Bul / Yönetim / {sidebarItems.find((s) => s.id === tab)?.label}
             </div>
             <h1 className="font-display text-2xl font-bold text-[#F5F2EB] mt-0.5">
               {sidebarItems.find((s) => s.id === tab)?.label}
