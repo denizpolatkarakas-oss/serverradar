@@ -486,12 +486,12 @@ export function TopPlacementBanner({
   const isGifCreative = isGifUrl(activeResolved.imageUrl);
 
   return (
-    <div className="border-b border-white/[0.06]">
+    <div>
       {isMdViewport ? (
-        <div ref={desktopRef} className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3">
-          <div className="relative rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218] hover:border-[#D4AF37]/80 transition-colors shadow-lg">
+        <div ref={desktopRef} className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-2.5 pb-1.5">
+          <div className="relative rounded-xl overflow-hidden border border-[#D4AF37]/35 hover:border-[#D4AF37]/80 transition-colors shadow-lg">
             <PlacementLinkWrapper resolved={activeResolved} deviceType="desktop" className="group block">
-              <div className={`relative ${slotConfig.desktopFrameClass} bg-[#0B0D13] overflow-hidden flex items-center justify-center`}>
+              <div className={`relative ${slotConfig.desktopFrameClass} overflow-hidden`}>
                 {activeResolved.imageUrl ? (
                   <ResilientImage
                     src={activeResolved.imageUrl}
@@ -500,13 +500,12 @@ export function TopPlacementBanner({
                     eager
                     className={
                       isGifCreative
-                        ? 'w-full h-full block object-contain object-center'
-                        : slotConfig.desktopImageClass ||
-                          `w-full h-full ${slotConfig.objectFitClass} group-hover:scale-[1.01] transition-transform duration-300`
+                        ? 'w-full h-auto block'
+                        : `${slotConfig.desktopImageClass || 'w-full h-auto block'} group-hover:scale-[1.01] transition-transform duration-300`
                     }
                   />
                 ) : (
-                  <div className="w-full h-[120px] flex items-center justify-center px-6">
+                  <div className="w-full h-[108px] bg-[#0B0D13] flex items-center justify-center px-6">
                     <span className="font-display text-lg font-bold text-[#E8C966]">
                       {activeResolved.title}
                     </span>
@@ -516,41 +515,24 @@ export function TopPlacementBanner({
                   Sponsorlu
                 </span>
               </div>
-
-              <div className="px-4 py-2.5 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-4">
-                <div className="min-w-0 flex items-center gap-3">
-                  <span className="font-display text-sm font-bold text-[#F5F2EB] truncate group-hover:text-[#E8C966] transition-colors">
-                    {activeResolved.title}
-                  </span>
-                  {activeResolved.subtitle && (
-                    <span className="text-xs text-[#9A958C] truncate hidden lg:inline">
-                      · {activeResolved.subtitle}
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <RotationMiniControls
-                    count={resolvedList.length}
-                    activeIndex={activeIndex}
-                    onPrev={prev}
-                    onNext={next}
-                  />
-                  {activeResolved.targetUrl && (
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#D4AF37] text-[#08090D] text-xs font-semibold shrink-0 group-hover:bg-[#E8C966] transition-colors">
-                      <span>İncele</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </span>
-                  )}
-                </div>
-              </div>
             </PlacementLinkWrapper>
+            {resolvedList.length > 1 && (
+              <div className="absolute top-2.5 right-3 z-10">
+                <RotationMiniControls
+                  count={resolvedList.length}
+                  activeIndex={activeIndex}
+                  onPrev={prev}
+                  onNext={next}
+                />
+              </div>
+            )}
           </div>
         </div>
       ) : (
-        <div ref={mobileRef} className="px-3 py-2.5">
-          <div className="rounded-xl overflow-hidden border border-[#D4AF37]/35 bg-[#101218]">
+        <div ref={mobileRef} className="px-3 pt-2 pb-1.5">
+          <div className="relative rounded-xl overflow-hidden border border-[#D4AF37]/35 hover:border-[#D4AF37]/80 transition-colors">
             <PlacementLinkWrapper resolved={activeResolved} deviceType="mobile" className="group block">
-              <div className={`relative ${slotConfig.mobileFrameClass} bg-[#0B0D13] overflow-hidden flex items-center justify-center`}>
+              <div className={`relative ${slotConfig.mobileFrameClass} overflow-hidden`}>
                 {activeResolved.imageUrl ? (
                   <ResilientImage
                     src={activeResolved.imageUrl}
@@ -559,12 +541,12 @@ export function TopPlacementBanner({
                     eager
                     className={
                       isGifCreative
-                        ? 'w-full h-full block object-contain object-center'
-                        : slotConfig.mobileImageClass || `w-full h-full ${slotConfig.objectFitClass}`
+                        ? 'w-full h-auto block'
+                        : slotConfig.mobileImageClass || 'w-full h-auto block'
                     }
                   />
                 ) : (
-                  <div className="w-full h-[96px] flex items-center justify-center px-4 text-center">
+                  <div className="w-full h-[88px] bg-[#0B0D13] flex items-center justify-center px-4 text-center">
                     <span className="font-display text-sm font-bold text-[#E8C966]">
                       {activeResolved.title}
                     </span>
@@ -574,33 +556,17 @@ export function TopPlacementBanner({
                   Sponsorlu
                 </span>
               </div>
-
-              <div className="px-3 py-2 bg-[#101218] border-t border-white/[0.06] flex items-center justify-between gap-2.5">
-                <div className="min-w-0">
-                  <div className="font-display text-xs font-bold text-[#F5F2EB] truncate">
-                    {activeResolved.title}
-                  </div>
-                  {activeResolved.subtitle && (
-                    <div className="text-[11px] text-[#9A958C] truncate">
-                      {activeResolved.subtitle}
-                    </div>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <RotationMiniControls
-                    count={resolvedList.length}
-                    activeIndex={activeIndex}
-                    onPrev={prev}
-                    onNext={next}
-                  />
-                  {activeResolved.targetUrl && (
-                    <span className="px-2.5 py-1 rounded-md bg-[#D4AF37] text-[#08090D] text-[11px] font-semibold shrink-0">
-                      Aç
-                    </span>
-                  )}
-                </div>
-              </div>
             </PlacementLinkWrapper>
+            {resolvedList.length > 1 && (
+              <div className="absolute top-2 right-2 z-10">
+                <RotationMiniControls
+                  count={resolvedList.length}
+                  activeIndex={activeIndex}
+                  onPrev={prev}
+                  onNext={next}
+                />
+              </div>
+            )}
           </div>
         </div>
       )}

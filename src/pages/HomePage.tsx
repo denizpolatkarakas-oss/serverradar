@@ -187,7 +187,7 @@ export function HomePage({
     <div className="min-h-screen bg-[#08090D]">
       {/* Center 5-Page Ad Slider & Search Bar */}
       <section aria-label="Öne Çıkan Reklam Vitrini" className="border-b border-white/[0.08] bg-[#08090D]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-6 space-y-5">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-3 sm:pt-4 pb-5 space-y-4">
           <HomeAdSlider placements={sliderPlacements} />
 
           <div className="pt-0.5 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 text-center sm:text-left">
