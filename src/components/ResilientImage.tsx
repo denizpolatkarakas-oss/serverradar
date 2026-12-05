@@ -9,6 +9,8 @@ interface ResilientImageProps {
   fallbackTitle?: string;
   useBearerAuth?: boolean;
   eager?: boolean;
+  width?: number;
+  height?: number;
 }
 
 export function ResilientImage({
@@ -18,6 +20,8 @@ export function ResilientImage({
   fallbackTitle,
   useBearerAuth = false,
   eager = false,
+  width,
+  height,
 }: ResilientImageProps) {
   const [failed, setFailed] = useState(false);
   const [resolvedSrc, setResolvedSrc] = useState<string>(src);
@@ -93,6 +97,8 @@ export function ResilientImage({
     <img
       src={resolvedSrc}
       alt={alt}
+      width={width}
+      height={height}
       referrerPolicy="no-referrer"
       decoding={isGifSource ? 'auto' : 'async'}
       loading={eager || isGifSource ? 'eager' : 'lazy'}

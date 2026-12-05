@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { buildServerSeoMetadata } from '../../shared/seo.ts';
 import { Countdown } from '../components/Countdown.tsx';
 import { ResilientImage } from '../components/ResilientImage.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
@@ -42,10 +43,14 @@ export function ServerDetailPage({ slug }: { slug: string }) {
       .then((res) => {
         if (!mounted) return;
         setData(res);
-        setSeoMeta(
-          `${res.server.name} (${res.server.server_type}) – Server Bul`,
-          res.server.short_description
-        );
+        const seoMeta = buildServerSeoMetadata(res.server);
+        setSeoMeta(seoMeta.title, seoMeta.description, {
+          canonicalUrl: seoMeta.canonicalUrl,
+          robots: 'index, follow',
+          ogType: 'website',
+          imageUrl: seoMeta.imageUrl,
+          jsonLd: seoMeta.jsonLd,
+        });
         // Record genuine server detail view (deduped server-side per visitor)
         apiRequest<{ recorded: boolean; detail_views?: number }>('/api/analytics/pageview', {
           method: 'POST',
@@ -67,7 +72,18 @@ export function ServerDetailPage({ slug }: { slug: string }) {
           .catch(() => {});
       })
       .catch((err) => {
-        if (mounted) setError(err instanceof Error ? err.message : 'Sunucu bilgisi alınamadı.');
+        if (mounted) {
+          setError(err instanceof Error ? err.message : 'Sunucu bilgisi alınamadı.');
+          setSeoMeta(
+            'Sunucu Bulunamadı – Server Bul',
+            'Aradığınız Metin2 private server kaydı bulunamadı veya yayın süresi sona erdi.',
+            {
+              canonicalUrl: null,
+              robots: 'noindex, nofollow',
+              jsonLd: null,
+            }
+          );
+        }
       })
       .finally(() => {
         if (mounted) setLoading(false);
@@ -143,14 +159,17 @@ export function ServerDetailPage({ slug }: { slug: string }) {
       <div className="relative h-72 sm:h-96 border-b border-white/[0.08] overflow-hidden">
         <ResilientImage
           src={server.cover_image}
-          alt={`${server.name} kapak görseli`}
+          alt={`${server.name} (${server.server_type}) Metin2 private server kapak görseli`}
           fallbackTitle={server.name}
+          eager={true}
+          width={1200}
+          height={675}
           className="w-full h-full object-cover"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#08090D] via-[#08090D]/65 to-[#08090D]/30" />
 
         <div className="absolute inset-0 max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col justify-between">
-          <div>
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => navigate('/sunucular')}
@@ -159,6 +178,31 @@ export function ServerDetailPage({ slug }: { slug: string }) {
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Rehbere Dön</span>
             </button>
+
+            <nav
+              aria-label="Sayfa yolu"
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#08090D]/75 border border-white/[0.08] text-[11px] text-[#B5AFA5]"
+            >
+              <button
+                type="button"
+                onClick={() => navigate('/')}
+                className="hover:text-[#E8C966] transition-colors cursor-pointer"
+              >
+                Ana Sayfa
+              </button>
+              <span aria-hidden="true">/</span>
+              <button
+                type="button"
+                onClick={() => navigate('/sunucular')}
+                className="hover:text-[#E8C966] transition-colors cursor-pointer"
+              >
+                Sunucular
+              </button>
+              <span aria-hidden="true">/</span>
+              <span className="text-[#F5F2EB] font-medium truncate max-w-[180px]">
+                {server.name}
+              </span>
+            </nav>
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-6">
@@ -272,8 +316,10 @@ export function ServerDetailPage({ slug }: { slug: string }) {
                     >
                       <ResilientImage
                         src={imgUrl}
-                        alt={`${server.name} ekran görüntüsü ${index + 1}`}
+                        alt={`${server.name} (${server.server_type}) tanıtım ekran görüntüsü ${index + 1}`}
                         fallbackTitle={server.name}
+                        width={800}
+                        height={450}
                         className="w-full h-full object-cover"
                       />
                     </button>
@@ -299,9 +345,9 @@ export function ServerDetailPage({ slug }: { slug: string }) {
             </div>
 
             <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-6 space-y-4">
-              <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+              <h2 className="font-display text-base font-bold text-[#F5F2EB]">
                 Sunucu Oranları ve Bilgiler
-              </h3>
+              </h2>
               <dl className="space-y-3 text-sm">
                 <div className="flex items-center justify-between py-2 border-b border-white/[0.06]">
                   <dt className="text-[#9A958C]">Tür</dt>

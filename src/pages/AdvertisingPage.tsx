@@ -25,6 +25,7 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from 'react';
+import { buildWebPageJsonLd, CANONICAL_ORIGIN, DEFAULT_OG_IMAGE } from '../../shared/seo.ts';
 import { AD_PRODUCT_ORDER, AD_PRODUCT_UI_CONFIGS, isGifEnabledAdArea } from '../config/adSlots.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
@@ -149,10 +150,21 @@ export function AdvertisingPage() {
   }, []);
 
   useEffect(() => {
-    setSeoMeta(
-      'Reklam Ver – Server Bul Reklam Paketleri ve Alanları',
-      'Server Bul üzerinde 5 reklam ürününü (Yan + Üst Paket, Giriş Popup, Orta Alan, Liste İçi, Footer Üstü) sabit 7 günlük yayın süresiyle satın alın.'
-    );
+    const title = 'Reklam Ver – Server Bul Reklam Paketleri ve Alanları';
+    const description =
+      'Server Bul üzerinde 5 reklam ürününü (Yan + Üst Paket, Giriş Popup, Orta Alan, Liste İçi, Footer Üstü) sabit 7 günlük yayın süresiyle satın alın.';
+    setSeoMeta(title, description, {
+      canonicalUrl: `${CANONICAL_ORIGIN}/reklam`,
+      robots: 'index, follow',
+      ogType: 'website',
+      imageUrl: DEFAULT_OG_IMAGE,
+      jsonLd: buildWebPageJsonLd({
+        path: '/reklam',
+        title,
+        description,
+        breadcrumbLabel: 'Reklam Ver',
+      }),
+    });
     loadProductsAndBank()
       .then((loadedProducts) => {
         const params = new URLSearchParams(search);

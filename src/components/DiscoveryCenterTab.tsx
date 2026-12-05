@@ -1321,7 +1321,7 @@ export function DiscoveryCenterTab({
                           {cand.status === 'published' && cand.published_server_slug && (
                             <button
                               type="button"
-                              onClick={() => navigate(`/sunucu/${cand.published_server_slug}`)}
+                              onClick={() => navigate(`/sunucular/${cand.published_server_slug}`)}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#D4AF37]/15 border border-[#D4AF37]/30 text-[#E8C966] cursor-pointer"
                             >
                               <Eye className="w-3.5 h-3.5" />

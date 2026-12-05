@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight, RotateCcw, Search } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { buildDirectoryJsonLd, CANONICAL_ORIGIN, DEFAULT_OG_IMAGE } from '../../shared/seo.ts';
 import { InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { hasUsablePlacement } from '../config/adSlots.ts';
@@ -51,9 +52,16 @@ export function DirectoryPage({
   useEffect(() => {
     setSeoMeta(
       'Sunucu Rehberi – Server Bul Metin2 Private Server Listesi',
-      'Metin2 private serverları türüne, açılış tarihine ve durumuna göre filtreleyin, en yeni ve popüler sunucuları keşfedin.'
+      'Metin2 private serverları türüne, açılış tarihine ve durumuna göre filtreleyin, en yeni ve popüler sunucuları keşfedin.',
+      {
+        canonicalUrl: `${CANONICAL_ORIGIN}/sunucular`,
+        robots: 'index, follow',
+        ogType: 'website',
+        imageUrl: DEFAULT_OG_IMAGE,
+        jsonLd: buildDirectoryJsonLd(servers.map((s) => ({ name: s.name, slug: s.slug }))),
+      }
     );
-  }, [setSeoMeta]);
+  }, [setSeoMeta, servers]);
 
   // Sync state if URL query params change from navbar links
   useEffect(() => {

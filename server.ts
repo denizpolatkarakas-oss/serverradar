@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
@@ -7,6 +8,7 @@ import { isAutoMetricsEnabled } from './server/auto-metrics.ts';
 import { resolveSessionSecret } from './server/auth.ts';
 import { createSqliteDiscoveryStore } from './server/discovery/repo-sqlite.ts';
 import { createSupabaseDiscoveryStore } from './server/discovery/repo-supabase.ts';
+import { injectSeoIntoHtml, resolveRouteSeoForHtml } from './server/seo-html.ts';
 import { createLocalMediaStorage } from './server/storage-local.ts';
 import { createSupabaseMediaStorage } from './server/storage-supabase.ts';
 import { getStore } from './server/store.ts';
@@ -119,17 +121,69 @@ async function startServer() {
   app.use('/api', forwardToApiApp);
   app.all(['/sitemap.xml', '/robots.txt'], forwardToApiApp);
 
+  const isHtmlDocumentRequest = (req: Request): boolean => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+    const reqPath = req.path || '/';
+    if (
+      reqPath === '/api' ||
+      reqPath.startsWith('/api/') ||
+      reqPath.startsWith('/@') ||
+      reqPath.startsWith('/src/') ||
+      reqPath.startsWith('/node_modules/') ||
+      reqPath.startsWith('/assets/') ||
+      reqPath === '/sitemap.xml' ||
+      reqPath === '/robots.txt'
+    ) {
+      return false;
+    }
+    if (/\.[a-z0-9]{1,8}$/i.test(reqPath)) return false;
+    const accept = String(req.headers.accept || '*/*');
+    return accept.includes('text/html') || accept.includes('*/*');
+  };
+
   if (!isProduction) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
+
+    app.use(async (req: Request, res: Response, next: NextFunction) => {
+      if (!isHtmlDocumentRequest(req)) {
+        next();
+        return;
+      }
+      try {
+        const indexPath = path.resolve(process.cwd(), 'index.html');
+        const rawTemplate = fs.readFileSync(indexPath, 'utf-8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
+        const resolved = await resolveRouteSeoForHtml(req.path, store);
+        const finalHtml = injectSeoIntoHtml(transformed, resolved);
+        res.status(resolved.status);
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', resolved.cacheControl);
+        res.send(req.method === 'HEAD' ? undefined : finalHtml);
+      } catch (err) {
+        vite.ssrFixStacktrace(err as Error);
+        next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', async (req, res, next) => {
+      try {
+        const rawTemplate = fs.readFileSync(path.join(distDir, 'index.html'), 'utf-8');
+        const resolved = await resolveRouteSeoForHtml(req.path, store);
+        const finalHtml = injectSeoIntoHtml(rawTemplate, resolved);
+        res.status(resolved.status);
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', resolved.cacheControl);
+        res.send(req.method === 'HEAD' ? undefined : finalHtml);
+      } catch (err) {
+        next(err);
+      }
     });
   }
 

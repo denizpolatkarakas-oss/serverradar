@@ -1,5 +1,6 @@
 import { ArrowUpRight, Check, Copy, Mail, Send } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
+import { buildWebPageJsonLd, CANONICAL_ORIGIN, DEFAULT_OG_IMAGE } from '../../shared/seo.ts';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest } from '../lib/api.ts';
 
@@ -33,10 +34,21 @@ export function AboutPage() {
   const { setSeoMeta, navigate } = useRouter();
 
   useEffect(() => {
-    setSeoMeta(
-      'Hakkımızda – Server Bul',
-      'Server Bul hakkında bilgi edinin. Türkiye Metin2 private server topluluğu için güvenilir listeleme ve açılış takvimi platformu.'
-    );
+    const title = 'Hakkımızda – Server Bul';
+    const description =
+      'Server Bul hakkında bilgi edinin. Türkiye Metin2 private server topluluğu için güvenilir listeleme ve açılış takvimi platformu.';
+    setSeoMeta(title, description, {
+      canonicalUrl: `${CANONICAL_ORIGIN}/hakkimizda`,
+      robots: 'index, follow',
+      ogType: 'website',
+      imageUrl: DEFAULT_OG_IMAGE,
+      jsonLd: buildWebPageJsonLd({
+        path: '/hakkimizda',
+        title,
+        description,
+        breadcrumbLabel: 'Hakkımızda',
+      }),
+    });
   }, [setSeoMeta]);
 
   return (
@@ -102,7 +114,20 @@ export function ContactPage() {
   const [copiedDiscord, setCopiedDiscord] = useState(false);
 
   useEffect(() => {
-    setSeoMeta('İletişim – Server Bul', 'Server Bul destek ve reklam ekibi ile iletişime geçin.');
+    const title = 'İletişim – Server Bul';
+    const description = 'Server Bul destek ve reklam ekibi ile iletişime geçin.';
+    setSeoMeta(title, description, {
+      canonicalUrl: `${CANONICAL_ORIGIN}/iletisim`,
+      robots: 'index, follow',
+      ogType: 'website',
+      imageUrl: DEFAULT_OG_IMAGE,
+      jsonLd: buildWebPageJsonLd({
+        path: '/iletisim',
+        title,
+        description,
+        breadcrumbLabel: 'İletişim',
+      }),
+    });
   }, [setSeoMeta]);
 
   const handleCopyDiscord = async () => {
@@ -317,7 +342,20 @@ export function ContactPage() {
 export function PrivacyPage() {
   const { setSeoMeta } = useRouter();
   useEffect(() => {
-    setSeoMeta('Gizlilik Politikası – Server Bul', 'Server Bul gizlilik ve veri koruma ilkeleri.');
+    const title = 'Gizlilik Politikası – Server Bul';
+    const description = 'Server Bul gizlilik ve veri koruma ilkeleri.';
+    setSeoMeta(title, description, {
+      canonicalUrl: `${CANONICAL_ORIGIN}/gizlilik`,
+      robots: 'index, follow',
+      ogType: 'website',
+      imageUrl: DEFAULT_OG_IMAGE,
+      jsonLd: buildWebPageJsonLd({
+        path: '/gizlilik',
+        title,
+        description,
+        breadcrumbLabel: 'Gizlilik Politikası',
+      }),
+    });
   }, [setSeoMeta]);
 
   return (
@@ -347,7 +385,20 @@ export function PrivacyPage() {
 export function TermsPage() {
   const { setSeoMeta } = useRouter();
   useEffect(() => {
-    setSeoMeta('Kullanım Koşulları – Server Bul', 'Server Bul platform kullanım şartları ve kuralları.');
+    const title = 'Kullanım Koşulları – Server Bul';
+    const description = 'Server Bul platform kullanım şartları ve kuralları.';
+    setSeoMeta(title, description, {
+      canonicalUrl: `${CANONICAL_ORIGIN}/kullanim-kosullari`,
+      robots: 'index, follow',
+      ogType: 'website',
+      imageUrl: DEFAULT_OG_IMAGE,
+      jsonLd: buildWebPageJsonLd({
+        path: '/kullanim-kosullari',
+        title,
+        description,
+        breadcrumbLabel: 'Kullanım Koşulları',
+      }),
+    });
   }, [setSeoMeta]);
 
   return (

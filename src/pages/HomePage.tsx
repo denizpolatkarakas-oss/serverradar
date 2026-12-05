@@ -1,5 +1,6 @@
 import { ArrowRight, Calendar, ChevronRight, Crown, Flame, Layers, Search, Sparkles, TrendingUp } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
+import { buildHomeJsonLd, CANONICAL_ORIGIN, DEFAULT_OG_IMAGE } from '../../shared/seo.ts';
 import { AdBanner } from '../components/AdBanner.tsx';
 import { HomeAdSlider, InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
 import { LuckyWheelMiniIcon, LuckyWheelModal } from '../components/LuckyWheelModal.tsx';
@@ -69,7 +70,14 @@ export function HomePage({
   useEffect(() => {
     setSeoMeta(
       'Server Bul – Metin2 Private Server Listesi ve Açılış Takvimi',
-      'Yeni Dünyalar. Yeni Maceralar. Güncel Metin2 private server listesi, yaklaşan açılışlar, Emek, Farm, PvP sunucu rehberi.'
+      'Yeni Dünyalar. Yeni Maceralar. Güncel Metin2 private server listesi, yaklaşan açılışlar, Emek, Farm, PvP sunucu rehberi ve reklam çözümleri.',
+      {
+        canonicalUrl: `${CANONICAL_ORIGIN}/`,
+        robots: 'index, follow',
+        ogType: 'website',
+        imageUrl: DEFAULT_OG_IMAGE,
+        jsonLd: buildHomeJsonLd(),
+      }
     );
     let mounted = true;
     apiRequest<HomeData>('/api/home', { cache: 'no-store' })
@@ -181,6 +189,13 @@ export function HomePage({
       <section aria-label="Öne Çıkan Reklam Vitrini" className="border-b border-white/[0.08] bg-[#08090D]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-6 space-y-5">
           <HomeAdSlider placements={sliderPlacements} />
+
+          <div className="pt-0.5 flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 text-center sm:text-left">
+            <h1 className="font-display text-lg sm:text-xl font-bold tracking-wide text-[#F5F2EB]">
+              Güncel Metin2 Private Server Listesi ve Açılış Takvimi
+            </h1>
+            <p className="text-xs text-[#9A958C]">Yeni Dünyalar. Yeni Maceralar.</p>
+          </div>
 
           {/* Search Bar */}
           <form

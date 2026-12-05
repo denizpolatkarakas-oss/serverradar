@@ -33,7 +33,11 @@ export function LoginPage() {
   const [adminSubmitting, setAdminSubmitting] = useState(false);
 
   useEffect(() => {
-    setSeoMeta('Giriş Yap – Server Bul', 'Server Bul hesabınıza giriş yapın.');
+    setSeoMeta('Giriş Yap – Server Bul', 'Server Bul hesabınıza giriş yapın.', {
+      canonicalUrl: null,
+      robots: 'noindex, nofollow',
+      jsonLd: null,
+    });
     refreshBootstrap();
   }, [setSeoMeta, refreshBootstrap]);
 
@@ -257,7 +261,11 @@ export function RegisterPage() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    setSeoMeta('Kayıt Ol – Server Bul', 'Server Bul üzerinde ücretsiz hesap oluşturun.');
+    setSeoMeta('Kayıt Ol – Server Bul', 'Server Bul üzerinde ücretsiz hesap oluşturun.', {
+      canonicalUrl: null,
+      robots: 'noindex, nofollow',
+      jsonLd: null,
+    });
   }, [setSeoMeta]);
 
   const handleSubmit = async (e: FormEvent) => {
@@ -426,7 +434,11 @@ export function PasswordResetPage() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    setSeoMeta('Şifre Sıfırlama – Server Bul', 'Server Bul hesap şifrenizi yenileyin.');
+    setSeoMeta('Şifre Sıfırlama – Server Bul', 'Server Bul hesap şifrenizi yenileyin.', {
+      canonicalUrl: null,
+      robots: 'noindex, nofollow',
+      jsonLd: null,
+    });
   }, [setSeoMeta]);
 
   const handleRequest = async (e: FormEvent) => {

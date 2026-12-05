@@ -4,6 +4,7 @@ import { isAutoMetricsEnabled } from './server/auto-metrics.ts';
 import { resolveSessionSecret } from './server/auth.ts';
 import { runCronDiscoveryScan } from './server/discovery/engine.ts';
 import { createSupabaseDiscoveryStore } from './server/discovery/repo-supabase.ts';
+import { injectSeoIntoHtml, resolveRouteSeoForHtml } from './server/seo-html.ts';
 import {
   createR2MediaStorage,
   createSupabaseMediaStorage,
@@ -49,6 +50,22 @@ function resolveSupabaseEnv(env: WorkerEnv | undefined): SupabaseRuntimeEnv {
     SUPABASE_URL: readEnvValue(env, 'SUPABASE_URL'),
     SUPABASE_SECRET_KEY: readEnvValue(env, 'SUPABASE_SECRET_KEY'),
   };
+}
+
+const STATIC_EXTENSION_RE = /\.[a-z0-9]{1,8}$/i;
+
+function shouldInjectSeoHtml(request: Request, pathname: string): boolean {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return false;
+  if (
+    pathname === '/api' ||
+    pathname.startsWith('/api/') ||
+    pathname.startsWith('/assets/') ||
+    pathname.startsWith('/src/')
+  ) {
+    return false;
+  }
+  if (STATIC_EXTENSION_RE.test(pathname)) return false;
+  return true;
 }
 
 let hasLoggedMissingGroqKey = false;
@@ -128,6 +145,42 @@ export default {
     }
 
     if (env?.ASSETS) {
+      if (shouldInjectSeoHtml(request, normalizedPath)) {
+        try {
+          const shellReq = new Request(new URL('/', url.origin).toString(), {
+            method: 'GET',
+            headers: { accept: 'text/html' },
+          });
+          const assetRes = await env.ASSETS.fetch(shellReq);
+          const contentType = assetRes.headers.get('content-type') || '';
+          if (assetRes.ok && contentType.includes('text/html')) {
+            const rawHtml = await assetRes.text();
+            const supabaseEnv = resolveSupabaseEnv(env);
+            const configured = isSupabaseConfigured(supabaseEnv);
+            const autoMetricsEnabled = isAutoMetricsEnabled(
+              readEnvValue(env, 'AUTO_METRICS_ENABLED')
+            );
+            const store = configured
+              ? createSupabaseStore(() => supabaseEnv, { autoMetricsEnabled })
+              : null;
+            const resolved = await resolveRouteSeoForHtml(normalizedPath, store);
+            const finalHtml = injectSeoIntoHtml(rawHtml, resolved);
+            const headers = new Headers(assetRes.headers);
+            headers.set('content-type', 'text/html; charset=utf-8');
+            headers.set('cache-control', resolved.cacheControl);
+            headers.delete('content-length');
+            return new Response(request.method === 'HEAD' ? null : finalHtml, {
+              status: resolved.status,
+              headers,
+            });
+          }
+        } catch (err) {
+          console.error(
+            'Worker HTML SEO enjeksiyonu hatası:',
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      }
       return await env.ASSETS.fetch(request);
     }
 

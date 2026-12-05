@@ -39,6 +39,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { buildServerSeoMetadata } from '../../shared/seo.ts';
 import { AdminSupportTab } from '../components/AdminSupportTab.tsx';
 import { AnalyticsCharts } from '../components/AnalyticsCharts.tsx';
 import { DiscoveryCenterTab } from '../components/DiscoveryCenterTab.tsx';
@@ -249,7 +250,11 @@ export function AdminDashboardPage() {
   const [annSummary, setAnnSummary] = useState('');
 
   useEffect(() => {
-    setSeoMeta('Yönetici Paneli – Server Bul', 'Server Bul platform yönetim ve analitik merkezi.');
+    setSeoMeta('Yönetici Paneli – Server Bul', 'Server Bul platform yönetim ve analitik merkezi.', {
+      canonicalUrl: null,
+      robots: 'noindex, nofollow',
+      jsonLd: null,
+    });
   }, [setSeoMeta]);
 
   const loadAllAdminData = useCallback(async () => {
@@ -4950,6 +4955,37 @@ export function AdminDashboardPage() {
                 </div>
               )}
             </div>
+            {(() => {
+              const openingIso =
+                fromIstanbulDateTimeLocal(editingServer.opening_date || '') ||
+                editingServer.opening_date ||
+                null;
+              const autoSeo = buildServerSeoMetadata({
+                name: editingServer.name || 'Yeni Sunucu',
+                slug: editingServer.slug || null,
+                server_type: editingServer.server_type || 'Emek',
+                level_range: editingServer.level_range || null,
+                opening_date: openingIso,
+                short_description: editingServer.short_description || null,
+                cover_image: editingServer.cover_image || null,
+                website_url: editingServer.website_url || null,
+              });
+              return (
+                <div className="rounded-lg border border-[#D4AF37]/25 bg-[#08090D]/90 p-3 space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#E8C966]">Otomatik SEO Önizlemesi</span>
+                    <span className="text-[#7D786F]">Kaydedildiğinde otomatik uygulanır</span>
+                  </div>
+                  <div className="font-mono-tabular text-emerald-400/90 truncate">
+                    {autoSeo.canonicalUrl}
+                  </div>
+                  <div className="font-medium text-[#F5F2EB] leading-snug">{autoSeo.title}</div>
+                  <div className="text-[#9A958C] leading-relaxed line-clamp-2">
+                    {autoSeo.description}
+                  </div>
+                </div>
+              );
+            })()}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"

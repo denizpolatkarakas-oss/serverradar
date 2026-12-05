@@ -9,12 +9,19 @@
       name="description"
       content="Yeni Dünyalar. Yeni Maceralar. Güncel Metin2 private server listesi, yaklaşan açılışlar, Emek, Farm, PvP sunucu rehberi ve reklam çözümleri."
     />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://serverbul.com/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Server Bul" />
+    <meta property="og:url" content="https://serverbul.com/" />
     <meta property="og:title" content="Server Bul – Metin2 Private Server Listesi ve Açılış Takvimi" />
     <meta
       property="og:description"
       content="Yeni Dünyalar. Yeni Maceralar. Güncel Metin2 private server listesi, yaklaşan açılışlar, Emek, Farm, PvP sunucu rehberi ve reklam çözümleri."
+    />
+    <meta
+      property="og:image"
+      content="https://serverbul.com/src/assets/images/hero_citadel_banner_1796015545194.jpg"
     />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Server Bul – Metin2 Private Server Listesi ve Açılış Takvimi" />
@@ -22,22 +29,51 @@
       name="twitter:description"
       content="Yeni Dünyalar. Yeni Maceralar. Güncel Metin2 private server listesi, yaklaşan açılışlar, Emek, Farm, PvP sunucu rehberi ve reklam çözümleri."
     />
+    <meta
+      name="twitter:image"
+      content="https://serverbul.com/src/assets/images/hero_citadel_banner_1796015545194.jpg"
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="application/ld+json">
+    <script id="sb-jsonld" type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "WebApplication",
-        "name": "Server Bul",
-        "alternateName": "Server Bul Metin2 Private Server Rehberi",
-        "applicationCategory": "GameDirectory",
-        "operatingSystem": "All",
-        "inLanguage": "tr",
-        "description": "Yeni Dünyalar. Yeni Maceralar. Türkiye'nin en kapsamlı Metin2 private server listeleme, açılış takvimi ve reklam platformu."
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://serverbul.com/#organization",
+            "name": "Server Bul",
+            "alternateName": "SERVER BUL",
+            "url": "https://serverbul.com",
+            "logo": {
+              "@type": "ImageObject",
+              "url": "https://serverbul.com/favicon.svg"
+            },
+            "description": "Yeni Dünyalar. Yeni Maceralar. Türkiye Metin2 private server topluluğu için doğrulanmış sunucu rehberi, açılış takvimi ve şeffaf reklam platformu."
+          },
+          {
+            "@type": "WebSite",
+            "@id": "https://serverbul.com/#website",
+            "url": "https://serverbul.com/",
+            "name": "Server Bul",
+            "inLanguage": "tr",
+            "publisher": {
+              "@id": "https://serverbul.com/#organization"
+            },
+            "potentialAction": {
+              "@type": "SearchAction",
+              "target": {
+                "@type": "EntryPoint",
+                "urlTemplate": "https://serverbul.com/sunucular?q={search_term_string}"
+              },
+              "query-input": "required name=search_term_string"
+            }
+          }
+        ]
       }
     </script>
   </head>

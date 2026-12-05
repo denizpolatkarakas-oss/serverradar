@@ -85,8 +85,10 @@ export function ServerCard({
           >
             <ResilientImage
               src={server.cover_image}
-              alt={`${server.name} kapak görseli`}
+              alt={`${server.name} (${server.server_type}) Metin2 private server kapak görseli`}
               fallbackTitle={server.name}
+              width={600}
+              height={338}
               className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-[#08090D]/80 via-[#08090D]/20 to-black/25" />
@@ -266,8 +268,10 @@ export function ServerCard({
       >
         <ResilientImage
           src={server.cover_image}
-          alt={`${server.name} kapak görseli`}
+          alt={`${server.name} (${server.server_type}) Metin2 private server kapak görseli`}
           fallbackTitle={server.name}
+          width={640}
+          height={360}
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
         />
         <div
