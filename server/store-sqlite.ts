@@ -1743,6 +1743,28 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
       }));
     },
 
+    async listPublicSitemapServers() {
+      expireEndedSqliteAds();
+      const nowIso = new Date().toISOString();
+      const rows = db
+        .prepare(
+          `SELECT slug, published_at, listing_starts_at, created_at
+           FROM servers
+           WHERE COALESCE(listing_status, 'active') = 'active'
+             AND (listing_ends_at IS NULL OR datetime(listing_ends_at) > datetime(?))
+             AND COALESCE(TRIM(slug), '') != ''
+           ORDER BY id ASC`
+        )
+        .all(nowIso) as Array<Record<string, unknown>>;
+
+      return rows.map((row) => ({
+        slug: String(row.slug).trim(),
+        published_at: row.published_at ? String(row.published_at) : null,
+        listing_starts_at: row.listing_starts_at ? String(row.listing_starts_at) : null,
+        created_at: String(row.created_at || ''),
+      }));
+    },
+
     async getServerBySlug(slug) {
       expireEndedSqliteAds();
       advanceDueSqliteServerAutoMetrics({ enabled: resolveAutoEnabled() });

@@ -2400,6 +2400,68 @@ export function createSupabaseStore(
         }));
     },
 
+    async listPublicSitemapServers() {
+      await expireEndedSupabaseAds();
+      const supabase = client();
+      const nowMs = Date.now();
+      const PAGE_SIZE = 1000;
+      const allRows: Array<Record<string, unknown>> = [];
+      let useFallbackSchema = false;
+
+      for (let offset = 0; offset < 50000; offset += PAGE_SIZE) {
+        if (!useFallbackSchema) {
+          const primaryRes = await supabase
+            .from('servers')
+            .select(
+              'slug, listing_status, listing_ends_at, published_at, listing_starts_at, created_at'
+            )
+            .eq('listing_status', 'active')
+            .order('id', { ascending: true })
+            .range(offset, offset + PAGE_SIZE - 1);
+
+          if (isSchemaNotMigratedError(primaryRes.error)) {
+            useFallbackSchema = true;
+          } else {
+            const batch = (assertOk(primaryRes, 'listPublicSitemapServers') || []) as Array<
+              Record<string, unknown>
+            >;
+            allRows.push(...batch);
+            if (batch.length < PAGE_SIZE) break;
+            continue;
+          }
+        }
+
+        const fallbackRes = await supabase
+          .from('servers')
+          .select('slug, created_at')
+          .order('id', { ascending: true })
+          .range(offset, offset + PAGE_SIZE - 1);
+        const batch = (assertOk(fallbackRes, 'listPublicSitemapServersFallback') || []) as Array<
+          Record<string, unknown>
+        >;
+        allRows.push(...batch);
+        if (batch.length < PAGE_SIZE) break;
+      }
+
+      return allRows
+        .filter((row) => {
+          const slug = String(row.slug || '').trim();
+          if (!slug) return false;
+          if (!isServerListingActiveRow(row)) return false;
+          if (row.listing_ends_at) {
+            const endsMs = Date.parse(String(row.listing_ends_at));
+            if (Number.isFinite(endsMs) && endsMs <= nowMs) return false;
+          }
+          return true;
+        })
+        .map((row) => ({
+          slug: String(row.slug).trim(),
+          published_at: row.published_at ? String(row.published_at) : null,
+          listing_starts_at: row.listing_starts_at ? String(row.listing_starts_at) : null,
+          created_at: String(row.created_at || ''),
+        }));
+    },
+
     async getServerBySlug(slug) {
       await expireEndedSupabaseAds();
       const supabase = client();

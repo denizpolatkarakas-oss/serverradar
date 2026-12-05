@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /admin
+Disallow: /panel
+Disallow: /giris
+Disallow: /kayit
+Disallow: /sifre-sifirla
+
+Sitemap: https://serverbul.com/sitemap.xml

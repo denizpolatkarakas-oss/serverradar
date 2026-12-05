@@ -113,7 +113,12 @@ export default {
     const url = new URL(request.url);
     const normalizedPath = url.pathname.replace(/\/{2,}/g, '/');
 
-    if (normalizedPath === '/api' || normalizedPath.startsWith('/api/')) {
+    if (
+      normalizedPath === '/api' ||
+      normalizedPath.startsWith('/api/') ||
+      normalizedPath === '/sitemap.xml' ||
+      normalizedPath === '/robots.txt'
+    ) {
       if (normalizedPath !== url.pathname) {
         url.pathname = normalizedPath;
         const normalizedRequest = new Request(url.toString(), request);

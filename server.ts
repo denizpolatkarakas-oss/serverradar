@@ -71,7 +71,7 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', true);
 
-  app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
+  const forwardToApiApp = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const origin = `${req.protocol}://${req.get('host') || `localhost:${PORT}`}`;
       const fullUrl = new URL(req.originalUrl, origin).toString();
@@ -114,7 +114,10 @@ async function startServer() {
       }
       next(err);
     }
-  });
+  };
+
+  app.use('/api', forwardToApiApp);
+  app.all(['/sitemap.xml', '/robots.txt'], forwardToApiApp);
 
   if (!isProduction) {
     const vite = await createViteServer({

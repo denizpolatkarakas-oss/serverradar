@@ -20,6 +20,7 @@ import {
   validateAdImageFile,
   type AdMediaStorageAdapter,
 } from './storage-shared.ts';
+import { buildSitemapXml, ROBOTS_TXT_CONTENT } from './seo-sitemap.ts';
 import type {
   AdAreaKey,
   AdminAdOrderReviewAction,
@@ -33,6 +34,7 @@ import type {
   ExpiredServerSort,
   SellableAdProductKey,
   ServerPackageTier,
+  SitemapServerEntry,
 } from './store-types.ts';
 import { registerSupportRoutes } from './support-routes.ts';
 import { parseIstanbulInputToUtcIso } from '../shared/timezone.ts';
@@ -159,6 +161,33 @@ export function createApiApp(
     }
     return store;
   };
+
+  // -------------------- SEO: ROBOTS & SITEMAP --------------------
+
+  app.get('/robots.txt', (c) => {
+    return c.body(ROBOTS_TXT_CONTENT, 200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'public, max-age=3600',
+    });
+  });
+
+  app.get('/sitemap.xml', async (c) => {
+    const store = c.get('runtime').store;
+    let servers: SitemapServerEntry[] = [];
+    if (store) {
+      try {
+        servers = await store.listPublicSitemapServers();
+      } catch (err) {
+        console.error('Sitemap sunucu listesi alınamadı:', sanitizeErrorMessage(err));
+      }
+    }
+
+    const xml = buildSitemapXml(servers);
+    return c.body(xml, 200, {
+      'Content-Type': 'application/xml; charset=utf-8',
+      'Cache-Control': 'public, max-age=300, s-maxage=300',
+    });
+  });
 
   // -------------------- HEALTH CHECK --------------------
 

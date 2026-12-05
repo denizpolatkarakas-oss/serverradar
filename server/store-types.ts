@@ -16,6 +16,13 @@ export interface ExpiredServerListFilters {
   limit: number;
 }
 
+export interface SitemapServerEntry {
+  slug: string;
+  published_at: string | null;
+  listing_starts_at: string | null;
+  created_at: string;
+}
+
 export interface AuthUserRecord {
   id: EntityId;
   email: string;
@@ -535,6 +542,7 @@ export interface DataStore {
       opening_date: string;
     }>
   >;
+  listPublicSitemapServers(): Promise<SitemapServerEntry[]>;
   getServerBySlug(slug: string): Promise<{
     server: Record<string, unknown>;
     related: Array<Record<string, unknown>>;
