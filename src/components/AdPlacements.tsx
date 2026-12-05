@@ -469,12 +469,10 @@ export function TopPlacementBanner({
   const isMdViewport = useMediaQueryMatch('(min-width: 768px)', true);
   const slotConfig = AD_SLOT_CONFIGS.desktop_top;
 
-  const resolvedList = useMemo(
-    () => resolvePlacementList(ads, desktopPlacement, mobilePlacement),
-    [ads, desktopPlacement, mobilePlacement]
-  );
-  const { activeIndex, prev, next } = useRotatingIndex(resolvedList.length, 6500);
-  const activeResolved = resolvedList[activeIndex] ?? null;
+  const activeResolved = useMemo(() => {
+    const list = resolvePlacementList(ads, desktopPlacement, mobilePlacement);
+    return list[0] ?? null;
+  }, [ads, desktopPlacement, mobilePlacement]);
 
   usePlacementViewportImpression(desktopRef, isMdViewport ? activeResolved : null, 'desktop');
   usePlacementViewportImpression(mobileRef, !isMdViewport ? activeResolved : null, 'mobile');
@@ -516,16 +514,6 @@ export function TopPlacementBanner({
                 </span>
               </div>
             </PlacementLinkWrapper>
-            {resolvedList.length > 1 && (
-              <div className="absolute top-2.5 right-3 z-10">
-                <RotationMiniControls
-                  count={resolvedList.length}
-                  activeIndex={activeIndex}
-                  onPrev={prev}
-                  onNext={next}
-                />
-              </div>
-            )}
           </div>
         </div>
       ) : (
@@ -557,16 +545,6 @@ export function TopPlacementBanner({
                 </span>
               </div>
             </PlacementLinkWrapper>
-            {resolvedList.length > 1 && (
-              <div className="absolute top-2 right-2 z-10">
-                <RotationMiniControls
-                  count={resolvedList.length}
-                  activeIndex={activeIndex}
-                  onPrev={prev}
-                  onNext={next}
-                />
-              </div>
-            )}
           </div>
         </div>
       )}

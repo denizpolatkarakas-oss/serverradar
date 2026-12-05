@@ -526,7 +526,10 @@ export function resolveUnifiedPlacements(placements: AdPlacement[]) {
     return out;
   };
 
-  const topBanners = dedupeAds(byArea.get('top_banner') || []);
+  const dedupedTopBanners = dedupeAds(byArea.get('top_banner') || []);
+  const primaryTopBanner =
+    dedupedTopBanners.find((item) => item.slot_key !== 'mobile_top') ?? dedupedTopBanners[0];
+  const topBanners = primaryTopBanner ? [primaryTopBanner] : [];
   const rightSidebars = dedupeAds(byArea.get('right_sidebar') || []);
   const leftSidebars = dedupeAds(byArea.get('left_sidebar') || []);
   const entryPopups = dedupeAds(byArea.get('entry_popup') || []);

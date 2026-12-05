@@ -3844,14 +3844,25 @@ export function AdminDashboardPage() {
                                         </div>
                                         {dp.image_url ? (
                                           <div className="space-y-1.5">
-                                            <div className="w-full h-24 rounded border border-white/[0.08] bg-[#101218] overflow-hidden p-1">
-                                              <ResilientImage
-                                                src={dp.image_url}
-                                                alt={areaDetail?.name || dp.name}
-                                                useBearerAuth
-                                                className="w-full h-full object-contain"
-                                              />
-                                            </div>
+                                            {ak === 'top_banner' ? (
+                                              <div className="w-full rounded border border-white/[0.08] overflow-hidden">
+                                                <ResilientImage
+                                                  src={dp.image_url}
+                                                  alt={areaDetail?.name || dp.name}
+                                                  useBearerAuth
+                                                  className="w-full h-auto block"
+                                                />
+                                              </div>
+                                            ) : (
+                                              <div className="w-full h-24 rounded border border-white/[0.08] bg-[#101218] overflow-hidden p-1">
+                                                <ResilientImage
+                                                  src={dp.image_url}
+                                                  alt={areaDetail?.name || dp.name}
+                                                  useBearerAuth
+                                                  className="w-full h-full object-contain"
+                                                />
+                                              </div>
+                                            )}
                                             {fmtBadge && (
                                               <div className="flex items-center justify-between gap-1.5">
                                                 <span
