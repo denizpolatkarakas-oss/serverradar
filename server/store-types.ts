@@ -700,13 +700,6 @@ export interface DataStore {
     | { ok: true; deletedId: number }
     | { ok: false; code: 'NOT_FOUND' | 'CONFLICT' | 'INVALID'; error: string }
   >;
-  updateAdminAdOrderTitle(
-    orderId: EntityId,
-    input: { ad_title: string; item_titles?: Record<number, string> }
-  ): Promise<
-    | { ok: true; order: AdminAdOrderRecord }
-    | { ok: false; code: 'NOT_FOUND' | 'INVALID'; error: string }
-  >;
 
   // Ad Placements & Expiration
   expireEndedAds(): Promise<{

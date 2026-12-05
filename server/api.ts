@@ -2480,47 +2480,6 @@ export function createApiApp(
     return c.json({ ok: true, order: result.order, message: msg });
   });
 
-  app.patch('/api/admin/ad-orders/:id', requireStore, requireAuth, requireAdmin, async (c) => {
-    const id = Number(c.req.param('id'));
-    if (!Number.isInteger(id) || id <= 0) {
-      return c.json({ error: 'Geçersiz sipariş kimliği.' }, 400);
-    }
-
-    const body = await readBody(c);
-    const adTitle = String(body.ad_title || '').trim();
-    if (adTitle.length < 2 || adTitle.length > 160) {
-      return c.json({ error: 'Reklam başlığı 2 ile 160 karakter arasında olmalıdır.' }, 400);
-    }
-
-    let itemTitles: Record<number, string> | undefined;
-    if (body.item_titles && typeof body.item_titles === 'object' && !Array.isArray(body.item_titles)) {
-      itemTitles = {};
-      for (const [k, v] of Object.entries(body.item_titles as Record<string, unknown>)) {
-        const iid = Number(k);
-        const val = String(v || '').trim();
-        if (Number.isInteger(iid) && iid > 0 && val.length >= 2) {
-          itemTitles[iid] = val.slice(0, 160);
-        }
-      }
-    }
-
-    const result = await getStoreOrThrow(c).updateAdminAdOrderTitle(id, {
-      ad_title: adTitle,
-      item_titles: itemTitles,
-    });
-    if (!result.ok) {
-      const status = result.code === 'NOT_FOUND' ? 404 : 400;
-      return c.json({ error: result.error }, status);
-    }
-
-    c.header('Cache-Control', 'no-store');
-    return c.json({
-      ok: true,
-      order: result.order,
-      message: 'Reklam başlığı güncellendi.',
-    });
-  });
-
   app.delete('/api/admin/ad-orders/:id', requireStore, requireAuth, requireAdmin, async (c) => {
     const id = Number(c.req.param('id'));
     if (!Number.isInteger(id) || id <= 0) {
