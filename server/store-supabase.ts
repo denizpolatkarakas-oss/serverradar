@@ -2249,22 +2249,46 @@ export function createSupabaseStore(
         return query;
       };
 
-      if (sort === 'popular') {
+      if (sort === 'popular' || sort === 'recently_opened') {
         let lightQueryRes = await applyFilters(
-          supabase.from('servers').select('id, detail_views, votes, is_featured, is_sponsored'),
+          supabase
+            .from('servers')
+            .select('id, opening_date, detail_views, votes, is_featured, is_sponsored'),
           true
         );
         if (isSchemaNotMigratedError(lightQueryRes.error)) {
           lightQueryRes = await applyFilters(
-            supabase.from('servers').select('id, detail_views, votes, is_featured, is_sponsored'),
+            supabase
+              .from('servers')
+              .select('id, opening_date, detail_views, votes, is_featured, is_sponsored'),
             false
           );
         }
-        const lightRows = (assertOk(lightQueryRes, 'listServers:popular') || []) as Array<
+        const lightRows = (assertOk(lightQueryRes, `listServers:${sort}`) || []) as Array<
           Record<string, unknown>
         >;
 
+        const nowMs = Date.now();
         const sorted = [...lightRows].sort((a, b) => {
+          if (sort === 'recently_opened') {
+            const aMs = a.opening_date ? Date.parse(String(a.opening_date)) : Number.NaN;
+            const bMs = b.opening_date ? Date.parse(String(b.opening_date)) : Number.NaN;
+            const aValid = Number.isFinite(aMs);
+            const bValid = Number.isFinite(bMs);
+            if (!aValid && !bValid) return Number(b.id) - Number(a.id);
+            if (!aValid) return 1;
+            if (!bValid) return -1;
+            const aGroup = aMs <= nowMs ? 0 : 1;
+            const bGroup = bMs <= nowMs ? 0 : 1;
+            if (aGroup !== bGroup) return aGroup - bGroup;
+            if (aGroup === 0) {
+              if (bMs !== aMs) return bMs - aMs;
+            } else if (aMs !== bMs) {
+              return aMs - bMs;
+            }
+            return Number(b.id) - Number(a.id);
+          }
+
           const scoreA = Number(a.detail_views || 0) + Number(a.votes || 0) * 3;
           const scoreB = Number(b.detail_views || 0) + Number(b.votes || 0) * 3;
           if (scoreB !== scoreA) return scoreB - scoreA;
@@ -2289,7 +2313,7 @@ export function createSupabaseStore(
         const fullRows =
           assertOk(
             await supabase.from('servers').select('*').in('id', pageIds),
-            'listServers:popularRows'
+            `listServers:${sort}Rows`
           ) || [];
         const byId = new Map(
           fullRows

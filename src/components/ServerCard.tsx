@@ -8,9 +8,9 @@ import {
   Sparkles,
   ThumbsUp,
 } from 'lucide-react';
-import { useRouter } from '../context/RouterContext.tsx';
 import { formatDateTr, getStatusLabel, safeExternalUrl } from '../lib/api.ts';
 import type { ServerItem, ServerPackageTier } from '../types/index.ts';
+import { AppLink } from './AppLink.tsx';
 import { ResilientImage } from './ResilientImage.tsx';
 import { ServerEmblem } from './ServerEmblem.tsx';
 
@@ -22,16 +22,18 @@ interface ServerCardProps {
   server: ServerItem;
   highlightMode?: boolean;
   layout?: 'grid' | 'strip';
+  eagerCover?: boolean;
 }
 
 export function ServerCard({
   server,
   highlightMode = false,
   layout = 'grid',
+  eagerCover = false,
 }: ServerCardProps) {
-  const { navigate } = useRouter();
   const safeWeb = safeExternalUrl(server.website_url);
   const safeDiscord = safeExternalUrl(server.discord_url);
+  const detailHref = `/sunucular/${encodeURIComponent(server.slug)}`;
 
   const tier: ServerPackageTier =
     server.package_tier ??
@@ -68,18 +70,10 @@ export function ServerCard({
 
         <div className="flex flex-col md:flex-row items-stretch">
           {/* Left Cover Visual */}
-          <div
-            role="button"
-            tabIndex={0}
+          <AppLink
+            to={detailHref}
             aria-label={`${server.name} detaylarını incele`}
-            onClick={() => navigate(`/sunucular/${server.slug}`)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                navigate(`/sunucular/${server.slug}`);
-              }
-            }}
-            className={`relative w-full aspect-[16/9] max-h-[210px] md:max-h-none md:aspect-auto md:w-[264px] lg:w-[300px] shrink-0 overflow-hidden bg-[#0B0D13] cursor-pointer ${
+            className={`block relative w-full aspect-[16/9] max-h-[210px] md:max-h-none md:aspect-auto md:w-[264px] lg:w-[300px] shrink-0 overflow-hidden bg-[#0B0D13] cursor-pointer ${
               isPremium ? 'md:min-h-[192px]' : 'md:min-h-[176px]'
             }`}
           >
@@ -87,6 +81,8 @@ export function ServerCard({
               src={server.cover_image}
               alt={`${server.name} (${server.server_type}) Metin2 private server kapak görseli`}
               fallbackTitle={server.name}
+              eager={eagerCover}
+              fetchPriority={eagerCover ? 'high' : undefined}
               width={600}
               height={338}
               className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
@@ -115,7 +111,7 @@ export function ServerCard({
                 </span>
               )}
             </div>
-          </div>
+          </AppLink>
 
           {/* Center Server Details */}
           <div className="flex-1 min-w-0 p-4 sm:p-5 flex flex-col justify-between gap-3">
@@ -123,10 +119,9 @@ export function ServerCard({
               <div className="flex items-start gap-3.5 min-w-0 flex-1">
                 <ServerEmblem variant={server.logo_variant} size="md" />
                 <div className="min-w-0 flex-1">
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/sunucular/${server.slug}`)}
-                    className="text-left w-full cursor-pointer"
+                  <AppLink
+                    to={detailHref}
+                    className="block text-left w-full cursor-pointer"
                   >
                     <h3
                       className={`font-display text-lg sm:text-xl font-bold truncate transition-colors ${
@@ -137,7 +132,7 @@ export function ServerCard({
                     >
                       {server.name}
                     </h3>
-                  </button>
+                  </AppLink>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#B5AFA5]">
                     <span className="font-medium text-[#E2DDD3]">{server.server_type}</span>
                     <span aria-hidden="true">·</span>
@@ -194,9 +189,8 @@ export function ServerCard({
 
           {/* Right Action Column */}
           <div className="md:w-[196px] lg:w-[216px] shrink-0 p-4 sm:p-5 border-t md:border-t-0 md:border-l border-white/[0.06] bg-[#0B0D13]/50 flex flex-row md:flex-col items-center md:items-stretch justify-between md:justify-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => navigate(`/sunucular/${server.slug}`)}
+            <AppLink
+              to={detailHref}
               className={`flex-1 md:flex-initial inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap ${
                 isPremium
                   ? 'bg-[#D4AF37] text-[#08090D] font-bold hover:bg-[#E8C966]'
@@ -205,7 +199,7 @@ export function ServerCard({
             >
               <span>Detayları İncele</span>
               <ArrowUpRight className="w-3.5 h-3.5" />
-            </button>
+            </AppLink>
 
             {(safeWeb || safeDiscord) && (
               <div className="flex items-center gap-2 shrink-0">
@@ -262,14 +256,17 @@ export function ServerCard({
       )}
 
       {/* 16:9 Cover */}
-      <div
-        className="relative aspect-video w-full overflow-hidden bg-[#0B0D13] cursor-pointer"
-        onClick={() => navigate(`/sunucular/${server.slug}`)}
+      <AppLink
+        to={detailHref}
+        aria-label={`${server.name} detaylarını incele`}
+        className="block relative aspect-video w-full overflow-hidden bg-[#0B0D13] cursor-pointer"
       >
         <ResilientImage
           src={server.cover_image}
           alt={`${server.name} (${server.server_type}) Metin2 private server kapak görseli`}
           fallbackTitle={server.name}
+          eager={eagerCover}
+          fetchPriority={eagerCover ? 'high' : undefined}
           width={640}
           height={360}
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
@@ -314,7 +311,7 @@ export function ServerCard({
             </div>
           </div>
         </div>
-      </div>
+      </AppLink>
 
       {/* Body */}
       <div className="flex flex-col flex-1 p-5 pt-4">
@@ -351,9 +348,8 @@ export function ServerCard({
 
         {/* Actions */}
         <div className="mt-4 flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => navigate(`/sunucular/${server.slug}`)}
+          <AppLink
+            to={detailHref}
             className={`flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap ${
               isPremium
                 ? 'bg-gradient-to-r from-[#D4AF37] to-[#E8C966] text-[#08090D] font-bold hover:brightness-105'
@@ -362,7 +358,7 @@ export function ServerCard({
           >
             <span>Detayları İncele</span>
             <ArrowUpRight className="w-3.5 h-3.5" />
-          </button>
+          </AppLink>
 
           {safeWeb && (
             <a

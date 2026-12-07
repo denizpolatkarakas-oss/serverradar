@@ -1,8 +1,14 @@
 import { ArrowRight, Calendar, ChevronRight, Crown, Flame, Layers, Search, Sparkles, TrendingUp } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
-import { buildHomeJsonLd, CANONICAL_ORIGIN, DEFAULT_OG_IMAGE } from '../../shared/seo.ts';
+import {
+  buildHomeJsonLd,
+  CANONICAL_ORIGIN,
+  DEFAULT_OG_IMAGE,
+  SEO_COLLECTION_PATH_BY_CATEGORY_NAME,
+} from '../../shared/seo.ts';
 import { AdBanner } from '../components/AdBanner.tsx';
 import { HomeAdSlider, InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
+import { AppLink } from '../components/AppLink.tsx';
 import { LuckyWheelMiniIcon, LuckyWheelModal } from '../components/LuckyWheelModal.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { hasUsablePlacement } from '../config/adSlots.ts';
@@ -280,14 +286,13 @@ export function HomePage({
                 Platformun en prestijli ve en yüksek öncelikli seçkin sunucuları.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => navigate('/sunucular')}
+            <AppLink
+              to="/sunucular"
               className="inline-flex items-center gap-1.5 text-sm font-medium text-[#E8C966] hover:text-[#F4E3A1] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <span>Tüm Rehberi Gör</span>
               <ArrowRight className="w-4 h-4" />
-            </button>
+            </AppLink>
           </div>
 
           {loading ? (
@@ -303,7 +308,7 @@ export function HomePage({
             <div className="flex flex-col gap-4">
               {premiumServers.map((srv, idx) => (
                 <div key={srv.id} className="contents">
-                  <ServerCard server={srv} layout="strip" />
+                  <ServerCard server={srv} layout="strip" eagerCover={idx === 0} />
                   {inListDistribution.premiumAfterIdx === idx && (
                     <InListAd
                       ads={usableInListAds}
@@ -338,14 +343,13 @@ export function HomePage({
                 Öne Çıkan paketine sahip, normal listelemenin üzerinde yer alan sunucular.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => navigate('/reklam')}
+            <AppLink
+              to="/reklam"
               className="inline-flex items-center gap-1.5 text-sm font-medium text-amber-300 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <span>Paketleri İncele</span>
               <ArrowRight className="w-4 h-4" />
-            </button>
+            </AppLink>
           </div>
 
           {loading ? (
@@ -497,10 +501,12 @@ export function HomePage({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             {(data?.categories ?? []).map((cat) => (
-              <button
+              <AppLink
                 key={cat.id}
-                type="button"
-                onClick={() => navigate(`/sunucular?type=${encodeURIComponent(cat.name)}`)}
+                to={
+                  SEO_COLLECTION_PATH_BY_CATEGORY_NAME[cat.name] ??
+                  `/sunucular?type=${encodeURIComponent(cat.name)}`
+                }
                 className="group text-left p-5 rounded-xl bg-[#101218] border border-white/[0.08] hover:border-[#D4AF37]/50 transition-all cursor-pointer flex flex-col justify-between"
               >
                 <div>
@@ -517,7 +523,7 @@ export function HomePage({
                 <div className="mt-4 pt-3 border-t border-white/[0.06] text-xs font-mono-tabular text-[#D4AF37]">
                   {cat.server_count ?? 0} Sunucu
                 </div>
-              </button>
+              </AppLink>
             ))}
           </div>
         </section>
@@ -534,14 +540,13 @@ export function HomePage({
                 Yaklaşan Sunucu Açılışları
               </h2>
             </div>
-            <button
-              type="button"
-              onClick={() => navigate('/sunucular?status=upcoming&sort=opening_soon')}
+            <AppLink
+              to="/sunucular?status=upcoming&sort=opening_soon"
               className="inline-flex items-center gap-1.5 text-sm font-medium text-[#E8C966] hover:text-[#F4E3A1] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <span>Tüm Takvimi Aç</span>
               <ArrowRight className="w-4 h-4" />
-            </button>
+            </AppLink>
           </div>
 
           {upcomingServers.length > 0 ? (
@@ -574,13 +579,12 @@ export function HomePage({
                 Server Bul geliştirme notları ve sunucu sahipleri için bilgilendirmeler.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => navigate('/reklam')}
-              className="text-sm font-medium text-[#E8C966] hover:text-[#F4E3A1] transition-colors whitespace-nowrap cursor-pointer"
+            <AppLink
+              to="/reklam"
+              className="inline-block text-sm font-medium text-[#E8C966] hover:text-[#F4E3A1] transition-colors whitespace-nowrap cursor-pointer"
             >
               Reklam & İş Birliği
-            </button>
+            </AppLink>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
@@ -602,6 +606,113 @@ export function HomePage({
                 </div>
               </article>
             ))}
+          </div>
+        </section>
+
+        {/* Natural Metin2 Server Guide & Category Hub */}
+        <section
+          aria-label="Metin2 Private Server Rehberi"
+          className="pt-4 border-t border-white/[0.07]"
+        >
+          <div className="rounded-2xl bg-[#101218] border border-white/[0.08] p-6 sm:p-8 space-y-6">
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+              <div className="max-w-3xl space-y-2">
+                <h2 className="font-display text-2xl font-bold text-[#F5F2EB]">
+                  Server Bul ile Doğru Metin2 Sunucusunu Keşfedin
+                </h2>
+                <p className="text-sm text-[#B8B2A6] leading-relaxed">
+                  Server Bul, Türkiye’deki güncel Metin2 private server projelerini seviye
+                  aralıkları, drop oranları, açılış takvimleri ve topluluk oylarıyla tek noktada
+                  karşılaştırmanızı sağlar. Oyun tarzınıza en uygun dünyayı seçmek için kategori
+                  rehberlerimizi ve özel sıralama listelerimizi doğrudan inceleyebilirsiniz.
+                </p>
+              </div>
+              <AppLink
+                to="/sunucular"
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-[#E8C966] hover:text-[#F4E3A1] transition-colors whitespace-nowrap shrink-0"
+              >
+                <span>Gelişmiş Filtreleme</span>
+                <ArrowRight className="w-4 h-4" />
+              </AppLink>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="rounded-xl bg-[#0B0D13] border border-white/[0.06] p-5 space-y-2.5">
+                <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                  Emek ve Klasik Yapılar
+                </h3>
+                <p className="text-xs sm:text-sm text-[#9A958C] leading-relaxed">
+                  Uzun soluklu ticaret ekonomisi ve dengeli gelişim arayanlar için klasik{' '}
+                  <AppLink
+                    to="/metin2-emek-server"
+                    className="text-[#E8C966] hover:underline font-medium"
+                  >
+                    Metin2 Emek server
+                  </AppLink>
+                  , düşük oranlı{' '}
+                  <AppLink
+                    to="/metin2-zor-emek-server"
+                    className="text-[#E8C966] hover:underline font-medium"
+                  >
+                    Metin2 Zor Emek server
+                  </AppLink>{' '}
+                  ve dengeli tempolu{' '}
+                  <AppLink
+                    to="/metin2-orta-emek-server"
+                    className="text-[#E8C966] hover:underline font-medium"
+                  >
+                    Metin2 Orta Emek server
+                  </AppLink>{' '}
+                  listelerini inceleyin.
+                </p>
+              </div>
+
+              <div className="rounded-xl bg-[#0B0D13] border border-white/[0.06] p-5 space-y-2.5">
+                <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                  PvP ve Farm Odaklı Dünyalar
+                </h3>
+                <p className="text-xs sm:text-sm text-[#9A958C] leading-relaxed">
+                  Hızlı lonca savaşları ve turnuvalar için{' '}
+                  <AppLink
+                    to="/metin2-pvp-serverler"
+                    className="text-[#E8C966] hover:underline font-medium"
+                  >
+                    Metin2 PvP serverler
+                  </AppLink>{' '}
+                  sayfasına göz atın; boss, metin taşı ve zindan odaklı gelişim için güncel{' '}
+                  <AppLink
+                    to="/metin2-farm-server"
+                    className="text-[#E8C966] hover:underline font-medium"
+                  >
+                    Metin2 Farm server
+                  </AppLink>{' '}
+                  seçeneklerini karşılaştırın.
+                </p>
+              </div>
+
+              <div className="rounded-xl bg-[#0B0D13] border border-white/[0.06] p-5 space-y-2.5">
+                <h3 className="font-display text-base font-bold text-[#F5F2EB]">
+                  Açılış Takvimi ve Popüler Sıralama
+                </h3>
+                <p className="text-xs sm:text-sm text-[#9A958C] leading-relaxed">
+                  İlk günden yerinizi almak için{' '}
+                  <AppLink
+                    to="/yeni-acilan-metin2-serverler"
+                    className="text-[#E8C966] hover:underline font-medium"
+                  >
+                    yeni açılan Metin2 serverler
+                  </AppLink>{' '}
+                  takvimini takip edin veya topluluk oylarıyla öne çıkan{' '}
+                  <AppLink
+                    to="/en-iyi-metin2-serverler"
+                    className="text-[#E8C966] hover:underline font-medium"
+                  >
+                    en iyi Metin2 serverler
+                  </AppLink>{' '}
+                  sıralamasını inceleyin.
+                </p>
+              </div>
+            </div>
           </div>
         </section>
       </main>

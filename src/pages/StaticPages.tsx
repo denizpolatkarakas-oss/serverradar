@@ -1,6 +1,7 @@
 import { ArrowUpRight, Check, Copy, Mail, Send } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { buildWebPageJsonLd, CANONICAL_ORIGIN, DEFAULT_OG_IMAGE } from '../../shared/seo.ts';
+import { AppLink } from '../components/AppLink.tsx';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest } from '../lib/api.ts';
 
@@ -31,7 +32,7 @@ function DiscordIcon({ className = 'w-5 h-5' }: { className?: string }) {
 }
 
 export function AboutPage() {
-  const { setSeoMeta, navigate } = useRouter();
+  const { setSeoMeta } = useRouter();
 
   useEffect(() => {
     const title = 'Hakkımızda – Server Bul';
@@ -82,20 +83,18 @@ export function AboutPage() {
           </p>
 
           <div className="pt-4 flex flex-wrap gap-3">
-            <button
-              type="button"
-              onClick={() => navigate('/sunucular')}
-              className="px-5 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+            <AppLink
+              to="/sunucular"
+              className="inline-flex items-center justify-center px-5 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold hover:bg-[#E8C966] transition-colors cursor-pointer"
             >
               Sunucu Rehberini Keşfet
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/iletisim')}
-              className="px-5 py-2.5 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs font-semibold text-[#F5F2EB] cursor-pointer"
+            </AppLink>
+            <AppLink
+              to="/iletisim"
+              className="inline-flex items-center justify-center px-5 py-2.5 rounded-lg bg-[#161A24] border border-white/[0.1] text-xs font-semibold text-[#F5F2EB] hover:border-[#D4AF37]/50 transition-colors cursor-pointer"
             >
               Bizimle İletişime Geçin
-            </button>
+            </AppLink>
           </div>
         </div>
       </div>

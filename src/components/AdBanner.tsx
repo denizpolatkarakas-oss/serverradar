@@ -94,8 +94,10 @@ export function AdBanner({ campaign }: AdBannerProps) {
       <div className={`relative ${HOMEPAGE_BANNER_LAYOUT.desktopFrameClass}`}>
         <ResilientImage
           src={campaign.banner_image}
-          alt={campaign.banner_title}
+          alt={`${campaign.banner_title} – ${campaign.server_name} Sponsorlu Tanıtım`}
           fallbackTitle={campaign.server_name}
+          width={1200}
+          height={420}
           className={`w-full h-full ${HOMEPAGE_BANNER_LAYOUT.objectFitClass} transition-transform duration-500 group-hover:scale-[1.02]`}
         />
         <div className="absolute inset-0 bg-gradient-to-r from-[#08090D]/95 via-[#08090D]/75 to-[#08090D]/30" />

@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { CANONICAL_ORIGIN, DEFAULT_OG_IMAGE } from '../../shared/seo.ts';
+import { CANONICAL_ORIGIN, DEFAULT_OG_IMAGE, getSeoCollectionPageByPath } from '../../shared/seo.ts';
 import { apiRequest } from '../lib/api.ts';
 
 export interface ClientSeoOptions {
@@ -91,15 +91,18 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
       }
 
       upsertMetaTag('property', 'og:type', ogType);
+      upsertMetaTag('property', 'og:locale', 'tr_TR');
       upsertMetaTag('property', 'og:site_name', 'Server Bul');
       upsertMetaTag('property', 'og:title', title);
       upsertMetaTag('property', 'og:description', description);
       upsertMetaTag('property', 'og:image', imageUrl);
+      upsertMetaTag('property', 'og:image:alt', title);
 
       upsertMetaTag('name', 'twitter:card', 'summary_large_image');
       upsertMetaTag('name', 'twitter:title', title);
       upsertMetaTag('name', 'twitter:description', description);
       upsertMetaTag('name', 'twitter:image', imageUrl);
+      upsertMetaTag('name', 'twitter:image:alt', title);
 
       const existingJsonLd =
         document.getElementById('sb-jsonld') ||
@@ -148,7 +151,7 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
     }
     let pageType = 'static';
     if (path === '/') pageType = 'home';
-    else if (path === '/sunucular') pageType = 'directory';
+    else if (path === '/sunucular' || getSeoCollectionPageByPath(path)) pageType = 'directory';
     else if (path === '/reklam') pageType = 'advertising';
 
     apiRequest('/api/analytics/pageview', {

@@ -1,9 +1,8 @@
 import { useAuth } from '../context/AuthContext.tsx';
-import { useRouter } from '../context/RouterContext.tsx';
+import { AppLink } from './AppLink.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
 
 export function Footer() {
-  const { navigate } = useRouter();
   const { user } = useAuth();
 
   return (
@@ -11,14 +10,13 @@ export function Footer() {
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14">
         <div className="grid grid-cols-1 md:grid-cols-4 gap-10">
           <div className="md:col-span-2 space-y-3">
-            <button
-              type="button"
-              onClick={() => navigate('/')}
+            <AppLink
+              to="/"
               aria-label="Server Bul Ana Sayfa"
               className="group inline-flex items-center cursor-pointer focus:outline-none"
             >
               <BrandLogo size="sm" />
-            </button>
+            </AppLink>
             <p className="text-sm text-[#A8A298] max-w-md leading-relaxed">
               Yeni Dünyalar. Yeni Maceralar. Türkiye Metin2 private server topluluğu için
               doğrulanmış sunucu rehberi, açılış takvimi ve şeffaf reklam platformu.
@@ -31,40 +29,36 @@ export function Footer() {
             </h4>
             <ul className="space-y-2.5 text-sm">
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate('/sunucular')}
-                  className="hover:text-[#E8C966] transition-colors cursor-pointer"
+                <AppLink
+                  to="/sunucular"
+                  className="inline-block hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   Tüm Sunucular
-                </button>
+                </AppLink>
               </li>
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate('/sunucular?status=upcoming')}
-                  className="hover:text-[#E8C966] transition-colors cursor-pointer"
+                <AppLink
+                  to="/sunucular?status=upcoming"
+                  className="inline-block hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   Yaklaşan Açılışlar
-                </button>
+                </AppLink>
               </li>
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate('/reklam')}
-                  className="hover:text-[#E8C966] transition-colors cursor-pointer"
+                <AppLink
+                  to="/reklam"
+                  className="inline-block hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   Reklam Paketleri
-                </button>
+                </AppLink>
               </li>
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate(user ? '/panel?tab=submit' : '/giris')}
-                  className="hover:text-[#E8C966] transition-colors cursor-pointer"
+                <AppLink
+                  to={user ? '/panel?tab=submit' : '/giris'}
+                  className="inline-block hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   Sunucu Ekle
-                </button>
+                </AppLink>
               </li>
             </ul>
           </div>
@@ -75,40 +69,36 @@ export function Footer() {
             </h4>
             <ul className="space-y-2.5 text-sm">
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate('/hakkimizda')}
-                  className="hover:text-[#E8C966] transition-colors cursor-pointer"
+                <AppLink
+                  to="/hakkimizda"
+                  className="inline-block hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   Hakkımızda
-                </button>
+                </AppLink>
               </li>
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate('/iletisim')}
-                  className="hover:text-[#E8C966] transition-colors cursor-pointer"
+                <AppLink
+                  to="/iletisim"
+                  className="inline-block hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   İletişim
-                </button>
+                </AppLink>
               </li>
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate('/gizlilik')}
-                  className="hover:text-[#E8C966] transition-colors cursor-pointer"
+                <AppLink
+                  to="/gizlilik"
+                  className="inline-block hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   Gizlilik Politikası
-                </button>
+                </AppLink>
               </li>
               <li>
-                <button
-                  type="button"
-                  onClick={() => navigate('/kullanim-kosullari')}
-                  className="hover:text-[#E8C966] transition-colors cursor-pointer"
+                <AppLink
+                  to="/kullanim-kosullari"
+                  className="inline-block hover:text-[#E8C966] transition-colors cursor-pointer"
                 >
                   Kullanım Koşulları
-                </button>
+                </AppLink>
               </li>
             </ul>
           </div>

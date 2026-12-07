@@ -2,6 +2,31 @@ import { Shield } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { getAuthToken, isGifUrl } from '../lib/api.ts';
 
+const LOCAL_WEBP_VARIANT_MAP: Record<string, string> = {
+  '/src/assets/images/ad_banner_chronicle_1796015546126.jpg':
+    '/src/assets/images/ad_banner_chronicle_1796015546126.webp',
+  '/src/assets/images/hero_citadel_banner_1796015545194.jpg':
+    '/src/assets/images/hero_citadel_banner_1796015545194.webp',
+  '/src/assets/images/server_cover_dragon_1796015545008.jpg':
+    '/src/assets/images/server_cover_dragon_1796015545008.webp',
+  '/src/assets/images/server_cover_ice_fortress_1796015545663.jpg':
+    '/src/assets/images/server_cover_ice_fortress_1796015545663.webp',
+  '/src/assets/images/server_cover_samurai_1796015545615.jpg':
+    '/src/assets/images/server_cover_samurai_1796015545615.webp',
+  '/src/assets/images/server_cover_shadow_valley_1796015546163.jpg':
+    '/src/assets/images/server_cover_shadow_valley_1796015546163.webp',
+};
+
+function resolveLocalWebpVariant(src: string): string | null {
+  if (!src) return null;
+  if (LOCAL_WEBP_VARIANT_MAP[src]) return LOCAL_WEBP_VARIANT_MAP[src];
+  if (src.startsWith('https://serverbul.com/src/assets/images/')) {
+    const path = src.slice('https://serverbul.com'.length);
+    return LOCAL_WEBP_VARIANT_MAP[path] ?? null;
+  }
+  return null;
+}
+
 interface ResilientImageProps {
   src: string;
   alt: string;
@@ -9,6 +34,7 @@ interface ResilientImageProps {
   fallbackTitle?: string;
   useBearerAuth?: boolean;
   eager?: boolean;
+  fetchPriority?: 'high' | 'low' | 'auto';
   width?: number;
   height?: number;
 }
@@ -20,6 +46,7 @@ export function ResilientImage({
   fallbackTitle,
   useBearerAuth = false,
   eager = false,
+  fetchPriority,
   width,
   height,
 }: ResilientImageProps) {
@@ -93,7 +120,8 @@ export function ResilientImage({
     );
   }
 
-  return (
+  const webpVariant = !useBearerAuth && !isGifSource ? resolveLocalWebpVariant(resolvedSrc) : null;
+  const imgElement = (
     <img
       src={resolvedSrc}
       alt={alt}
@@ -102,8 +130,20 @@ export function ResilientImage({
       referrerPolicy="no-referrer"
       decoding={isGifSource ? 'auto' : 'async'}
       loading={eager || isGifSource ? 'eager' : 'lazy'}
+      fetchPriority={fetchPriority}
       onError={() => setFailed(true)}
       className={className}
     />
   );
+
+  if (webpVariant) {
+    return (
+      <picture className="contents">
+        <source srcSet={webpVariant} type="image/webp" />
+        {imgElement}
+      </picture>
+    );
+  }
+
+  return imgElement;
 }

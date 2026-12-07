@@ -1,7 +1,13 @@
 import { ChevronLeft, ChevronRight, RotateCcw, Search } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { buildDirectoryJsonLd, CANONICAL_ORIGIN, DEFAULT_OG_IMAGE } from '../../shared/seo.ts';
+import {
+  buildDirectoryJsonLd,
+  CANONICAL_ORIGIN,
+  DEFAULT_OG_IMAGE,
+  SEO_COLLECTION_PAGES,
+} from '../../shared/seo.ts';
 import { InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
+import { AppLink } from '../components/AppLink.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { hasUsablePlacement } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
@@ -109,7 +115,7 @@ export function DirectoryPage({
     fetchServers();
   }, [fetchServers]);
 
-  const applyFilters = (overrides?: Partial<Record<string, string | number>>) => {
+  const buildDirectoryHref = (overrides?: Partial<Record<string, string | number>>): string => {
     const next = {
       q: String(overrides?.q ?? q),
       type: String(overrides?.type ?? type),
@@ -125,7 +131,11 @@ export function DirectoryPage({
     if (next.dateFilter !== 'all') qs.set('dateFilter', next.dateFilter);
     if (next.sort !== 'featured') qs.set('sort', next.sort);
     if (next.page !== '1') qs.set('page', next.page);
-    navigate(qs.toString() ? `/sunucular?${qs.toString()}` : '/sunucular');
+    return qs.toString() ? `/sunucular?${qs.toString()}` : '/sunucular';
+  };
+
+  const applyFilters = (overrides?: Partial<Record<string, string | number>>) => {
+    navigate(buildDirectoryHref(overrides));
   };
 
   const handleSearchSubmit = (e: FormEvent) => {
@@ -148,7 +158,7 @@ export function DirectoryPage({
   return (
     <div className="min-h-screen bg-[#08090D] py-10 sm:py-14">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="mb-8">
+        <div className="mb-6">
           <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#F5F2EB]">
             Metin2 Sunucu Rehberi
           </h1>
@@ -156,6 +166,22 @@ export function DirectoryPage({
             Sunucu türüne, açılış tarihine ve aktiflik durumuna göre detaylı arama yapın.
           </p>
         </div>
+
+        {/* Clean SEO Category & Special Lists Navigation */}
+        <nav
+          aria-label="Metin2 Sunucu Kategorileri"
+          className="mb-6 flex flex-wrap items-center gap-2 rounded-xl bg-[#101218] border border-white/[0.08] p-3"
+        >
+          {SEO_COLLECTION_PAGES.map((item) => (
+            <AppLink
+              key={item.path}
+              to={item.path}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#08090D] border border-white/[0.08] text-[#D1CCC2] hover:border-[#D4AF37]/50 hover:text-[#E8C966] transition-colors"
+            >
+              {item.shortNavLabel}
+            </AppLink>
+          ))}
+        </nav>
 
         {/* Filter & Search Bar */}
         <div className="rounded-xl bg-[#101218] border border-white/[0.08] p-4 sm:p-5 mb-8 space-y-4">
@@ -373,42 +399,63 @@ export function DirectoryPage({
 
             {/* Pagination */}
             {pagination.totalPages > 1 && (
-              <div className="mt-10 flex items-center justify-center gap-2">
-                <button
-                  type="button"
-                  disabled={pagination.page <= 1}
-                  onClick={() => applyFilters({ page: pagination.page - 1 })}
-                  className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#101218] border border-white/[0.08] text-xs text-[#D1CCC2] disabled:opacity-40 hover:border-white/20 cursor-pointer disabled:cursor-not-allowed"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                  <span>Önceki</span>
-                </button>
+              <nav
+                aria-label="Sayfalama"
+                className="mt-10 flex items-center justify-center gap-2"
+              >
+                {pagination.page <= 1 ? (
+                  <span
+                    aria-disabled="true"
+                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#101218] border border-white/[0.08] text-xs text-[#D1CCC2] opacity-40 cursor-not-allowed"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    <span>Önceki</span>
+                  </span>
+                ) : (
+                  <AppLink
+                    to={buildDirectoryHref({ page: pagination.page - 1 })}
+                    rel="prev"
+                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#101218] border border-white/[0.08] text-xs text-[#D1CCC2] hover:border-white/20 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    <span>Önceki</span>
+                  </AppLink>
+                )}
 
                 {Array.from({ length: pagination.totalPages }, (_, idx) => idx + 1).map((p) => (
-                  <button
+                  <AppLink
                     key={p}
-                    type="button"
-                    onClick={() => applyFilters({ page: p })}
-                    className={`w-9 h-9 rounded-lg text-xs font-mono-tabular font-semibold transition-colors cursor-pointer ${
+                    to={buildDirectoryHref({ page: p })}
+                    aria-current={p === pagination.page ? 'page' : undefined}
+                    className={`inline-flex items-center justify-center w-9 h-9 rounded-lg text-xs font-mono-tabular font-semibold transition-colors cursor-pointer ${
                       p === pagination.page
                         ? 'bg-[#D4AF37] text-[#08090D]'
                         : 'bg-[#101218] border border-white/[0.08] text-[#D1CCC2] hover:border-white/20'
                     }`}
                   >
                     {p}
-                  </button>
+                  </AppLink>
                 ))}
 
-                <button
-                  type="button"
-                  disabled={pagination.page >= pagination.totalPages}
-                  onClick={() => applyFilters({ page: pagination.page + 1 })}
-                  className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#101218] border border-white/[0.08] text-xs text-[#D1CCC2] disabled:opacity-40 hover:border-white/20 cursor-pointer disabled:cursor-not-allowed"
-                >
-                  <span>Sonraki</span>
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
+                {pagination.page >= pagination.totalPages ? (
+                  <span
+                    aria-disabled="true"
+                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#101218] border border-white/[0.08] text-xs text-[#D1CCC2] opacity-40 cursor-not-allowed"
+                  >
+                    <span>Sonraki</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </span>
+                ) : (
+                  <AppLink
+                    to={buildDirectoryHref({ page: pagination.page + 1 })}
+                    rel="next"
+                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#101218] border border-white/[0.08] text-xs text-[#D1CCC2] hover:border-white/20 cursor-pointer"
+                  >
+                    <span>Sonraki</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </AppLink>
+                )}
+              </nav>
             )}
           </>
         )}

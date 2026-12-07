@@ -10,7 +10,8 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { buildServerSeoMetadata } from '../../shared/seo.ts';
+import { buildServerSeoMetadata, getServerCategorySeoLink } from '../../shared/seo.ts';
+import { AppLink } from '../components/AppLink.tsx';
 import { Countdown } from '../components/Countdown.tsx';
 import { ResilientImage } from '../components/ResilientImage.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
@@ -25,7 +26,7 @@ interface DetailResponse {
 }
 
 export function ServerDetailPage({ slug }: { slug: string }) {
-  const { navigate, setSeoMeta } = useRouter();
+  const { setSeoMeta } = useRouter();
   const [data, setData] = useState<DetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -135,19 +136,19 @@ export function ServerDetailPage({ slug }: { slug: string }) {
         <div className="max-w-lg mx-auto rounded-xl bg-[#101218] border border-white/[0.08] p-8 text-center space-y-4">
           <h1 className="font-display text-2xl font-bold text-[#F5F2EB]">Sunucu Bulunamadı</h1>
           <p className="text-sm text-[#9A958C]">{error || 'İstenen sunucu kaydına ulaşılamadı.'}</p>
-          <button
-            type="button"
-            onClick={() => navigate('/sunucular')}
-            className="px-5 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
+          <AppLink
+            to="/sunucular"
+            className="inline-flex items-center justify-center px-5 py-2.5 rounded-lg bg-[#D4AF37] text-[#08090D] text-xs font-semibold cursor-pointer"
           >
             Sunucu Rehberine Dön
-          </button>
+          </AppLink>
         </div>
       </div>
     );
   }
 
   const { server, related } = data;
+  const categoryLink = getServerCategorySeoLink(server.server_type);
   const safeWeb = safeExternalUrl(server.website_url);
   const safeDiscord = safeExternalUrl(server.discord_url);
   const safeYoutube = safeExternalUrl(server.social_links?.youtube);
@@ -162,6 +163,7 @@ export function ServerDetailPage({ slug }: { slug: string }) {
           alt={`${server.name} (${server.server_type}) Metin2 private server kapak görseli`}
           fallbackTitle={server.name}
           eager={true}
+          fetchPriority="high"
           width={1200}
           height={675}
           className="w-full h-full object-cover"
@@ -170,34 +172,42 @@ export function ServerDetailPage({ slug }: { slug: string }) {
 
         <div className="absolute inset-0 max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col justify-between">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={() => navigate('/sunucular')}
+            <AppLink
+              to="/sunucular"
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#08090D]/80 border border-white/[0.1] text-xs font-medium text-[#E8E6E1] hover:border-[#D4AF37] transition-colors cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Rehbere Dön</span>
-            </button>
+            </AppLink>
 
             <nav
               aria-label="Sayfa yolu"
               className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#08090D]/75 border border-white/[0.08] text-[11px] text-[#B5AFA5]"
             >
-              <button
-                type="button"
-                onClick={() => navigate('/')}
+              <AppLink
+                to="/"
                 className="hover:text-[#E8C966] transition-colors cursor-pointer"
               >
                 Ana Sayfa
-              </button>
+              </AppLink>
               <span aria-hidden="true">/</span>
-              <button
-                type="button"
-                onClick={() => navigate('/sunucular')}
+              <AppLink
+                to="/sunucular"
                 className="hover:text-[#E8C966] transition-colors cursor-pointer"
               >
                 Sunucular
-              </button>
+              </AppLink>
+              {categoryLink && (
+                <>
+                  <span aria-hidden="true">/</span>
+                  <AppLink
+                    to={categoryLink.path}
+                    className="hover:text-[#E8C966] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {categoryLink.label}
+                  </AppLink>
+                </>
+              )}
               <span aria-hidden="true">/</span>
               <span className="text-[#F5F2EB] font-medium truncate max-w-[180px]">
                 {server.name}
@@ -222,7 +232,16 @@ export function ServerDetailPage({ slug }: { slug: string }) {
                       <span>Öne Çıkan</span>
                     </span>
                   )}
-                  <span>{server.server_type}</span>
+                  {categoryLink ? (
+                    <AppLink
+                      to={categoryLink.path}
+                      className="hover:text-[#F4E3A1] underline decoration-[#D4AF37]/40 underline-offset-2 transition-colors"
+                    >
+                      {server.server_type}
+                    </AppLink>
+                  ) : (
+                    <span>{server.server_type}</span>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">{server.level_range} Seviye</span>
                   <span aria-hidden="true">·</span>
@@ -351,7 +370,18 @@ export function ServerDetailPage({ slug }: { slug: string }) {
               <dl className="space-y-3 text-sm">
                 <div className="flex items-center justify-between py-2 border-b border-white/[0.06]">
                   <dt className="text-[#9A958C]">Tür</dt>
-                  <dd className="font-medium text-[#F5F2EB]">{server.server_type}</dd>
+                  <dd className="font-medium text-[#F5F2EB]">
+                    {categoryLink ? (
+                      <AppLink
+                        to={categoryLink.path}
+                        className="text-[#E8C966] hover:text-[#F4E3A1] transition-colors"
+                      >
+                        {server.server_type}
+                      </AppLink>
+                    ) : (
+                      server.server_type
+                    )}
+                  </dd>
                 </div>
                 <div className="flex items-center justify-between py-2 border-b border-white/[0.06]">
                   <dt className="text-[#9A958C]">Seviye Aralığı</dt>
@@ -411,9 +441,19 @@ export function ServerDetailPage({ slug }: { slug: string }) {
         {/* Related Servers */}
         {related.length > 0 && (
           <section className="pt-8 border-t border-white/[0.07]">
-            <h2 className="font-display text-2xl font-bold text-[#F5F2EB] mb-6">
-              Benzer {server.server_type} Sunucuları
-            </h2>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-6">
+              <h2 className="font-display text-2xl font-bold text-[#F5F2EB]">
+                Benzer {server.server_type} Sunucuları
+              </h2>
+              {categoryLink && (
+                <AppLink
+                  to={categoryLink.path}
+                  className="text-xs sm:text-sm font-medium text-[#E8C966] hover:text-[#F4E3A1] transition-colors whitespace-nowrap"
+                >
+                  Tüm {server.server_type} Serverleri Gör
+                </AppLink>
+              )}
+            </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {related.map((item) => (
                 <ServerCard key={item.id} server={item} />
@@ -440,7 +480,9 @@ export function ServerDetailPage({ slug }: { slug: string }) {
           <div className="max-w-5xl w-full" onClick={(e) => e.stopPropagation()}>
             <ResilientImage
               src={lightboxSrc}
-              alt="Büyük ekran görüntüsü"
+              alt={`${server.name} (${server.server_type}) büyük tanıtım ekran görüntüsü`}
+              width={1280}
+              height={720}
               className="w-full max-h-[85vh] object-contain rounded-xl"
             />
           </div>

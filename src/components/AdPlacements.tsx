@@ -10,6 +10,7 @@ import {
   safeExternalUrl,
 } from '../lib/api.ts';
 import type { AdAreaKey, AdPlacement } from '../types/index.ts';
+import { AppLink } from './AppLink.tsx';
 import { ResilientImage } from './ResilientImage.tsx';
 
 interface ResolvedPlacement {
@@ -278,7 +279,6 @@ function PlacementLinkWrapper({
   onAfterClick?: () => void;
   children: React.ReactNode;
 }) {
-  const { navigate } = useRouter();
   const target = resolved.targetUrl;
 
   if (!target) {
@@ -287,17 +287,16 @@ function PlacementLinkWrapper({
 
   if (target.startsWith('/')) {
     return (
-      <button
-        type="button"
+      <AppLink
+        to={target}
         onClick={() => {
           recordPlacementClick(resolved, deviceType);
           onAfterClick?.();
-          navigate(target);
         }}
-        className={`text-left w-full cursor-pointer ${className}`}
+        className={`text-left w-full cursor-pointer block ${className}`}
       >
         {children}
-      </button>
+      </AppLink>
     );
   }
 
@@ -949,8 +948,12 @@ export function HomeAdSlider({
             {activeSlide.imageUrl ? (
               <ResilientImage
                 src={activeSlide.imageUrl}
-                alt={activeSlide.title}
+                alt={`${activeSlide.title} – Metin2 Server Vitrini`}
                 fallbackTitle={activeSlide.title}
+                eager={activeIndex === 0}
+                fetchPriority={activeIndex === 0 ? 'high' : undefined}
+                width={1200}
+                height={420}
                 className="w-full h-full object-cover object-center transition-transform duration-300 group-hover:scale-[1.01]"
               />
             ) : (

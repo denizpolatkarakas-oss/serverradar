@@ -1695,6 +1695,12 @@ export function createSqliteStore(options?: { autoMetricsEnabled?: boolean }): D
       if (sort === 'newest') orderBy = 'created_at DESC, id DESC';
       else if (sort === 'popular') orderBy = `(detail_views + votes * 3) DESC, ${tierRankSql} DESC, votes DESC`;
       else if (sort === 'opening_soon') orderBy = 'opening_date ASC';
+      else if (sort === 'recently_opened') {
+        orderBy =
+          "CASE WHEN opening_date IS NULL OR TRIM(opening_date) = '' OR julianday(opening_date) IS NULL THEN 2 WHEN julianday(opening_date) <= julianday('now') THEN 0 ELSE 1 END ASC, " +
+          "CASE WHEN julianday(opening_date) IS NULL THEN 0 WHEN julianday(opening_date) <= julianday('now') THEN -julianday(opening_date) ELSE julianday(opening_date) END ASC, " +
+          'id DESC';
+      }
 
       const whereClause = where.join(' AND ');
       const totalRow = db

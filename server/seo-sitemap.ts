@@ -1,3 +1,4 @@
+import { SEO_COLLECTION_PAGES } from '../shared/seo.ts';
 import { parseTimestampUtcMs } from '../shared/timezone.ts';
 import type { SitemapServerEntry } from './store-types.ts';
 
@@ -26,6 +27,11 @@ interface SitemapStaticRoute {
 const PUBLIC_STATIC_ROUTES: SitemapStaticRoute[] = [
   { path: '/', changefreq: 'daily', priority: '1.0' },
   { path: '/sunucular', changefreq: 'daily', priority: '0.9' },
+  ...SEO_COLLECTION_PAGES.map((page) => ({
+    path: page.path,
+    changefreq: 'daily' as const,
+    priority: '0.85',
+  })),
   { path: '/reklam', changefreq: 'weekly', priority: '0.7' },
   { path: '/hakkimizda', changefreq: 'monthly', priority: '0.5' },
   { path: '/iletisim', changefreq: 'monthly', priority: '0.5' },

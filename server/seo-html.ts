@@ -1,10 +1,14 @@
 import {
   buildDirectoryJsonLd,
   buildHomeJsonLd,
+  buildSeoCollectionJsonLd,
   buildServerSeoMetadata,
   buildWebPageJsonLd,
   CANONICAL_ORIGIN,
   DEFAULT_OG_IMAGE,
+  getSeoCollectionPageByPath,
+  getServerCategorySeoLink,
+  SEO_COLLECTION_PAGES,
   type PageSeoConfig,
 } from '../shared/seo.ts';
 import type { DataStore } from './store-types.ts';
@@ -148,7 +152,11 @@ export async function resolveRouteSeoForHtml(
             created_at: srv.created_at ? String(srv.created_at) : null,
           });
 
-          const noscriptHtml = `<noscript id="sb-noscript-seo"><main><h1>${escapeHtmlAttr(serverName)}</h1><p>${escapeHtmlAttr(shortDesc || seoMeta.description)}</p><ul><li>Kategori: ${escapeHtmlAttr(serverType)}</li><li>Seviye Aralığı: ${escapeHtmlAttr(levelRange)}</li>${seoMeta.openingDateText ? `<li>Açılış Tarihi: ${escapeHtmlAttr(seoMeta.openingDateText)}</li>` : ''}</ul><p>${escapeHtmlAttr(fullDesc.slice(0, 600))}</p><p><a href="/sunucular">Tüm Metin2 Sunucuları</a></p></main></noscript>`;
+          const categorySeoLink = getServerCategorySeoLink(serverType);
+          const navLinksHtml = categorySeoLink
+            ? `<a href="${categorySeoLink.path}">${escapeHtmlAttr(categorySeoLink.label)}</a> · <a href="/sunucular">Tüm Metin2 Sunucuları</a>`
+            : `<a href="/sunucular">Tüm Metin2 Sunucuları</a>`;
+          const noscriptHtml = `<noscript id="sb-noscript-seo"><main><h1>${escapeHtmlAttr(serverName)}</h1><p>${escapeHtmlAttr(shortDesc || seoMeta.description)}</p><ul><li>Kategori: ${escapeHtmlAttr(serverType)}</li><li>Seviye Aralığı: ${escapeHtmlAttr(levelRange)}</li>${seoMeta.openingDateText ? `<li>Açılış Tarihi: ${escapeHtmlAttr(seoMeta.openingDateText)}</li>` : ''}</ul><p>${escapeHtmlAttr(fullDesc.slice(0, 600))}</p><p>${navLinksHtml}</p></main></noscript>`;
 
           return {
             status: 200,
@@ -220,7 +228,10 @@ export async function resolveRouteSeoForHtml(
           `<li><a href="/sunucular/${encodeURIComponent(s.slug)}">${escapeHtmlAttr(s.name)}</a></li>`
       )
       .join('');
-    const noscriptHtml = `<noscript id="sb-noscript-seo"><main><h1>Metin2 Sunucu Rehberi</h1><p>${escapeHtmlAttr(description)}</p>${listLinks ? `<ul>${listLinks}</ul>` : ''}</main></noscript>`;
+    const categoryNavLinks = SEO_COLLECTION_PAGES.map(
+      (p) => `<a href="${p.path}">${escapeHtmlAttr(p.breadcrumbLabel)}</a>`
+    ).join(' · ');
+    const noscriptHtml = `<noscript id="sb-noscript-seo"><main><h1>Metin2 Sunucu Rehberi</h1><p>${escapeHtmlAttr(description)}</p><nav>${categoryNavLinks}</nav>${listLinks ? `<ul>${listLinks}</ul>` : ''}</main></noscript>`;
 
     return {
       status: 200,
@@ -232,6 +243,77 @@ export async function resolveRouteSeoForHtml(
         ogType: 'website',
         imageUrl: DEFAULT_OG_IMAGE,
         jsonLd: buildDirectoryJsonLd(listedServers),
+      },
+      noscriptHtml,
+      cacheControl: 'public, max-age=60, s-maxage=180',
+    };
+  }
+
+  // 3b. Clean-URL SEO Category & Special Collection Pages
+  const collectionPage = getSeoCollectionPageByPath(cleanPath);
+  if (collectionPage) {
+    let listedServers: Array<{ name: string; slug: string }> = [];
+    if (store) {
+      try {
+        const res = await store.listServers({
+          q: '',
+          type: collectionPage.filter.type,
+          status: collectionPage.filter.status,
+          dateFilter: collectionPage.filter.dateFilter,
+          sort: collectionPage.filter.sort,
+          page: 1,
+          limit: 24,
+        });
+        listedServers = (res.servers || []).map((s) => ({
+          name: String(s.name || ''),
+          slug: String(s.slug || ''),
+        }));
+      } catch {
+        listedServers = [];
+      }
+    }
+
+    const categoryNavLinks = [
+      '<a href="/sunucular">Tüm Sunucular</a>',
+      ...SEO_COLLECTION_PAGES.map(
+        (p) => `<a href="${p.path}">${escapeHtmlAttr(p.breadcrumbLabel)}</a>`
+      ),
+    ].join(' · ');
+
+    const listLinks = listedServers
+      .filter((s) => s.slug && s.name)
+      .map(
+        (s) =>
+          `<li><a href="/sunucular/${encodeURIComponent(s.slug)}">${escapeHtmlAttr(s.name)}</a></li>`
+      )
+      .join('');
+
+    const paragraphsHtml = collectionPage.introParagraphs
+      .map((p) => `<p>${escapeHtmlAttr(p)}</p>`)
+      .join('');
+
+    const faqHtml =
+      collectionPage.faq.length > 0
+        ? `<section><h2>Sıkça Sorulan Sorular</h2>${collectionPage.faq
+            .map(
+              (item) =>
+                `<div><h3>${escapeHtmlAttr(item.question)}</h3><p>${escapeHtmlAttr(item.answer)}</p></div>`
+            )
+            .join('')}</section>`
+        : '';
+
+    const noscriptHtml = `<noscript id="sb-noscript-seo"><main><h1>${escapeHtmlAttr(collectionPage.h1)}</h1><p>${escapeHtmlAttr(collectionPage.subtitle)}</p>${paragraphsHtml}<nav>${categoryNavLinks}</nav>${listLinks ? `<ul>${listLinks}</ul>` : ''}${faqHtml}</main></noscript>`;
+
+    return {
+      status: 200,
+      seo: {
+        title: collectionPage.title,
+        description: collectionPage.description,
+        canonicalUrl: `${CANONICAL_ORIGIN}${collectionPage.path}`,
+        robots: 'index, follow',
+        ogType: 'website',
+        imageUrl: DEFAULT_OG_IMAGE,
+        jsonLd: buildSeoCollectionJsonLd(collectionPage, listedServers),
       },
       noscriptHtml,
       cacheControl: 'public, max-age=60, s-maxage=180',
@@ -284,6 +366,14 @@ export async function resolveRouteSeoForHtml(
     const description =
       'Yeni Dünyalar. Yeni Maceralar. Güncel Metin2 private server listesi, yaklaşan açılışlar, Emek, Farm, PvP sunucu rehberi ve reklam çözümleri.';
 
+    const homeNavLinks = [
+      '<a href="/sunucular">Tüm Sunucular</a>',
+      ...SEO_COLLECTION_PAGES.map(
+        (p) => `<a href="${p.path}">${escapeHtmlAttr(p.breadcrumbLabel)}</a>`
+      ),
+      '<a href="/reklam">Reklam Ver</a>',
+    ].join(' · ');
+
     return {
       status: 200,
       seo: {
@@ -295,7 +385,7 @@ export async function resolveRouteSeoForHtml(
         imageUrl: DEFAULT_OG_IMAGE,
         jsonLd: buildHomeJsonLd(),
       },
-      noscriptHtml: `<noscript id="sb-noscript-seo"><main><h1>Güncel Metin2 Private Server Listesi ve Açılış Takvimi</h1><p>${escapeHtmlAttr(description)}</p><nav><a href="/sunucular">Tüm Sunucular</a> · <a href="/reklam">Reklam Ver</a></nav>${serverLinksHtml ? `<ul>${serverLinksHtml}</ul>` : ''}</main></noscript>`,
+      noscriptHtml: `<noscript id="sb-noscript-seo"><main><h1>Güncel Metin2 Private Server Listesi ve Açılış Takvimi</h1><p>${escapeHtmlAttr(description)}</p><nav>${homeNavLinks}</nav>${serverLinksHtml ? `<ul>${serverLinksHtml}</ul>` : ''}</main></noscript>`,
       cacheControl: 'public, max-age=60, s-maxage=180',
     };
   }
@@ -348,15 +438,18 @@ export function injectSeoIntoHtml(rawHtml: string, resolved: ResolvedHtmlSeoResu
 
   headLines.push(
     `<meta property="og:type" content="${seo.ogType || 'website'}" />`,
+    `<meta property="og:locale" content="tr_TR" />`,
     `<meta property="og:site_name" content="Server Bul" />`,
     ...(ogUrl ? [`<meta property="og:url" content="${ogUrl}" />`] : []),
     `<meta property="og:title" content="${escapedTitle}" />`,
     `<meta property="og:description" content="${escapedDesc}" />`,
     `<meta property="og:image" content="${escapedImage}" />`,
+    `<meta property="og:image:alt" content="${escapedTitle}" />`,
     `<meta name="twitter:card" content="summary_large_image" />`,
     `<meta name="twitter:title" content="${escapedTitle}" />`,
     `<meta name="twitter:description" content="${escapedDesc}" />`,
-    `<meta name="twitter:image" content="${escapedImage}" />`
+    `<meta name="twitter:image" content="${escapedImage}" />`,
+    `<meta name="twitter:image:alt" content="${escapedTitle}" />`
   );
 
   if (seo.jsonLd) {

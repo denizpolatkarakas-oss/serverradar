@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { getSeoCollectionPageByPath } from '../shared/seo.ts';
 import {
   AboveFooterAd,
   AdPopupModal,
@@ -12,15 +13,56 @@ import { resolveUnifiedPlacements } from './config/adSlots.ts';
 import { AuthProvider } from './context/AuthContext.tsx';
 import { RouterProvider, useRouter } from './context/RouterContext.tsx';
 import { apiRequest } from './lib/api.ts';
-import { AdminDashboardPage } from './pages/AdminDashboardPage.tsx';
-import { AdvertisingPage } from './pages/AdvertisingPage.tsx';
-import { LoginPage, PasswordResetPage, RegisterPage } from './pages/AuthPages.tsx';
-import { DirectoryPage } from './pages/DirectoryPage.tsx';
 import { HomePage } from './pages/HomePage.tsx';
-import { ServerDetailPage } from './pages/ServerDetailPage.tsx';
-import { AboutPage, ContactPage, PrivacyPage, TermsPage } from './pages/StaticPages.tsx';
-import { UserDashboardPage } from './pages/UserDashboardPage.tsx';
 import type { AdPlacement } from './types/index.ts';
+
+const AdminDashboardPage = lazy(() =>
+  import('./pages/AdminDashboardPage.tsx').then((m) => ({ default: m.AdminDashboardPage }))
+);
+const AdvertisingPage = lazy(() =>
+  import('./pages/AdvertisingPage.tsx').then((m) => ({ default: m.AdvertisingPage }))
+);
+const LoginPage = lazy(() =>
+  import('./pages/AuthPages.tsx').then((m) => ({ default: m.LoginPage }))
+);
+const RegisterPage = lazy(() =>
+  import('./pages/AuthPages.tsx').then((m) => ({ default: m.RegisterPage }))
+);
+const PasswordResetPage = lazy(() =>
+  import('./pages/AuthPages.tsx').then((m) => ({ default: m.PasswordResetPage }))
+);
+const DirectoryPage = lazy(() =>
+  import('./pages/DirectoryPage.tsx').then((m) => ({ default: m.DirectoryPage }))
+);
+const SeoCollectionPage = lazy(() =>
+  import('./pages/SeoCollectionPage.tsx').then((m) => ({ default: m.SeoCollectionPage }))
+);
+const ServerDetailPage = lazy(() =>
+  import('./pages/ServerDetailPage.tsx').then((m) => ({ default: m.ServerDetailPage }))
+);
+const AboutPage = lazy(() =>
+  import('./pages/StaticPages.tsx').then((m) => ({ default: m.AboutPage }))
+);
+const ContactPage = lazy(() =>
+  import('./pages/StaticPages.tsx').then((m) => ({ default: m.ContactPage }))
+);
+const PrivacyPage = lazy(() =>
+  import('./pages/StaticPages.tsx').then((m) => ({ default: m.PrivacyPage }))
+);
+const TermsPage = lazy(() =>
+  import('./pages/StaticPages.tsx').then((m) => ({ default: m.TermsPage }))
+);
+const UserDashboardPage = lazy(() =>
+  import('./pages/UserDashboardPage.tsx').then((m) => ({ default: m.UserDashboardPage }))
+);
+
+function RouteFallback() {
+  return (
+    <div className="min-h-[60vh] bg-[#08090D] flex items-center justify-center px-4">
+      <div className="w-8 h-8 rounded-full border-2 border-[#D4AF37]/30 border-t-[#D4AF37] animate-spin" />
+    </div>
+  );
+}
 
 function AppRoutes() {
   const { pathname } = useRouter();
@@ -62,8 +104,12 @@ function AppRoutes() {
     [placements]
   );
 
+  const normalizedPathname =
+    pathname === '' ? '/' : pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  const seoCollectionPage = getSeoCollectionPageByPath(normalizedPathname);
+
   const renderPage = () => {
-    if (pathname === '/' || pathname === '') {
+    if (normalizedPathname === '/') {
       return (
         <HomePage
           mobileInlinePlacement={legacyMobileInline}
@@ -76,7 +122,7 @@ function AppRoutes() {
         />
       );
     }
-    if (pathname === '/sunucular') {
+    if (normalizedPathname === '/sunucular') {
       return (
         <DirectoryPage
           mobileInlinePlacement={legacyMobileInline}
@@ -88,8 +134,24 @@ function AppRoutes() {
         />
       );
     }
-    if (pathname.startsWith('/sunucular/')) {
-      const slug = decodeURIComponent(pathname.slice('/sunucular/'.length)).replace(/\/+$/, '');
+    if (seoCollectionPage) {
+      return (
+        <SeoCollectionPage
+          page={seoCollectionPage}
+          mobileInlinePlacement={legacyMobileInline}
+          leftPlacement={unified.mobileSides.left}
+          rightPlacement={unified.mobileSides.right}
+          leftAds={unified.leftSidebars}
+          rightAds={unified.rightSidebars}
+          inListAds={unified.inListAds}
+        />
+      );
+    }
+    if (normalizedPathname.startsWith('/sunucular/')) {
+      const slug = decodeURIComponent(normalizedPathname.slice('/sunucular/'.length)).replace(
+        /\/+$/,
+        ''
+      );
       if (slug) {
         return <ServerDetailPage slug={slug} />;
       }
@@ -160,12 +222,14 @@ function AppRoutes() {
               mobilePlacement={unified.topMobile}
               ads={unified.topBanners}
             />
-            {renderPage()}
+            <Suspense fallback={<RouteFallback />}>{renderPage()}</Suspense>
           </div>
           <DesktopSideRailAd placement={unified.right} ads={unified.rightSidebars} side="right" />
         </div>
       ) : (
-        <div className="flex-1">{renderPage()}</div>
+        <div className="flex-1">
+          <Suspense fallback={<RouteFallback />}>{renderPage()}</Suspense>
+        </div>
       )}
 
       {showPublicAds && <AboveFooterAd ads={unified.aboveFooterAds} />}
