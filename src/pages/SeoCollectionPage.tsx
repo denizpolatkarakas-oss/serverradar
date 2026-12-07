@@ -183,7 +183,7 @@ export function SeoCollectionPage({
             {[1, 2, 3, 4, 5, 6].map((n) => (
               <div
                 key={n}
-                className="h-80 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
+                className="h-[360px] rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
               />
             ))}
           </div>

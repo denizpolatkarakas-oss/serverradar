@@ -659,7 +659,7 @@ export function createApiApp(
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control':
           asset.approval_status === 'approved'
-            ? 'public, max-age=86400, no-transform'
+            ? 'public, max-age=2592000, immutable, no-transform'
             : 'private, no-store, no-transform',
       },
     });

@@ -171,7 +171,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir, { index: false }));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders(res, filePath) {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (normalized.includes('/src/assets/images/')) {
+            res.setHeader('Cache-Control', 'public, max-age=2592000');
+          } else if (normalized.endsWith('/favicon.svg')) {
+            res.setHeader('Cache-Control', 'public, max-age=604800');
+          }
+        },
+      })
+    );
     app.get('*', async (req, res, next) => {
       try {
         const rawTemplate = fs.readFileSync(path.join(distDir, 'index.html'), 'utf-8');

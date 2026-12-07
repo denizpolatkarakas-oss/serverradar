@@ -98,6 +98,7 @@ export function AdBanner({ campaign }: AdBannerProps) {
           fallbackTitle={campaign.server_name}
           width={1200}
           height={420}
+          sizes="(max-width: 1024px) 100vw, 1180px"
           className={`w-full h-full ${HOMEPAGE_BANNER_LAYOUT.objectFitClass} transition-transform duration-500 group-hover:scale-[1.02]`}
         />
         <div className="absolute inset-0 bg-gradient-to-r from-[#08090D]/95 via-[#08090D]/75 to-[#08090D]/30" />

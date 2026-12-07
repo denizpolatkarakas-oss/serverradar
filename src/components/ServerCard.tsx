@@ -85,6 +85,7 @@ export function ServerCard({
               fetchPriority={eagerCover ? 'high' : undefined}
               width={600}
               height={338}
+              sizes="(max-width: 768px) 100vw, 300px"
               className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-[#08090D]/80 via-[#08090D]/20 to-black/25" />
@@ -269,6 +270,7 @@ export function ServerCard({
           fetchPriority={eagerCover ? 'high' : undefined}
           width={640}
           height={360}
+          sizes="(max-width: 768px) 100vw, (max-width: 1024px) 50vw, 380px"
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
         />
         <div

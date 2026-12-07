@@ -1,5 +1,5 @@
 import { ArrowRight, Calendar, ChevronRight, Crown, Flame, Layers, Search, Sparkles, TrendingUp } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   buildHomeJsonLd,
   CANONICAL_ORIGIN,
@@ -9,30 +9,41 @@ import {
 import { AdBanner } from '../components/AdBanner.tsx';
 import { HomeAdSlider, InListAd, MobileInlineAd } from '../components/AdPlacements.tsx';
 import { AppLink } from '../components/AppLink.tsx';
-import { LuckyWheelMiniIcon, LuckyWheelModal } from '../components/LuckyWheelModal.tsx';
 import { ServerCard } from '../components/ServerCard.tsx';
 import { hasUsablePlacement } from '../config/adSlots.ts';
 import { useRouter } from '../context/RouterContext.tsx';
 import { apiRequest, formatDateTr } from '../lib/api.ts';
+import {
+  getInitialSsrHomeData,
+  markSsrHomeDataConsumed,
+  type SsrHomeData,
+} from '../lib/ssrBootstrap.ts';
 import type {
   AdPlacement,
-  AdvertisingCampaign,
-  Announcement,
-  Category,
   ServerItem,
 } from '../types/index.ts';
 
-interface HomeData {
-  premium: ServerItem[];
-  featured: ServerItem[];
-  normal?: ServerItem[];
-  recent: ServerItem[];
-  upcoming: ServerItem[];
-  popular: ServerItem[];
-  categories: Category[];
-  banners: AdvertisingCampaign[];
-  announcements: Announcement[];
+const LuckyWheelModal = lazy(() =>
+  import('../components/LuckyWheelModal.tsx').then((m) => ({ default: m.LuckyWheelModal }))
+);
+
+function LuckyWheelMiniIcon({ className = 'w-5 h-5' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 32 32" fill="none" aria-hidden="true" className={className}>
+      <circle cx="16" cy="16" r="13.5" fill="#101524" stroke="#D4AF37" strokeWidth="1.75" />
+      <path d="M16 16 L16 3 A13 13 0 0 1 27.26 9.5 Z" fill="#D4AF37" fillOpacity="0.28" />
+      <path d="M16 16 L27.26 22.5 A13 13 0 0 1 16 29 Z" fill="#D4AF37" fillOpacity="0.28" />
+      <path d="M16 16 L4.74 22.5 A13 13 0 0 1 4.74 9.5 Z" fill="#D4AF37" fillOpacity="0.28" />
+      <line x1="16" y1="3" x2="16" y2="29" stroke="#D4AF37" strokeOpacity="0.55" strokeWidth="1" />
+      <line x1="4.74" y1="9.5" x2="27.26" y2="22.5" stroke="#D4AF37" strokeOpacity="0.55" strokeWidth="1" />
+      <line x1="27.26" y1="9.5" x2="4.74" y2="22.5" stroke="#D4AF37" strokeOpacity="0.55" strokeWidth="1" />
+      <circle cx="16" cy="16" r="4.2" fill="#D4AF37" stroke="#08090D" strokeWidth="1.2" />
+      <path d="M16 0.5 L18.4 4.5 L13.6 4.5 Z" fill="#F8E6AC" />
+    </svg>
+  );
 }
+
+type HomeData = SsrHomeData;
 
 function sortTierListDeterministically(items: ServerItem[]): ServerItem[] {
   return [...items].sort((a, b) => {
@@ -64,8 +75,10 @@ export function HomePage({
   inListAds?: AdPlacement[];
 } = {}) {
   const { navigate, setSeoMeta } = useRouter();
-  const [data, setData] = useState<HomeData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialHomeData = getInitialSsrHomeData();
+  const [data, setData] = useState<HomeData | null>(() => initialHomeData);
+  const [loading, setLoading] = useState(() => !initialHomeData);
+  const hasSsrHomeRef = useRef(Boolean(initialHomeData));
   const [error, setError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -85,6 +98,11 @@ export function HomePage({
         jsonLd: buildHomeJsonLd(),
       }
     );
+    if (hasSsrHomeRef.current) {
+      hasSsrHomeRef.current = false;
+      markSsrHomeDataConsumed();
+      return;
+    }
     let mounted = true;
     apiRequest<HomeData>('/api/home', { cache: 'no-store' })
       .then((res) => {
@@ -144,6 +162,7 @@ export function HomePage({
     listTab === 'all' ? normalServers : listTab === 'recent' ? recentServers : popularServers;
 
   const usableInListAds = (inListAds ?? []).filter(hasUsablePlacement);
+  const hasSliderLcp = (sliderPlacements ?? []).some(hasUsablePlacement);
 
   const inListDistribution = (() => {
     const empty = {
@@ -300,7 +319,7 @@ export function HomePage({
               {[1, 2].map((n) => (
                 <div
                   key={n}
-                  className="h-44 rounded-xl bg-[#101218] border border-[#D4AF37]/20 animate-pulse"
+                  className="h-[430px] md:h-48 rounded-xl bg-[#101218] border border-[#D4AF37]/20 animate-pulse"
                 />
               ))}
             </div>
@@ -308,7 +327,7 @@ export function HomePage({
             <div className="flex flex-col gap-4">
               {premiumServers.map((srv, idx) => (
                 <div key={srv.id} className="contents">
-                  <ServerCard server={srv} layout="strip" eagerCover={idx === 0} />
+                  <ServerCard server={srv} layout="strip" eagerCover={idx === 0 && !hasSliderLcp} />
                   {inListDistribution.premiumAfterIdx === idx && (
                     <InListAd
                       ads={usableInListAds}
@@ -357,7 +376,7 @@ export function HomePage({
               {[1, 2].map((n) => (
                 <div
                   key={n}
-                  className="h-44 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
+                  className="h-[430px] md:h-48 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
                 />
               ))}
             </div>
@@ -446,7 +465,7 @@ export function HomePage({
               {[1, 2].map((n) => (
                 <div
                   key={n}
-                  className="h-44 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
+                  className="h-[430px] md:h-48 rounded-xl bg-[#101218] border border-white/[0.06] animate-pulse"
                 />
               ))}
             </div>
@@ -717,11 +736,15 @@ export function HomePage({
         </section>
       </main>
 
-      <LuckyWheelModal
-        open={luckyWheelOpen}
-        onClose={() => setLuckyWheelOpen(false)}
-        onNavigateToServer={(slug) => navigate(`/sunucular/${slug}`)}
-      />
+      {luckyWheelOpen && (
+        <Suspense fallback={null}>
+          <LuckyWheelModal
+            open={luckyWheelOpen}
+            onClose={() => setLuckyWheelOpen(false)}
+            onNavigateToServer={(slug) => navigate(`/sunucular/${slug}`)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

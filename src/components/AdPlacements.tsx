@@ -400,6 +400,9 @@ export function DesktopSideRailAd({
                   alt={resolved.title}
                   fallbackTitle={resolved.title}
                   eager={isGifCreative}
+                  width={240}
+                  height={680}
+                  sizes="228px"
                   className={
                     isGifCreative
                       ? 'w-full h-full block object-contain object-center'
@@ -495,6 +498,9 @@ export function TopPlacementBanner({
                     alt={activeResolved.title}
                     fallbackTitle={activeResolved.title}
                     eager
+                    width={1200}
+                    height={180}
+                    sizes="(max-width: 1024px) 100vw, 1180px"
                     className={
                       isGifCreative
                         ? 'w-full h-auto block'
@@ -526,6 +532,9 @@ export function TopPlacementBanner({
                     alt={activeResolved.title}
                     fallbackTitle={activeResolved.title}
                     eager
+                    width={1200}
+                    height={180}
+                    sizes="100vw"
                     className={
                       isGifCreative
                         ? 'w-full h-auto block'
@@ -587,6 +596,9 @@ function MobileSideCard({
                 alt={resolved.title}
                 fallbackTitle={resolved.title}
                 eager={isGifCreative}
+                width={640}
+                height={320}
+                sizes="(max-width: 768px) 100vw, 50vw"
                 className={
                   isGifCreative
                     ? 'w-full h-full block object-contain object-center'
@@ -842,6 +854,9 @@ export function AdPopupModal({
                 src={resolved.imageUrl}
                 alt={resolved.title}
                 fallbackTitle={resolved.title}
+                width={1280}
+                height={720}
+                sizes="(max-width: 768px) 384px, 576px"
                 className={
                   (isMobileViewport
                     ? slotConfig.mobileImageClass
@@ -954,6 +969,7 @@ export function HomeAdSlider({
                 fetchPriority={activeIndex === 0 ? 'high' : undefined}
                 width={1200}
                 height={420}
+                sizes="(max-width: 1024px) 100vw, 1180px"
                 className="w-full h-full object-cover object-center transition-transform duration-300 group-hover:scale-[1.01]"
               />
             ) : (
@@ -1072,6 +1088,9 @@ export function InListAd({
                 src={resolved.imageUrl}
                 alt={resolved.title}
                 fallbackTitle={resolved.title}
+                width={1200}
+                height={220}
+                sizes="(max-width: 1024px) 100vw, 1180px"
                 className="w-full h-full block object-cover object-center group-hover:scale-[1.015] transition-transform duration-300"
               />
             ) : (
@@ -1155,6 +1174,9 @@ export function AboveFooterAd({ ads = [] }: { ads?: AdPlacement[] }) {
                   src={resolved.imageUrl}
                   alt={resolved.title}
                   fallbackTitle={resolved.title}
+                  width={1280}
+                  height={200}
+                  sizes="(max-width: 1024px) 100vw, 1180px"
                   className="w-full h-full block object-cover object-center group-hover:scale-[1.01] transition-transform duration-300"
                 />
               ) : (

@@ -11,7 +11,9 @@ import {
   SEO_COLLECTION_PAGES,
   type PageSeoConfig,
 } from '../shared/seo.ts';
-import type { DataStore } from './store-types.ts';
+import { resolveLocalImageWebpVariants } from '../shared/imageVariants.ts';
+import { parseTimestampUtcMs } from '../shared/timezone.ts';
+import type { AdPlacementRecord, DataStore } from './store-types.ts';
 
 function escapeHtmlAttr(value: string): string {
   return value
@@ -22,11 +24,24 @@ function escapeHtmlAttr(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function serializeSafeJsonLd(jsonLd: Record<string, unknown>): string {
+function serializeSafeJsonLd(jsonLd: unknown): string {
   return JSON.stringify(jsonLd)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/&/g, '\\u0026');
+}
+
+export interface PreloadImageMeta {
+  href: string;
+  imageSrcSet?: string;
+  imageSizes?: string;
+  type?: string;
+}
+
+export interface SsrBootstrapPayload {
+  pathname: string;
+  placements?: AdPlacementRecord[];
+  home?: Record<string, unknown>;
 }
 
 export interface ResolvedHtmlSeoResult {
@@ -34,6 +49,112 @@ export interface ResolvedHtmlSeoResult {
   seo: PageSeoConfig;
   noscriptHtml: string;
   cacheControl: string;
+  preloadImage?: PreloadImageMeta | null;
+  ssrPayload?: SsrBootstrapPayload | null;
+}
+
+function buildPreloadImageMeta(
+  rawImageUrl: string | null | undefined,
+  imageSizes: string
+): PreloadImageMeta | null {
+  const trimmed = String(rawImageUrl || '').trim();
+  if (!trimmed) return null;
+  // Skip SVG data URIs or invalid schemes
+  if (trimmed.startsWith('data:')) return null;
+
+  const variants = resolveLocalImageWebpVariants(trimmed);
+  if (variants) {
+    return {
+      href: variants.webp720,
+      imageSrcSet: `${variants.webp720} 720w, ${variants.webp1376} 1376w`,
+      imageSizes,
+      type: 'image/webp',
+    };
+  }
+  return {
+    href: trimmed,
+    imageSizes,
+  };
+}
+
+function isUsableSsrPlacement(placement: AdPlacementRecord | null | undefined): boolean {
+  if (!placement || !placement.is_active || placement.status !== 'active') return false;
+  if (placement.area_is_active === false) return false;
+  const nowMs = Date.now();
+  const startsAtMs = parseTimestampUtcMs(placement.starts_at);
+  if (startsAtMs !== null && startsAtMs > nowMs) return false;
+  const endsAtMs = parseTimestampUtcMs(placement.ends_at);
+  if (endsAtMs !== null && endsAtMs <= nowMs) return false;
+
+  const imageUrl = String(placement.image_url || placement.campaign_image || '').trim();
+  const title = String(
+    placement.title ||
+      placement.campaign_title ||
+      placement.campaign_server_name ||
+      placement.order_server_name ||
+      ''
+  ).trim();
+  return Boolean(imageUrl || title);
+}
+
+function pickHomeLcpImage(
+  placements: AdPlacementRecord[],
+  homeData: Record<string, unknown> | null
+): PreloadImageMeta | null {
+  const usable = placements.filter(isUsableSsrPlacement);
+
+  const centerPlacement = usable.find((p) => {
+    const areaKey = String(p.area_key || '');
+    const slotKey = String(p.slot_key || '');
+    const img = String(p.image_url || p.campaign_image || '').trim();
+    if (!img) return false;
+    return (
+      areaKey === 'center_area' ||
+      slotKey === 'center_area' ||
+      slotKey === 'home_slider_1' ||
+      slotKey === 'home_slider_2' ||
+      slotKey === 'home_slider_3' ||
+      slotKey === 'home_slider_4' ||
+      slotKey === 'home_slider_5'
+    );
+  });
+  if (centerPlacement) {
+    const img = String(centerPlacement.image_url || centerPlacement.campaign_image || '').trim();
+    const meta = buildPreloadImageMeta(img, '(max-width: 1024px) 100vw, 1180px');
+    if (meta) return meta;
+  }
+
+  const premiumList = Array.isArray(homeData?.premium)
+    ? (homeData?.premium as Array<Record<string, unknown>>)
+    : [];
+  const firstPremiumCover = String(premiumList[0]?.cover_image || '').trim();
+  if (firstPremiumCover) {
+    const meta = buildPreloadImageMeta(firstPremiumCover, '(max-width: 768px) 100vw, 300px');
+    if (meta) return meta;
+  }
+
+  const topBannerPlacement = usable.find((p) => {
+    const areaKey = String(p.area_key || '');
+    const slotKey = String(p.slot_key || '');
+    const img = String(p.image_url || p.campaign_image || '').trim();
+    if (!img) return false;
+    return areaKey === 'top_banner' || slotKey === 'desktop_top' || slotKey === 'mobile_top';
+  });
+  if (topBannerPlacement) {
+    const img = String(topBannerPlacement.image_url || topBannerPlacement.campaign_image || '').trim();
+    const meta = buildPreloadImageMeta(img, '(max-width: 1024px) 100vw, 1180px');
+    if (meta) return meta;
+  }
+
+  const bannersList = Array.isArray(homeData?.banners)
+    ? (homeData?.banners as Array<Record<string, unknown>>)
+    : [];
+  const firstBannerImg = String(bannersList[0]?.image_url || '').trim();
+  if (firstBannerImg) {
+    return buildPreloadImageMeta(firstBannerImg, '(max-width: 1024px) 100vw, 1180px');
+  }
+
+  return null;
 }
 
 const STATIC_PUBLIC_PAGE_META: Record<
@@ -129,7 +250,10 @@ export async function resolveRouteSeoForHtml(
 
     if (slug && !slug.includes('/') && store) {
       try {
-        const detail = await store.getServerBySlug(slug);
+        const [detail, placements] = await Promise.all([
+          store.getServerBySlug(slug),
+          store.listPublicPlacements('all').catch(() => []),
+        ]);
         if (detail?.server) {
           const srv = detail.server;
           const serverName = String(srv.name || '').trim();
@@ -171,6 +295,14 @@ export async function resolveRouteSeoForHtml(
             },
             noscriptHtml,
             cacheControl: 'public, max-age=60, s-maxage=180',
+            preloadImage: buildPreloadImageMeta(
+              srv.cover_image ? String(srv.cover_image) : null,
+              '100vw'
+            ),
+            ssrPayload: {
+              pathname: cleanPath,
+              placements,
+            },
           };
         }
       } catch (err) {
@@ -198,24 +330,29 @@ export async function resolveRouteSeoForHtml(
   // 3. Server Directory Page: /sunucular
   if (cleanPath === '/sunucular') {
     let listedServers: Array<{ name: string; slug: string }> = [];
+    let placements: AdPlacementRecord[] = [];
     if (store) {
-      try {
-        const res = await store.listServers({
-          q: '',
-          type: 'Tümü',
-          status: 'all',
-          dateFilter: 'all',
-          sort: 'featured',
-          page: 1,
-          limit: 24,
-        });
-        listedServers = (res.servers || []).map((s) => ({
+      const [serversResult, placementsResult] = await Promise.all([
+        store
+          .listServers({
+            q: '',
+            type: 'Tümü',
+            status: 'all',
+            dateFilter: 'all',
+            sort: 'featured',
+            page: 1,
+            limit: 24,
+          })
+          .catch(() => null),
+        store.listPublicPlacements('all').catch(() => []),
+      ]);
+      if (serversResult?.servers) {
+        listedServers = serversResult.servers.map((s) => ({
           name: String(s.name || ''),
           slug: String(s.slug || ''),
         }));
-      } catch {
-        listedServers = [];
       }
+      placements = placementsResult;
     }
 
     const title = 'Sunucu Rehberi – Server Bul Metin2 Private Server Listesi';
@@ -246,6 +383,7 @@ export async function resolveRouteSeoForHtml(
       },
       noscriptHtml,
       cacheControl: 'public, max-age=60, s-maxage=180',
+      ssrPayload: store ? { pathname: cleanPath, placements } : null,
     };
   }
 
@@ -253,24 +391,29 @@ export async function resolveRouteSeoForHtml(
   const collectionPage = getSeoCollectionPageByPath(cleanPath);
   if (collectionPage) {
     let listedServers: Array<{ name: string; slug: string }> = [];
+    let placements: AdPlacementRecord[] = [];
     if (store) {
-      try {
-        const res = await store.listServers({
-          q: '',
-          type: collectionPage.filter.type,
-          status: collectionPage.filter.status,
-          dateFilter: collectionPage.filter.dateFilter,
-          sort: collectionPage.filter.sort,
-          page: 1,
-          limit: 24,
-        });
-        listedServers = (res.servers || []).map((s) => ({
+      const [serversResult, placementsResult] = await Promise.all([
+        store
+          .listServers({
+            q: '',
+            type: collectionPage.filter.type,
+            status: collectionPage.filter.status,
+            dateFilter: collectionPage.filter.dateFilter,
+            sort: collectionPage.filter.sort,
+            page: 1,
+            limit: 24,
+          })
+          .catch(() => null),
+        store.listPublicPlacements('all').catch(() => []),
+      ]);
+      if (serversResult?.servers) {
+        listedServers = serversResult.servers.map((s) => ({
           name: String(s.name || ''),
           slug: String(s.slug || ''),
         }));
-      } catch {
-        listedServers = [];
       }
+      placements = placementsResult;
     }
 
     const categoryNavLinks = [
@@ -317,12 +460,14 @@ export async function resolveRouteSeoForHtml(
       },
       noscriptHtml,
       cacheControl: 'public, max-age=60, s-maxage=180',
+      ssrPayload: store ? { pathname: cleanPath, placements } : null,
     };
   }
 
   // 4. Static Public Pages (/reklam, /hakkimizda, /iletisim, /gizlilik, /kullanim-kosullari)
   if (STATIC_PUBLIC_PAGE_META[cleanPath]) {
     const pageMeta = STATIC_PUBLIC_PAGE_META[cleanPath];
+    const placements = store ? await store.listPublicPlacements('all').catch(() => []) : [];
     return {
       status: 200,
       seo: {
@@ -340,26 +485,32 @@ export async function resolveRouteSeoForHtml(
         }),
       },
       noscriptHtml: `<noscript id="sb-noscript-seo"><main><h1>${escapeHtmlAttr(pageMeta.breadcrumb)}</h1><p>${escapeHtmlAttr(pageMeta.description)}</p></main></noscript>`,
-      cacheControl: 'public, max-age=300, s-maxage=600',
+      cacheControl: 'public, max-age=60, s-maxage=300',
+      ssrPayload: store ? { pathname: cleanPath, placements } : null,
     };
   }
 
   // 5. Home Page (/) and fallback
   if (cleanPath === '/') {
     let serverLinksHtml = '';
+    let homeData: Record<string, unknown> | null = null;
+    let placements: AdPlacementRecord[] = [];
+
     if (store) {
-      try {
-        const sitemapServers = await store.listPublicSitemapServers();
-        serverLinksHtml = sitemapServers
-          .slice(0, 30)
-          .map(
-            (s) =>
-              `<li><a href="/sunucular/${encodeURIComponent(s.slug)}">${escapeHtmlAttr(s.slug)}</a></li>`
-          )
-          .join('');
-      } catch {
-        serverLinksHtml = '';
-      }
+      const [sitemapServers, homeRes, placementsRes] = await Promise.all([
+        store.listPublicSitemapServers().catch(() => []),
+        store.getHomeData().catch(() => null),
+        store.listPublicPlacements('all').catch(() => []),
+      ]);
+      serverLinksHtml = sitemapServers
+        .slice(0, 30)
+        .map(
+          (s) =>
+            `<li><a href="/sunucular/${encodeURIComponent(s.slug)}">${escapeHtmlAttr(s.slug)}</a></li>`
+        )
+        .join('');
+      homeData = homeRes;
+      placements = placementsRes;
     }
 
     const title = 'Server Bul – Metin2 Private Server Listesi ve Açılış Takvimi';
@@ -374,6 +525,8 @@ export async function resolveRouteSeoForHtml(
       '<a href="/reklam">Reklam Ver</a>',
     ].join(' · ');
 
+    const preloadImage = pickHomeLcpImage(placements, homeData);
+
     return {
       status: 200,
       seo: {
@@ -387,6 +540,15 @@ export async function resolveRouteSeoForHtml(
       },
       noscriptHtml: `<noscript id="sb-noscript-seo"><main><h1>Güncel Metin2 Private Server Listesi ve Açılış Takvimi</h1><p>${escapeHtmlAttr(description)}</p><nav>${homeNavLinks}</nav>${serverLinksHtml ? `<ul>${serverLinksHtml}</ul>` : ''}</main></noscript>`,
       cacheControl: 'public, max-age=60, s-maxage=180',
+      preloadImage,
+      ssrPayload:
+        store && (homeData || placements.length > 0)
+          ? {
+              pathname: '/',
+              placements,
+              ...(homeData ? { home: homeData } : {}),
+            }
+          : null,
     };
   }
 
@@ -408,7 +570,7 @@ export async function resolveRouteSeoForHtml(
 }
 
 export function injectSeoIntoHtml(rawHtml: string, resolved: ResolvedHtmlSeoResult): string {
-  const { seo, noscriptHtml } = resolved;
+  const { seo, noscriptHtml, preloadImage, ssrPayload } = resolved;
 
   const escapedTitle = escapeHtmlAttr(seo.title);
   const escapedDesc = escapeHtmlAttr(seo.description);
@@ -416,21 +578,36 @@ export function injectSeoIntoHtml(rawHtml: string, resolved: ResolvedHtmlSeoResu
   const escapedRobots = escapeHtmlAttr(seo.robots);
   const ogUrl = seo.canonicalUrl ? escapeHtmlAttr(seo.canonicalUrl) : '';
 
-  // Remove static/previous SEO tags from <head> cleanly without touching styles, fonts, favicon, or scripts
+  // Remove static/previous SEO tags, LCP preload links, and previous SSR bootstrap script cleanly
   let html = rawHtml
     .replace(/<title>[\s\S]*?<\/title>/gi, '')
     .replace(/<meta\b[^>]*name=["']description["'][^>]*>/gi, '')
     .replace(/<meta\b[^>]*name=["']robots["'][^>]*>/gi, '')
     .replace(/<link\b[^>]*rel=["']canonical["'][^>]*>/gi, '')
+    .replace(/<link\b[^>]*data-sb-lcp=["']true["'][^>]*>/gi, '')
     .replace(/<meta\b[^>]*property=["']og:[^"']+["'][^>]*>/gi, '')
     .replace(/<meta\b[^>]*name=["']twitter:[^"']+["'][^>]*>/gi, '')
-    .replace(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi, '');
+    .replace(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<script\b[^>]*id=["']sb-ssr-data["'][^>]*>[\s\S]*?<\/script>/gi, '');
 
   const headLines = [
     `<title>${escapedTitle}</title>`,
     `<meta name="description" content="${escapedDesc}" />`,
     `<meta name="robots" content="${escapedRobots}" />`,
   ];
+
+  if (preloadImage?.href) {
+    const srcSetAttr = preloadImage.imageSrcSet
+      ? ` imagesrcset="${escapeHtmlAttr(preloadImage.imageSrcSet)}"`
+      : '';
+    const sizesAttr = preloadImage.imageSizes
+      ? ` imagesizes="${escapeHtmlAttr(preloadImage.imageSizes)}"`
+      : '';
+    const typeAttr = preloadImage.type ? ` type="${escapeHtmlAttr(preloadImage.type)}"` : '';
+    headLines.push(
+      `<link rel="preload" as="image" href="${escapeHtmlAttr(preloadImage.href)}"${srcSetAttr}${sizesAttr}${typeAttr} fetchpriority="high" data-sb-lcp="true" />`
+    );
+  }
 
   if (seo.canonicalUrl) {
     headLines.push(`<link rel="canonical" href="${escapeHtmlAttr(seo.canonicalUrl)}" />`);
@@ -464,6 +641,15 @@ export function injectSeoIntoHtml(rawHtml: string, resolved: ResolvedHtmlSeoResu
   if (noscriptHtml) {
     html = html.replace(/<noscript id="sb-noscript-seo">[\s\S]*?<\/noscript>/i, '');
     html = html.replace(/<div id="root"><\/div>/i, `<div id="root"></div>\n    ${noscriptHtml}`);
+  }
+
+  if (ssrPayload) {
+    const ssrScriptTag = `<script id="sb-ssr-data" type="application/json">${serializeSafeJsonLd(ssrPayload)}</script>`;
+    if (/(<script\b[^>]*type=["']module["'])/i.test(html)) {
+      html = html.replace(/(<script\b[^>]*type=["']module["'])/i, `${ssrScriptTag}\n    $1`);
+    } else {
+      html = html.replace(/<\/body>/i, `    ${ssrScriptTag}\n  </body>`);
+    }
   }
 
   return html;

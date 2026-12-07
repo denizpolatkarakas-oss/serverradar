@@ -166,6 +166,7 @@ export function ServerDetailPage({ slug }: { slug: string }) {
           fetchPriority="high"
           width={1200}
           height={675}
+          sizes="100vw"
           className="w-full h-full object-cover"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#08090D] via-[#08090D]/65 to-[#08090D]/30" />

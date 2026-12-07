@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getSeoCollectionPageByPath } from '../shared/seo.ts';
 import {
   AboveFooterAd,
@@ -13,6 +13,7 @@ import { resolveUnifiedPlacements } from './config/adSlots.ts';
 import { AuthProvider } from './context/AuthContext.tsx';
 import { RouterProvider, useRouter } from './context/RouterContext.tsx';
 import { apiRequest } from './lib/api.ts';
+import { getInitialSsrPlacements, markSsrPlacementsConsumed } from './lib/ssrBootstrap.ts';
 import { HomePage } from './pages/HomePage.tsx';
 import type { AdPlacement } from './types/index.ts';
 
@@ -66,11 +67,20 @@ function RouteFallback() {
 
 function AppRoutes() {
   const { pathname } = useRouter();
-  const [placements, setPlacements] = useState<AdPlacement[]>([]);
+  const normalizedPathname =
+    pathname === '' ? '/' : pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
 
-  const isAdminRoute = pathname === '/admin';
+  const initialSsrPlacements = getInitialSsrPlacements(normalizedPathname);
+  const [placements, setPlacements] = useState<AdPlacement[]>(() => initialSsrPlacements ?? []);
+  const ssrInitialPathRef = useRef<string | null>(
+    initialSsrPlacements ? normalizedPathname : null
+  );
+
+  const isAdminRoute = normalizedPathname === '/admin';
   const isAuthRoute =
-    pathname === '/giris' || pathname === '/kayit' || pathname === '/sifre-sifirla';
+    normalizedPathname === '/giris' ||
+    normalizedPathname === '/kayit' ||
+    normalizedPathname === '/sifre-sifirla';
   const showPublicAds = !isAdminRoute && !isAuthRoute;
 
   const refreshPlacements = useCallback(() => {
@@ -83,8 +93,13 @@ function AppRoutes() {
   }, [showPublicAds]);
 
   useEffect(() => {
+    if (ssrInitialPathRef.current && ssrInitialPathRef.current === normalizedPathname) {
+      ssrInitialPathRef.current = null;
+      markSsrPlacementsConsumed();
+      return;
+    }
     refreshPlacements();
-  }, [refreshPlacements, pathname]);
+  }, [refreshPlacements, normalizedPathname]);
 
   useEffect(() => {
     if (!showPublicAds) return;
@@ -104,8 +119,6 @@ function AppRoutes() {
     [placements]
   );
 
-  const normalizedPathname =
-    pathname === '' ? '/' : pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
   const seoCollectionPage = getSeoCollectionPageByPath(normalizedPathname);
 
   const renderPage = () => {

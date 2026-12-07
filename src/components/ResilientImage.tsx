@@ -1,31 +1,7 @@
 import { Shield } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { resolveLocalImageWebpVariants } from '../../shared/imageVariants.ts';
 import { getAuthToken, isGifUrl } from '../lib/api.ts';
-
-const LOCAL_WEBP_VARIANT_MAP: Record<string, string> = {
-  '/src/assets/images/ad_banner_chronicle_1796015546126.jpg':
-    '/src/assets/images/ad_banner_chronicle_1796015546126.webp',
-  '/src/assets/images/hero_citadel_banner_1796015545194.jpg':
-    '/src/assets/images/hero_citadel_banner_1796015545194.webp',
-  '/src/assets/images/server_cover_dragon_1796015545008.jpg':
-    '/src/assets/images/server_cover_dragon_1796015545008.webp',
-  '/src/assets/images/server_cover_ice_fortress_1796015545663.jpg':
-    '/src/assets/images/server_cover_ice_fortress_1796015545663.webp',
-  '/src/assets/images/server_cover_samurai_1796015545615.jpg':
-    '/src/assets/images/server_cover_samurai_1796015545615.webp',
-  '/src/assets/images/server_cover_shadow_valley_1796015546163.jpg':
-    '/src/assets/images/server_cover_shadow_valley_1796015546163.webp',
-};
-
-function resolveLocalWebpVariant(src: string): string | null {
-  if (!src) return null;
-  if (LOCAL_WEBP_VARIANT_MAP[src]) return LOCAL_WEBP_VARIANT_MAP[src];
-  if (src.startsWith('https://serverbul.com/src/assets/images/')) {
-    const path = src.slice('https://serverbul.com'.length);
-    return LOCAL_WEBP_VARIANT_MAP[path] ?? null;
-  }
-  return null;
-}
 
 interface ResilientImageProps {
   src: string;
@@ -37,6 +13,7 @@ interface ResilientImageProps {
   fetchPriority?: 'high' | 'low' | 'auto';
   width?: number;
   height?: number;
+  sizes?: string;
 }
 
 export function ResilientImage({
@@ -49,6 +26,7 @@ export function ResilientImage({
   fetchPriority,
   width,
   height,
+  sizes,
 }: ResilientImageProps) {
   const [failed, setFailed] = useState(false);
   const [resolvedSrc, setResolvedSrc] = useState<string>(src);
@@ -120,7 +98,8 @@ export function ResilientImage({
     );
   }
 
-  const webpVariant = !useBearerAuth && !isGifSource ? resolveLocalWebpVariant(resolvedSrc) : null;
+  const webpVariants =
+    !useBearerAuth && !isGifSource ? resolveLocalImageWebpVariants(resolvedSrc) : null;
   const imgElement = (
     <img
       src={resolvedSrc}
@@ -136,10 +115,14 @@ export function ResilientImage({
     />
   );
 
-  if (webpVariant) {
+  if (webpVariants) {
     return (
       <picture className="contents">
-        <source srcSet={webpVariant} type="image/webp" />
+        <source
+          srcSet={`${webpVariants.webp720} 720w, ${webpVariants.webp1376} 1376w`}
+          sizes={sizes || '(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 640px'}
+          type="image/webp"
+        />
         {imgElement}
       </picture>
     );

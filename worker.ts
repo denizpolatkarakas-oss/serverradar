@@ -181,7 +181,27 @@ export default {
           );
         }
       }
-      return await env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.ok && (request.method === 'GET' || request.method === 'HEAD')) {
+        let staticCacheControl: string | null = null;
+        if (normalizedPath.startsWith('/assets/')) {
+          staticCacheControl = 'public, max-age=31536000, immutable';
+        } else if (normalizedPath.startsWith('/src/assets/images/')) {
+          staticCacheControl = 'public, max-age=2592000';
+        } else if (normalizedPath === '/favicon.svg') {
+          staticCacheControl = 'public, max-age=604800';
+        }
+        if (staticCacheControl) {
+          const headers = new Headers(assetRes.headers);
+          headers.set('cache-control', staticCacheControl);
+          return new Response(assetRes.body, {
+            status: assetRes.status,
+            statusText: assetRes.statusText,
+            headers,
+          });
+        }
+      }
+      return assetRes;
     }
 
     return new Response('Statik varlık bağlamı (ASSETS) yapılandırılmamış.', { status: 500 });
