@@ -15,6 +15,7 @@ import {
   stepDiscoveryScan,
 } from './engine.ts';
 import { computeMissingFields } from './extractor.ts';
+import { sanitizeDiscoveryLogError } from './publish-helpers.ts';
 import { canonicalDomainFromUrl, sanitizePlainText, validateExternalCrawlUrl } from './security.ts';
 import type {
   DiscoveryApprovalStatus,
@@ -195,63 +196,134 @@ export function registerDiscoveryRoutes(
         sanitizePlainText(String(body.reason || ''), 300) ||
         'Yönetici tarafından toplu işlemle reddedildi.';
 
+      if (action === 'publish') {
+        try {
+          const bulkResult = await res.bulkPublishCandidates(ids, adminId);
+          const succeeded = bulkResult.published.length;
+          const skippedCount = bulkResult.skipped.length;
+          const failedCount = bulkResult.failed.length;
+          const parts = [`${succeeded} aday yayınlandı`];
+          if (skippedCount > 0) parts.push(`${skippedCount} aday atlandı`);
+          if (failedCount > 0) parts.push(`${failedCount} aday başarısız`);
+
+          if (failedCount > 0) {
+            console.error('[DiscoveryBulkAction] Kısmi toplu yayın hatası:', {
+              requested: ids.length,
+              succeeded,
+              skippedCount,
+              failed: bulkResult.failed,
+            });
+          }
+
+          return c.json({
+            ok: true,
+            action,
+            succeeded,
+            published: bulkResult.published,
+            skipped: bulkResult.skipped,
+            failed: bulkResult.failed,
+            message: `${parts.join(', ')}.`,
+          });
+        } catch (err) {
+          const safeErr = sanitizeDiscoveryLogError(err);
+          console.error('[DiscoveryBulkAction] Toplu yayın ön yükleme hatası:', {
+            idsCount: ids.length,
+            error: safeErr,
+          });
+          return c.json(
+            {
+              error: `Toplu yayınlama sırasında veritabanı hatası: ${safeErr}`,
+            },
+            500
+          );
+        }
+      }
+
       let succeeded = 0;
-      const skipped: Array<{ id: number; reason: string }> = [];
+      const skipped: Array<{ id: number; serverName?: string; reason: string }> = [];
+      const failed: Array<{ id: number; serverName?: string; reason: string }> = [];
+
+      let candMap = new Map<number, Awaited<ReturnType<DiscoveryStore['getCandidateWithSources']>>>();
+      try {
+        const preloaded = await res.getCandidatesByIds(ids);
+        candMap = new Map(preloaded.map((item) => [item.id, item]));
+      } catch (err) {
+        const safeErr = sanitizeDiscoveryLogError(err);
+        console.error('[DiscoveryBulkAction] Adaylar yüklenemedi:', {
+          action,
+          idsCount: ids.length,
+          error: safeErr,
+        });
+        return c.json(
+          { error: `Seçili adaylar yüklenirken veritabanı hatası oluştu: ${safeErr}` },
+          500
+        );
+      }
 
       for (const id of ids) {
-        const cand = await res.getCandidateWithSources(id);
+        const cand = candMap.get(id);
         if (!cand) {
           skipped.push({ id, reason: 'Aday bulunamadı.' });
           continue;
         }
-        if (action === 'mark_pending') {
-          if (cand.status === 'published') {
-            skipped.push({ id, reason: 'Yayındaki aday beklemeye alınamaz.' });
-            continue;
-          }
-          await res.updateCandidate(id, { status: 'pending_approval' });
-          succeeded += 1;
-        } else if (action === 'reject') {
-          if (cand.status === 'published') {
-            skipped.push({ id, reason: 'Yayındaki aday reddedilemez.' });
-            continue;
-          }
-          await res.updateCandidate(id, {
-            status: 'rejected',
-            rejection_reason: reason,
-            rejected_count: cand.rejected_count + 1,
-            last_rejected_at: nowIso,
-            reviewed_by: adminId,
-            reviewed_at: nowIso,
-          });
-          succeeded += 1;
-        } else if (action === 'publish') {
-          if (cand.status === 'published' && cand.published_server_id) {
-            skipped.push({ id, reason: 'Zaten yayında.' });
-            continue;
-          }
-          if (!cand.is_real_server) {
-            skipped.push({ id, reason: 'Gerçek sunucu olarak doğrulanmadığı için toplu yayına alınmadı.' });
-            continue;
-          }
-          try {
-            await res.publishCandidateToServers(id, adminId);
+        try {
+          if (action === 'mark_pending') {
+            if (cand.status === 'published') {
+              skipped.push({
+                id,
+                serverName: cand.server_name,
+                reason: 'Yayındaki aday beklemeye alınamaz.',
+              });
+              continue;
+            }
+            await res.updateCandidate(id, { status: 'pending_approval' });
             succeeded += 1;
-          } catch (err) {
-            skipped.push({
-              id,
-              reason: err instanceof Error ? err.message : 'Yayınlanamadı.',
+          } else if (action === 'reject') {
+            if (cand.status === 'published') {
+              skipped.push({
+                id,
+                serverName: cand.server_name,
+                reason: 'Yayındaki aday reddedilemez.',
+              });
+              continue;
+            }
+            await res.updateCandidate(id, {
+              status: 'rejected',
+              rejection_reason: reason,
+              rejected_count: cand.rejected_count + 1,
+              last_rejected_at: nowIso,
+              reviewed_by: adminId,
+              reviewed_at: nowIso,
             });
+            succeeded += 1;
           }
+        } catch (err) {
+          const safeErr = sanitizeDiscoveryLogError(err);
+          console.error('[DiscoveryBulkAction] Aday güncelleme hatası:', {
+            action,
+            candidateId: id,
+            serverName: cand.server_name,
+            error: safeErr,
+          });
+          failed.push({
+            id,
+            serverName: cand.server_name,
+            reason: safeErr,
+          });
         }
       }
+
+      const parts = [`${succeeded} aday işlendi`];
+      if (skipped.length > 0) parts.push(`${skipped.length} aday atlandı`);
+      if (failed.length > 0) parts.push(`${failed.length} aday başarısız`);
 
       return c.json({
         ok: true,
         action,
         succeeded,
         skipped,
-        message: `${succeeded} aday işlendi${skipped.length ? `, ${skipped.length} aday atlandı` : ''}.`,
+        failed,
+        message: `${parts.join(', ')}.`,
       });
     }
   );
@@ -537,7 +609,9 @@ export function registerDiscoveryRoutes(
       if (published.alreadyPublished) {
         return c.json(
           {
-            error: 'Bu keşif adayı zaten yayında bulunuyor.',
+            error: published.duplicateOfName
+              ? `Bu sunucu zaten yayındaki "${published.duplicateOfName}" kaydıyla eşleşiyor (çift yayın engellendi).`
+              : 'Bu keşif adayı zaten yayında bulunuyor.',
             publishedServerId: published.serverId,
             slug: published.slug,
           },
@@ -550,6 +624,8 @@ export function registerDiscoveryRoutes(
         slug: published.slug,
       });
     } catch (err) {
+      const safeErr = sanitizeDiscoveryLogError(err);
+      console.error('[DiscoverySinglePublish] Hata:', { candidateId: id, error: safeErr });
       return c.json({ error: err instanceof Error ? err.message : 'Sunucu yayına alınamadı.' }, 400);
     }
   });

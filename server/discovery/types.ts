@@ -283,6 +283,7 @@ export interface DiscoveryStore {
     q?: string;
     limit?: number;
   }): Promise<DiscoveryCandidate[]>;
+  getCandidatesByIds(ids: number[]): Promise<DiscoveryCandidate[]>;
   getCandidateWithSources(id: number): Promise<DiscoveryCandidate | null>;
   findCandidateMatchPool(): Promise<{
     candidates: DiscoveryCandidate[];
@@ -327,7 +328,15 @@ export interface DiscoveryStore {
       status: 'online' | 'upcoming' | 'closed';
       is_featured: boolean;
     }>
-  ): Promise<{ serverId: number; slug: string; alreadyPublished?: boolean }>;
+  ): Promise<{ serverId: number; slug: string; alreadyPublished?: boolean; duplicateOfName?: string }>;
+  bulkPublishCandidates(
+    candidateIds: number[],
+    adminId: EntityId
+  ): Promise<{
+    published: Array<{ id: number; serverName: string; serverId: number; slug: string }>;
+    skipped: Array<{ id: number; serverName?: string; reason: string; serverId?: number; slug?: string }>;
+    failed: Array<{ id: number; serverName?: string; reason: string }>;
+  }>;
 
   getActiveRunningScan(staleAfterMs?: number): Promise<DiscoveryScan | null>;
   createScan(input: {

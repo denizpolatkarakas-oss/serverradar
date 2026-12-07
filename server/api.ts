@@ -2943,7 +2943,12 @@ export function createApiApp(
   });
 
   app.onError((err, c) => {
-    console.error('API Hatası:', sanitizeErrorMessage(err));
+    console.error('API Hatası:', {
+      method: c.req.method,
+      path: c.req.path,
+      error: sanitizeErrorMessage(err),
+      stack: err instanceof Error ? err.stack?.split('\n').slice(0, 4).join(' | ') : undefined,
+    });
     return c.json({ error: 'Sunucu işlemi sırasında bir veritabanı hatası oluştu.' }, 500);
   });
 

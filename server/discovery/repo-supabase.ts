@@ -1,6 +1,5 @@
 import { parseIstanbulInputToUtcIso } from '../../shared/timezone.ts';
 import { isAutoMetricsEnabled } from '../auto-metrics.ts';
-import { slugifyTr } from '../auth.ts';
 import type { EntityId } from '../store-types.ts';
 import { getSupabaseServerClient, type SupabaseRuntimeEnv } from '../supabase.ts';
 import {
@@ -12,6 +11,15 @@ import {
 } from './classifier.ts';
 import { detectAndMergeConflicts, extractDiscordCodeFromUrl } from './dedupe.ts';
 import { computeMissingFields } from './extractor.ts';
+import {
+  allocateUniquePublishSlug,
+  findDuplicatePublishedServer,
+  isUuidString,
+  prepareCandidatePublishData,
+  sanitizeDiscoveryLogError,
+  type ExistingServerSummary,
+  type PublishCategoryRow,
+} from './publish-helpers.ts';
 import { canonicalDomainFromUrl } from './security.ts';
 import type {
   DiscoveryCandidate,
@@ -62,13 +70,26 @@ function parseJson<T>(val: unknown, fallback: T): T {
   return val as T;
 }
 
-function formatPgError(err: { message: string; code?: string } | null, op: string): string {
-  if (!err) return `Supabase bilinmeyen hata (${op})`;
-  const safe = err.message.replace(/https?:\/\/[^\s'"]+/gi, '[URL]');
-  return `Supabase (${op}${err.code ? ` code=${err.code}` : ''}): ${safe}`;
+interface PgErrorLike {
+  message: string;
+  code?: string;
+  details?: string | null;
+  hint?: string | null;
 }
 
-function assertOk<T>(res: { data: T; error: { message: string; code?: string } | null }, op: string): T {
+function formatPgError(err: PgErrorLike | null, op: string): string {
+  if (!err) return `Supabase bilinmeyen hata (${op})`;
+  const parts = [sanitizeDiscoveryLogError(err.message)];
+  if (err.details) {
+    parts.push(`details=${sanitizeDiscoveryLogError(err.details)}`);
+  }
+  if (err.hint) {
+    parts.push(`hint=${sanitizeDiscoveryLogError(err.hint)}`);
+  }
+  return `Supabase (${op}${err.code ? ` code=${err.code}` : ''}): ${parts.join(' | ')}`;
+}
+
+function assertOk<T>(res: { data: T; error: PgErrorLike | null }, op: string): T {
   if (res.error) throw new Error(formatPgError(res.error, op));
   return res.data;
 }
@@ -568,6 +589,16 @@ export function createSupabaseDiscoveryStore(
       });
     },
 
+    async getCandidatesByIds(ids) {
+      if (!ids.length) return [];
+      const sb = client();
+      const rows = (assertOk(
+        await sb.from('discovery_candidates').select('*').in('id', ids),
+        'getCandidatesByIds'
+      ) || []) as Array<Record<string, unknown>>;
+      return rows.map((r) => mapCandidate(r));
+    },
+
     async getCandidateWithSources(id) {
       const sb = client();
       const row = assertOk(
@@ -898,76 +929,68 @@ export function createSupabaseDiscoveryStore(
         }
       }
 
-      const name = (overrides?.server_name ?? cand.server_name).trim();
-      const serverType = (overrides?.server_type ?? cand.server_type ?? 'Emek').trim();
-      const levelRange = (overrides?.max_level ?? cand.max_level ?? '1-105').trim();
-      const rawOpenDate = overrides?.opening_date ?? cand.opening_date;
-      const openingDateIso =
-        parseIstanbulInputToUtcIso(rawOpenDate, cand.opening_time) || new Date().toISOString();
-      const description =
-        (overrides?.description ?? cand.description)?.trim() ||
-        `${name} Metin2 sunucusu otonom keşif sistemi üzerinden doğrulanarak eklenmiştir.`;
-      const shortDesc = description.slice(0, 180);
-      const websiteUrl = (overrides?.website_url ?? cand.website_url ?? cand.promotion_url ?? '').trim();
-      const discordUrl = (overrides?.discord_url ?? cand.discord_url ?? 'https://discord.com').trim();
-      const coverImage =
-        (overrides?.logo_url ?? cand.logo_url)?.trim() ||
-        '/src/assets/images/server_cover_dragon_1796015545008.jpg';
+      const [catsRes, srvsPrimary] = await Promise.all([
+        sb.from('categories').select('id, name'),
+        sb.from('servers').select('id, name, slug, website_url, listing_status').limit(5000),
+      ]);
+      const srvsRes =
+        srvsPrimary.error && (srvsPrimary.error.code === '42703' || srvsPrimary.error.code === 'PGRST204')
+          ? await sb.from('servers').select('id, name, slug, website_url').limit(5000)
+          : srvsPrimary;
 
-      if (!websiteUrl) {
-        throw new Error('Yayınlamak için geçerli bir web sitesi veya tanıtım bağlantısı gereklidir.');
+      const catRows = (assertOk(catsRes, 'publish:cats') || []) as PublishCategoryRow[];
+      const existingServers = (assertOk(srvsRes, 'publish:servers') || []).map((r) => {
+        const row = r as Record<string, unknown>;
+        return {
+          id: Number(row.id),
+          name: String(row.name || ''),
+          slug: String(row.slug || ''),
+          website_url: String(row.website_url || ''),
+          listing_status: row.listing_status != null ? String(row.listing_status) : 'active',
+        } satisfies ExistingServerSummary;
+      });
+
+      const prepared = prepareCandidatePublishData(cand, overrides, catRows);
+      const duplicate = findDuplicatePublishedServer(
+        prepared.name,
+        prepared.websiteUrl,
+        existingServers
+      );
+      if (duplicate) {
+        return {
+          serverId: duplicate.id,
+          slug: duplicate.slug,
+          alreadyPublished: true,
+          duplicateOfName: duplicate.name,
+        };
       }
 
-      // Compute status from opening date if not forced
-      let status: 'online' | 'upcoming' | 'closed' = overrides?.status ?? 'upcoming';
-      if (!overrides?.status && rawOpenDate) {
-        status = new Date(openingDateIso).getTime() > Date.now() ? 'upcoming' : 'online';
-      }
-
-      // Unique slug in servers
-      const baseSlug = slugifyTr(name);
-      let uniqueSlug = baseSlug;
-      for (let i = 2; i < 50; i += 1) {
-        const check = assertOk(
-          await sb.from('servers').select('id').eq('slug', uniqueSlug).maybeSingle(),
-          'publish:slugCheck'
-        );
-        if (!check) break;
-        uniqueSlug = `${baseSlug}-${i}`;
-      }
-
-      // Match category_id
-      const catRows = (assertOk(
-        await sb.from('categories').select('id, name'),
-        'publish:cats'
-      ) || []) as Array<{ id: number; name: string }>;
-      const matchedCat =
-        catRows.find((c) => c.name.toLowerCase() === serverType.toLowerCase()) ||
-        catRows.find((c) => serverType.toLowerCase().includes(c.name.toLowerCase())) ||
-        null;
-
+      const usedSlugs = new Set(existingServers.map((s) => s.slug.toLowerCase()));
+      const uniqueSlug = allocateUniquePublishSlug(prepared.name, usedSlugs, cand.id);
       const initialStage = resolveAutoEnabled() ? 0 : -1;
       const listingStartsAt = new Date().toISOString();
       const listingEndsAt = new Date(Date.now() + 14 * 86400000).toISOString();
-      const insertPayload: Record<string, unknown> = {
-        owner_id: String(adminId),
-        category_id: matchedCat ? Number(matchedCat.id) : null,
-        name,
-        slug: uniqueSlug,
-        short_description: shortDesc,
-        description,
-        server_type: serverType,
-        level_range: levelRange,
+      const ownerUuid = isUuidString(adminId) ? String(adminId).trim() : null;
+
+      const buildPayload = (slugValue: string): Record<string, unknown> => ({
+        owner_id: ownerUuid,
+        category_id: prepared.categoryId,
+        name: prepared.name,
+        slug: slugValue,
+        short_description: prepared.shortDesc,
+        description: prepared.description,
+        server_type: prepared.serverType,
+        level_range: prepared.levelRange,
         rates: { exp: '%100', drop: '%100', yang: '%100' },
-        opening_date: openingDateIso,
-        status,
-        is_featured: Boolean(overrides?.is_featured),
+        opening_date: prepared.openingDateIso,
+        status: prepared.status,
+        is_featured: prepared.isFeatured,
         is_sponsored: false,
-        cover_image: coverImage,
+        cover_image: prepared.coverImage,
         logo_variant: 'dragon',
-        screenshots: [coverImage],
-        website_url: websiteUrl,
-        discord_url: discordUrl,
+        screenshots: [prepared.coverImage],
+        website_url: prepared.websiteUrl,
+        discord_url: prepared.discordUrl,
         social_links: {},
         auto_boost_stage: initialStage,
         auto_votes: 0,
@@ -978,54 +1001,334 @@ export function createSupabaseDiscoveryStore(
         listing_ends_at: listingEndsAt,
         expired_at: null,
         is_demo: false,
-      };
-      let insRes = await sb.from('servers').insert(insertPayload).select('id, slug').single();
-      if (insRes.error && (insRes.error.code === '42703' || insRes.error.code === 'PGRST204')) {
-        const {
-          listing_status: _ls,
-          published_at: _pa,
-          listing_starts_at: _lsa,
-          listing_ends_at: _lea,
-          expired_at: _ea,
-          ...withoutListingPayload
-        } = insertPayload;
-        insRes = await sb.from('servers').insert(withoutListingPayload).select('id, slug').single();
+      });
+
+      const insertWithFallback = async (slugValue: string) => {
+        const payload = buildPayload(slugValue);
+        let insRes = await sb.from('servers').insert(payload).select('id, slug').single();
         if (insRes.error && (insRes.error.code === '42703' || insRes.error.code === 'PGRST204')) {
           const {
-            auto_boost_stage: _abs,
-            auto_votes: _av,
-            auto_views: _avw,
-            ...fallbackPayload
-          } = withoutListingPayload;
-          insRes = await sb.from('servers').insert(fallbackPayload).select('id, slug').single();
+            listing_status: _ls,
+            published_at: _pa,
+            listing_starts_at: _lsa,
+            listing_ends_at: _lea,
+            expired_at: _ea,
+            ...withoutListingPayload
+          } = payload;
+          insRes = await sb.from('servers').insert(withoutListingPayload).select('id, slug').single();
+          if (insRes.error && (insRes.error.code === '42703' || insRes.error.code === 'PGRST204')) {
+            const {
+              auto_boost_stage: _abs,
+              auto_votes: _av,
+              auto_views: _avw,
+              ...fallbackPayload
+            } = withoutListingPayload;
+            insRes = await sb.from('servers').insert(fallbackPayload).select('id, slug').single();
+          }
         }
+        return insRes;
+      };
+
+      let insRes = await insertWithFallback(uniqueSlug);
+      if (insRes.error && insRes.error.code === '23505') {
+        const retrySlug = `${uniqueSlug.slice(0, 56)}-${cand.id}-${Date.now().toString(36)}`;
+        insRes = await insertWithFallback(retrySlug);
       }
       const inserted = assertOk(insRes, 'publish:insertServer') as { id: number; slug: string };
 
       const nowIso = listingStartsAt;
-      assertOk(
-        await sb
-          .from('discovery_candidates')
-          .update({
-            server_name: name,
-            server_type: serverType,
-            max_level: levelRange,
-            opening_date: rawOpenDate || null,
-            description,
-            website_url: websiteUrl,
-            discord_url: overrides?.discord_url ?? cand.discord_url,
-            logo_url: overrides?.logo_url ?? cand.logo_url,
-            status: 'published',
-            published_server_id: Number(inserted.id),
-            reviewed_by: String(adminId),
-            reviewed_at: nowIso,
-            updated_at: nowIso,
-          })
-          .eq('id', candidateId),
-        'publish:updateCand'
-      );
+      try {
+        assertOk(
+          await sb
+            .from('discovery_candidates')
+            .update({
+              server_name: prepared.name,
+              server_type: prepared.serverType,
+              max_level: prepared.levelRange,
+              opening_date: prepared.rawOpenDate,
+              description: prepared.description,
+              website_url: prepared.websiteUrl,
+              discord_url: prepared.candidateDiscordUrl,
+              logo_url: prepared.candidateLogoUrl,
+              status: 'published',
+              published_server_id: Number(inserted.id),
+              reviewed_by: ownerUuid,
+              reviewed_at: nowIso,
+              updated_at: nowIso,
+            })
+            .eq('id', candidateId),
+          'publish:updateCand'
+        );
+      } catch (updateErr) {
+        const rollbackRes = await sb.from('servers').delete().eq('id', Number(inserted.id));
+        if (rollbackRes.error) {
+          console.error('[DiscoveryPublish] Rollback delete failed:', {
+            candidateId,
+            serverId: inserted.id,
+            error: formatPgError(rollbackRes.error, 'publish:rollbackServer'),
+          });
+        }
+        throw updateErr;
+      }
 
       return { serverId: Number(inserted.id), slug: String(inserted.slug) };
+    },
+
+    async bulkPublishCandidates(candidateIds, adminId) {
+      const sb = client();
+      const published: Array<{ id: number; serverName: string; serverId: number; slug: string }> = [];
+      const skipped: Array<{ id: number; serverName?: string; reason: string; serverId?: number; slug?: string }> = [];
+      const failed: Array<{ id: number; serverName?: string; reason: string }> = [];
+
+      if (candidateIds.length === 0) {
+        return { published, skipped, failed };
+      }
+
+      // Single 3-query preflight keeps Cloudflare Worker subrequest usage minimal (2 per published item)
+      const [candRes, catsRes, srvsPrimary] = await Promise.all([
+        sb.from('discovery_candidates').select('*').in('id', candidateIds),
+        sb.from('categories').select('id, name'),
+        sb.from('servers').select('id, name, slug, website_url, listing_status').limit(5000),
+      ]);
+      const srvsRes =
+        srvsPrimary.error && (srvsPrimary.error.code === '42703' || srvsPrimary.error.code === 'PGRST204')
+          ? await sb.from('servers').select('id, name, slug, website_url').limit(5000)
+          : srvsPrimary;
+
+      const candRows = (assertOk(candRes, 'bulkPublish:getCands') || []) as Array<Record<string, unknown>>;
+      const catRows = (assertOk(catsRes, 'bulkPublish:cats') || []) as PublishCategoryRow[];
+      const existingServers: ExistingServerSummary[] = (
+        assertOk(srvsRes, 'bulkPublish:servers') || []
+      ).map((r) => {
+        const row = r as Record<string, unknown>;
+        return {
+          id: Number(row.id),
+          name: String(row.name || ''),
+          slug: String(row.slug || ''),
+          website_url: String(row.website_url || ''),
+          listing_status: row.listing_status != null ? String(row.listing_status) : 'active',
+        };
+      });
+
+      const candMap = new Map<number, DiscoveryCandidate>();
+      for (const row of candRows) {
+        const mapped = mapCandidate(row);
+        candMap.set(mapped.id, mapped);
+      }
+      const serverById = new Map<number, ExistingServerSummary>();
+      const usedSlugs = new Set<string>();
+      for (const srv of existingServers) {
+        serverById.set(srv.id, srv);
+        if (srv.slug) usedSlugs.add(srv.slug.toLowerCase());
+      }
+
+      const ownerUuid = isUuidString(adminId) ? String(adminId).trim() : null;
+      const initialStage = resolveAutoEnabled() ? 0 : -1;
+
+      for (const id of candidateIds) {
+        const cand = candMap.get(id);
+        if (!cand) {
+          skipped.push({ id, reason: 'Aday bulunamadı.' });
+          continue;
+        }
+
+        if (cand.published_server_id) {
+          const existingSrv = serverById.get(cand.published_server_id);
+          if (existingSrv) {
+            skipped.push({
+              id,
+              serverName: cand.server_name,
+              serverId: existingSrv.id,
+              slug: existingSrv.slug,
+              reason: 'Zaten yayında.',
+            });
+            continue;
+          }
+        }
+        if (cand.status === 'published' && cand.published_server_id) {
+          skipped.push({
+            id,
+            serverName: cand.server_name,
+            reason: 'Zaten yayında.',
+          });
+          continue;
+        }
+
+        if (!cand.is_real_server) {
+          skipped.push({
+            id,
+            serverName: cand.server_name,
+            reason: 'Gerçek sunucu olarak doğrulanmadığı için toplu yayına alınmadı.',
+          });
+          continue;
+        }
+
+        let prepared;
+        try {
+          prepared = prepareCandidatePublishData(cand, undefined, catRows);
+        } catch (prepErr) {
+          const reason = sanitizeDiscoveryLogError(prepErr);
+          console.warn('[DiscoveryBulkPublish] Aday doğrulama hatası:', {
+            candidateId: id,
+            serverName: cand.server_name,
+            reason,
+          });
+          failed.push({ id, serverName: cand.server_name, reason });
+          continue;
+        }
+
+        const duplicate = findDuplicatePublishedServer(
+          prepared.name,
+          prepared.websiteUrl,
+          existingServers
+        );
+        if (duplicate) {
+          skipped.push({
+            id,
+            serverName: cand.server_name,
+            serverId: duplicate.id,
+            slug: duplicate.slug,
+            reason: `Mükerrer sunucu: "${duplicate.name}" zaten yayında.`,
+          });
+          continue;
+        }
+
+        const uniqueSlug = allocateUniquePublishSlug(prepared.name, usedSlugs, cand.id);
+        const listingStartsAt = new Date().toISOString();
+        const listingEndsAt = new Date(Date.now() + 14 * 86400000).toISOString();
+
+        const buildPayload = (slugValue: string): Record<string, unknown> => ({
+          owner_id: ownerUuid,
+          category_id: prepared.categoryId,
+          name: prepared.name,
+          slug: slugValue,
+          short_description: prepared.shortDesc,
+          description: prepared.description,
+          server_type: prepared.serverType,
+          level_range: prepared.levelRange,
+          rates: { exp: '%100', drop: '%100', yang: '%100' },
+          opening_date: prepared.openingDateIso,
+          status: prepared.status,
+          is_featured: false,
+          is_sponsored: false,
+          cover_image: prepared.coverImage,
+          logo_variant: 'dragon',
+          screenshots: [prepared.coverImage],
+          website_url: prepared.websiteUrl,
+          discord_url: prepared.discordUrl,
+          social_links: {},
+          auto_boost_stage: initialStage,
+          auto_votes: 0,
+          auto_views: 0,
+          listing_status: 'active',
+          published_at: listingStartsAt,
+          listing_starts_at: listingStartsAt,
+          listing_ends_at: listingEndsAt,
+          expired_at: null,
+          is_demo: false,
+        });
+
+        const insertWithFallback = async (slugValue: string) => {
+          const payload = buildPayload(slugValue);
+          let insRes = await sb.from('servers').insert(payload).select('id, slug').single();
+          if (insRes.error && (insRes.error.code === '42703' || insRes.error.code === 'PGRST204')) {
+            const {
+              listing_status: _ls,
+              published_at: _pa,
+              listing_starts_at: _lsa,
+              listing_ends_at: _lea,
+              expired_at: _ea,
+              ...withoutListingPayload
+            } = payload;
+            insRes = await sb.from('servers').insert(withoutListingPayload).select('id, slug').single();
+            if (insRes.error && (insRes.error.code === '42703' || insRes.error.code === 'PGRST204')) {
+              const {
+                auto_boost_stage: _abs,
+                auto_votes: _av,
+                auto_views: _avw,
+                ...fallbackPayload
+              } = withoutListingPayload;
+              insRes = await sb.from('servers').insert(fallbackPayload).select('id, slug').single();
+            }
+          }
+          return insRes;
+        };
+
+        try {
+          let insRes = await insertWithFallback(uniqueSlug);
+          if (insRes.error && insRes.error.code === '23505') {
+            const retrySlug = `${uniqueSlug.slice(0, 56)}-${cand.id}-${Date.now().toString(36)}`;
+            insRes = await insertWithFallback(retrySlug);
+          }
+          const inserted = assertOk(insRes, 'bulkPublish:insertServer') as { id: number; slug: string };
+
+          try {
+            assertOk(
+              await sb
+                .from('discovery_candidates')
+                .update({
+                  server_name: prepared.name,
+                  server_type: prepared.serverType,
+                  max_level: prepared.levelRange,
+                  opening_date: prepared.rawOpenDate,
+                  description: prepared.description,
+                  website_url: prepared.websiteUrl,
+                  discord_url: prepared.candidateDiscordUrl,
+                  logo_url: prepared.candidateLogoUrl,
+                  status: 'published',
+                  published_server_id: Number(inserted.id),
+                  reviewed_by: ownerUuid,
+                  reviewed_at: listingStartsAt,
+                  updated_at: listingStartsAt,
+                })
+                .eq('id', cand.id),
+              'bulkPublish:updateCand'
+            );
+          } catch (candUpdateErr) {
+            const rollbackRes = await sb.from('servers').delete().eq('id', Number(inserted.id));
+            if (rollbackRes.error) {
+              console.error('[DiscoveryBulkPublish] Rollback delete failed:', {
+                candidateId: cand.id,
+                serverId: inserted.id,
+                error: formatPgError(rollbackRes.error, 'bulkPublish:rollbackServer'),
+              });
+            }
+            throw candUpdateErr;
+          }
+
+          const newSrvSummary: ExistingServerSummary = {
+            id: Number(inserted.id),
+            name: prepared.name,
+            slug: String(inserted.slug),
+            website_url: prepared.websiteUrl,
+            listing_status: 'active',
+          };
+          existingServers.push(newSrvSummary);
+          serverById.set(newSrvSummary.id, newSrvSummary);
+          usedSlugs.add(newSrvSummary.slug.toLowerCase());
+
+          published.push({
+            id: cand.id,
+            serverName: prepared.name,
+            serverId: Number(inserted.id),
+            slug: String(inserted.slug),
+          });
+        } catch (dbErr) {
+          const reason = sanitizeDiscoveryLogError(dbErr);
+          console.error('[DiscoveryBulkPublish] Aday yayınlama veritabanı hatası:', {
+            candidateId: cand.id,
+            serverName: prepared.name,
+            error: reason,
+          });
+          failed.push({
+            id: cand.id,
+            serverName: prepared.name,
+            reason,
+          });
+        }
+      }
+
+      return { published, skipped, failed };
     },
 
     async getActiveRunningScan(staleAfterMs = 90 * 1000) {

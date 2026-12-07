@@ -1,6 +1,4 @@
-import { parseIstanbulInputToUtcIso } from '../../shared/timezone.ts';
 import { isAutoMetricsEnabled } from '../auto-metrics.ts';
-import { slugifyTr } from '../auth.ts';
 import { db } from '../db.ts';
 import type { EntityId } from '../store-types.ts';
 import {
@@ -12,6 +10,14 @@ import {
 } from './classifier.ts';
 import { detectAndMergeConflicts, extractDiscordCodeFromUrl } from './dedupe.ts';
 import { computeMissingFields } from './extractor.ts';
+import {
+  allocateUniquePublishSlug,
+  findDuplicatePublishedServer,
+  prepareCandidatePublishData,
+  sanitizeDiscoveryLogError,
+  type ExistingServerSummary,
+  type PublishCategoryRow,
+} from './publish-helpers.ts';
 import { canonicalDomainFromUrl } from './security.ts';
 import type {
   DiscoveryCandidate,
@@ -500,6 +506,20 @@ export function createSqliteDiscoveryStore(options?: {
       });
     },
 
+    async getCandidatesByIds(ids) {
+      if (!ids.length) return [];
+      const placeholders = ids.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT dc.*, s.slug AS published_server_slug
+           FROM discovery_candidates dc
+           LEFT JOIN servers s ON s.id = dc.published_server_id
+           WHERE dc.id IN (${placeholders})`
+        )
+        .all(...ids) as Array<Record<string, unknown>>;
+      return rows.map((r) => mapCandidate(r));
+    },
+
     async getCandidateWithSources(id) {
       const row = db
         .prepare(
@@ -865,99 +885,341 @@ export function createSqliteDiscoveryStore(options?: {
         if (srv) return { serverId: srv.id, slug: srv.slug, alreadyPublished: true };
       }
 
-      const name = (overrides?.server_name ?? cand.server_name).trim();
-      const serverType = (overrides?.server_type ?? cand.server_type ?? 'Emek').trim();
-      const levelRange = (overrides?.max_level ?? cand.max_level ?? '1-105').trim();
-      const rawOpenDate = overrides?.opening_date ?? cand.opening_date;
-      const openingDateIso =
-        parseIstanbulInputToUtcIso(rawOpenDate, cand.opening_time) || new Date().toISOString();
-      const description =
-        (overrides?.description ?? cand.description)?.trim() ||
-        `${name} Metin2 sunucusu otonom keşif sistemi üzerinden doğrulanarak eklenmiştir.`;
-      const shortDesc = description.slice(0, 180);
-      const websiteUrl = (overrides?.website_url ?? cand.website_url ?? cand.promotion_url ?? '').trim();
-      const discordUrl = (overrides?.discord_url ?? cand.discord_url ?? 'https://discord.com').trim();
-      const coverImage =
-        (overrides?.logo_url ?? cand.logo_url)?.trim() ||
-        '/src/assets/images/server_cover_dragon_1796015545008.jpg';
+      const catRows: PublishCategoryRow[] = (
+        db.prepare('SELECT id, name FROM categories').all() as Array<Record<string, unknown>>
+      ).map((r) => ({ id: Number(r.id), name: String(r.name || '') }));
+      const existingServers: ExistingServerSummary[] = (
+        db
+          .prepare("SELECT id, name, slug, website_url, COALESCE(listing_status, 'active') AS listing_status FROM servers")
+          .all() as Array<Record<string, unknown>>
+      ).map((row) => ({
+        id: Number(row.id),
+        name: String(row.name || ''),
+        slug: String(row.slug || ''),
+        website_url: String(row.website_url || ''),
+        listing_status: row.listing_status != null ? String(row.listing_status) : 'active',
+      }));
 
-      if (!websiteUrl) {
-        throw new Error('Yayınlamak için geçerli bir web sitesi veya tanıtım bağlantısı gereklidir.');
+      const prepared = prepareCandidatePublishData(cand, overrides, catRows);
+      const duplicate = findDuplicatePublishedServer(
+        prepared.name,
+        prepared.websiteUrl,
+        existingServers
+      );
+      if (duplicate) {
+        return {
+          serverId: duplicate.id,
+          slug: duplicate.slug,
+          alreadyPublished: true,
+          duplicateOfName: duplicate.name,
+        };
       }
 
-      let status: 'online' | 'upcoming' | 'closed' = overrides?.status ?? 'upcoming';
-      if (!overrides?.status && rawOpenDate) {
-        status = new Date(openingDateIso).getTime() > Date.now() ? 'upcoming' : 'online';
-      }
-
-      const baseSlug = slugifyTr(name);
-      let uniqueSlug = baseSlug;
-      for (let i = 2; i < 50; i += 1) {
-        const ex = db.prepare('SELECT id FROM servers WHERE slug = ?').get(uniqueSlug);
-        if (!ex) break;
-        uniqueSlug = `${baseSlug}-${i}`;
-      }
-
-      const catRows = db.prepare('SELECT id, name FROM categories').all() as Array<{ id: number; name: string }>;
-      const matchedCat =
-        catRows.find((c) => c.name.toLowerCase() === serverType.toLowerCase()) ||
-        catRows.find((c) => serverType.toLowerCase().includes(c.name.toLowerCase())) ||
-        null;
-
+      const usedSlugs = new Set(existingServers.map((s) => s.slug.toLowerCase()));
+      const uniqueSlug = allocateUniquePublishSlug(prepared.name, usedSlugs, cand.id);
       const initialStage = resolveAutoEnabled() ? 0 : -1;
       const listingStartsAt = new Date().toISOString();
       const listingEndsAt = new Date(Date.now() + 14 * 86400000).toISOString();
-      const res = db
-        .prepare(`
-          INSERT INTO servers (
-            owner_id, category_id, name, slug, short_description, description,
-            server_type, level_range, rates, opening_date, status, is_featured, is_sponsored,
-            cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
-            auto_boost_stage, auto_votes, auto_views,
-            listing_status, published_at, listing_starts_at, listing_ends_at, expired_at, is_demo
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'dragon', ?, ?, ?, '{}', ?, 0, 0, 'active', ?, ?, ?, NULL, 0)
-        `)
-        .run(
-          Number(adminId),
-          matchedCat?.id ?? null,
-          name,
-          uniqueSlug,
-          shortDesc,
-          description,
-          serverType,
-          levelRange,
-          JSON.stringify({ exp: '%100', drop: '%100', yang: '%100' }),
-          openingDateIso,
-          status,
-          overrides?.is_featured ? 1 : 0,
-          coverImage,
-          JSON.stringify([coverImage]),
-          websiteUrl,
-          discordUrl,
-          initialStage,
-          listingStartsAt,
-          listingStartsAt,
-          listingEndsAt
-        );
+      const numericAdminId =
+        Number.isInteger(Number(adminId)) && Number(adminId) > 0 ? Number(adminId) : null;
 
-      const serverId = Number(res.lastInsertRowid);
-      const nowIso = listingStartsAt;
-      await this.updateCandidate(candidateId, {
-        server_name: name,
-        server_type: serverType,
-        max_level: levelRange,
-        opening_date: rawOpenDate || null,
-        description,
-        website_url: websiteUrl,
-        discord_url: overrides?.discord_url ?? cand.discord_url,
-        logo_url: overrides?.logo_url ?? cand.logo_url,
-        status: 'published',
-        published_server_id: serverId,
-        reviewed_by: Number(adminId),
-        reviewed_at: nowIso,
-      });
+      db.exec('BEGIN IMMEDIATE');
+      let serverId = 0;
+      try {
+        const res = db
+          .prepare(`
+            INSERT INTO servers (
+              owner_id, category_id, name, slug, short_description, description,
+              server_type, level_range, rates, opening_date, status, is_featured, is_sponsored,
+              cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
+              auto_boost_stage, auto_votes, auto_views,
+              listing_status, published_at, listing_starts_at, listing_ends_at, expired_at, is_demo
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'dragon', ?, ?, ?, '{}', ?, 0, 0, 'active', ?, ?, ?, NULL, 0)
+          `)
+          .run(
+            numericAdminId,
+            prepared.categoryId,
+            prepared.name,
+            uniqueSlug,
+            prepared.shortDesc,
+            prepared.description,
+            prepared.serverType,
+            prepared.levelRange,
+            JSON.stringify({ exp: '%100', drop: '%100', yang: '%100' }),
+            prepared.openingDateIso,
+            prepared.status,
+            prepared.isFeatured ? 1 : 0,
+            prepared.coverImage,
+            JSON.stringify([prepared.coverImage]),
+            prepared.websiteUrl,
+            prepared.discordUrl,
+            initialStage,
+            listingStartsAt,
+            listingStartsAt,
+            listingEndsAt
+          );
+
+        serverId = Number(res.lastInsertRowid);
+        db.prepare(`
+          UPDATE discovery_candidates SET
+            server_name = ?,
+            server_type = ?,
+            max_level = ?,
+            opening_date = ?,
+            description = ?,
+            website_url = ?,
+            discord_url = ?,
+            logo_url = ?,
+            status = 'published',
+            published_server_id = ?,
+            reviewed_by = ?,
+            reviewed_at = ?,
+            updated_at = datetime('now')
+          WHERE id = ?
+        `).run(
+          prepared.name,
+          prepared.serverType,
+          prepared.levelRange,
+          prepared.rawOpenDate,
+          prepared.description,
+          prepared.websiteUrl,
+          prepared.candidateDiscordUrl,
+          prepared.candidateLogoUrl,
+          serverId,
+          numericAdminId,
+          listingStartsAt,
+          candidateId
+        );
+        db.exec('COMMIT');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      }
 
       return { serverId, slug: uniqueSlug };
+    },
+
+    async bulkPublishCandidates(candidateIds, adminId) {
+      const published: Array<{ id: number; serverName: string; serverId: number; slug: string }> = [];
+      const skipped: Array<{ id: number; serverName?: string; reason: string; serverId?: number; slug?: string }> = [];
+      const failed: Array<{ id: number; serverName?: string; reason: string }> = [];
+
+      if (candidateIds.length === 0) {
+        return { published, skipped, failed };
+      }
+
+      const cands = await this.getCandidatesByIds(candidateIds);
+      const candMap = new Map<number, DiscoveryCandidate>(cands.map((c) => [c.id, c]));
+
+      const catRows: PublishCategoryRow[] = (
+        db.prepare('SELECT id, name FROM categories').all() as Array<Record<string, unknown>>
+      ).map((r) => ({ id: Number(r.id), name: String(r.name || '') }));
+      const existingServers: ExistingServerSummary[] = (
+        db
+          .prepare("SELECT id, name, slug, website_url, COALESCE(listing_status, 'active') AS listing_status FROM servers")
+          .all() as Array<Record<string, unknown>>
+      ).map((row) => ({
+        id: Number(row.id),
+        name: String(row.name || ''),
+        slug: String(row.slug || ''),
+        website_url: String(row.website_url || ''),
+        listing_status: row.listing_status != null ? String(row.listing_status) : 'active',
+      }));
+
+      const serverById = new Map<number, ExistingServerSummary>();
+      const usedSlugs = new Set<string>();
+      for (const srv of existingServers) {
+        serverById.set(srv.id, srv);
+        if (srv.slug) usedSlugs.add(srv.slug.toLowerCase());
+      }
+
+      const numericAdminId =
+        Number.isInteger(Number(adminId)) && Number(adminId) > 0 ? Number(adminId) : null;
+      const initialStage = resolveAutoEnabled() ? 0 : -1;
+
+      const insertStmt = db.prepare(`
+        INSERT INTO servers (
+          owner_id, category_id, name, slug, short_description, description,
+          server_type, level_range, rates, opening_date, status, is_featured, is_sponsored,
+          cover_image, logo_variant, screenshots, website_url, discord_url, social_links,
+          auto_boost_stage, auto_votes, auto_views,
+          listing_status, published_at, listing_starts_at, listing_ends_at, expired_at, is_demo
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'dragon', ?, ?, ?, '{}', ?, 0, 0, 'active', ?, ?, ?, NULL, 0)
+      `);
+
+      const updateCandStmt = db.prepare(`
+        UPDATE discovery_candidates SET
+          server_name = ?,
+          server_type = ?,
+          max_level = ?,
+          opening_date = ?,
+          description = ?,
+          website_url = ?,
+          discord_url = ?,
+          logo_url = ?,
+          status = 'published',
+          published_server_id = ?,
+          reviewed_by = ?,
+          reviewed_at = ?,
+          updated_at = datetime('now')
+        WHERE id = ?
+      `);
+
+      for (const id of candidateIds) {
+        const cand = candMap.get(id);
+        if (!cand) {
+          skipped.push({ id, reason: 'Aday bulunamadı.' });
+          continue;
+        }
+
+        if (cand.published_server_id) {
+          const existingSrv = serverById.get(cand.published_server_id);
+          if (existingSrv) {
+            skipped.push({
+              id,
+              serverName: cand.server_name,
+              serverId: existingSrv.id,
+              slug: existingSrv.slug,
+              reason: 'Zaten yayında.',
+            });
+            continue;
+          }
+        }
+        if (cand.status === 'published' && cand.published_server_id) {
+          skipped.push({
+            id,
+            serverName: cand.server_name,
+            reason: 'Zaten yayında.',
+          });
+          continue;
+        }
+
+        if (!cand.is_real_server) {
+          skipped.push({
+            id,
+            serverName: cand.server_name,
+            reason: 'Gerçek sunucu olarak doğrulanmadığı için toplu yayına alınmadı.',
+          });
+          continue;
+        }
+
+        let prepared;
+        try {
+          prepared = prepareCandidatePublishData(cand, undefined, catRows);
+        } catch (prepErr) {
+          const reason = sanitizeDiscoveryLogError(prepErr);
+          console.warn('[DiscoveryBulkPublish] Aday doğrulama hatası:', {
+            candidateId: id,
+            serverName: cand.server_name,
+            reason,
+          });
+          failed.push({ id, serverName: cand.server_name, reason });
+          continue;
+        }
+
+        const duplicate = findDuplicatePublishedServer(
+          prepared.name,
+          prepared.websiteUrl,
+          existingServers
+        );
+        if (duplicate) {
+          skipped.push({
+            id,
+            serverName: cand.server_name,
+            serverId: duplicate.id,
+            slug: duplicate.slug,
+            reason: `Mükerrer sunucu: "${duplicate.name}" zaten yayında.`,
+          });
+          continue;
+        }
+
+        const uniqueSlug = allocateUniquePublishSlug(prepared.name, usedSlugs, cand.id);
+        const listingStartsAt = new Date().toISOString();
+        const listingEndsAt = new Date(Date.now() + 14 * 86400000).toISOString();
+
+        try {
+          db.exec('BEGIN IMMEDIATE');
+          const res = insertStmt.run(
+            numericAdminId,
+            prepared.categoryId,
+            prepared.name,
+            uniqueSlug,
+            prepared.shortDesc,
+            prepared.description,
+            prepared.serverType,
+            prepared.levelRange,
+            JSON.stringify({ exp: '%100', drop: '%100', yang: '%100' }),
+            prepared.openingDateIso,
+            prepared.status,
+            prepared.coverImage,
+            JSON.stringify([prepared.coverImage]),
+            prepared.websiteUrl,
+            prepared.discordUrl,
+            initialStage,
+            listingStartsAt,
+            listingStartsAt,
+            listingEndsAt
+          );
+          const serverId = Number(res.lastInsertRowid);
+
+          updateCandStmt.run(
+            prepared.name,
+            prepared.serverType,
+            prepared.levelRange,
+            prepared.rawOpenDate,
+            prepared.description,
+            prepared.websiteUrl,
+            prepared.candidateDiscordUrl,
+            prepared.candidateLogoUrl,
+            serverId,
+            numericAdminId,
+            listingStartsAt,
+            cand.id
+          );
+          db.exec('COMMIT');
+
+          const newSrvSummary: ExistingServerSummary = {
+            id: serverId,
+            name: prepared.name,
+            slug: uniqueSlug,
+            website_url: prepared.websiteUrl,
+            listing_status: 'active',
+          };
+          existingServers.push(newSrvSummary);
+          serverById.set(newSrvSummary.id, newSrvSummary);
+          usedSlugs.add(uniqueSlug.toLowerCase());
+
+          published.push({
+            id: cand.id,
+            serverName: prepared.name,
+            serverId,
+            slug: uniqueSlug,
+          });
+        } catch (dbErr) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // ignore rollback error
+          }
+          const reason = sanitizeDiscoveryLogError(dbErr);
+          console.error('[DiscoveryBulkPublish] Aday yayınlama SQLite hatası:', {
+            candidateId: cand.id,
+            serverName: prepared.name,
+            error: reason,
+          });
+          failed.push({
+            id: cand.id,
+            serverName: prepared.name,
+            reason,
+          });
+        }
+      }
+
+      return { published, skipped, failed };
     },
 
     async getActiveRunningScan(staleAfterMs = 90 * 1000) {

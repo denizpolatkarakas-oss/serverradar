@@ -657,25 +657,77 @@ export function DiscoveryCenterTab({
     confirmBulkAction = false,
     reason?: string
   ) => {
+    const uniqueIds = [...new Set(ids)].filter((id) => Number.isInteger(id) && id > 0);
+    if (uniqueIds.length === 0) return;
+
     setBulkBusy(true);
+    const BATCH_SIZE = 8;
+    let totalSucceeded = 0;
+    const allSkipped: Array<{ id: number; serverName?: string; reason: string }> = [];
+    const allFailed: Array<{ id: number; serverName?: string; reason: string }> = [];
+
     try {
-      const res = await apiRequest<{ message: string }>(
-        '/api/admin/discovery/candidates/bulk-action',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            ids,
-            action,
-            confirmBulkAction,
-            reason,
-          }),
+      for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
+        const chunkIds = uniqueIds.slice(i, i + BATCH_SIZE);
+        try {
+          const res = await apiRequest<{
+            succeeded?: number;
+            skipped?: Array<{ id: number; serverName?: string; reason: string }>;
+            failed?: Array<{ id: number; serverName?: string; reason: string }>;
+            message: string;
+          }>('/api/admin/discovery/candidates/bulk-action', {
+            method: 'POST',
+            body: JSON.stringify({
+              ids: chunkIds,
+              action,
+              confirmBulkAction,
+              reason,
+            }),
+          });
+          totalSucceeded += Number(res.succeeded ?? 0);
+          if (Array.isArray(res.skipped)) allSkipped.push(...res.skipped);
+          if (Array.isArray(res.failed)) allFailed.push(...res.failed);
+        } catch (chunkErr) {
+          const errMsg =
+            chunkErr instanceof Error ? chunkErr.message : 'Toplu işlem parçası başarısız oldu.';
+          for (const cid of chunkIds) {
+            allFailed.push({ id: cid, reason: errMsg });
+          }
         }
-      );
-      setBannerMsg({ type: 'ok', text: res.message });
+      }
+
+      const actionLabel =
+        action === 'publish'
+          ? 'yayınlandı'
+          : action === 'reject'
+            ? 'reddedildi'
+            : 'beklemeye alındı';
+      const summaryParts = [`${totalSucceeded} aday ${actionLabel}`];
+      if (allSkipped.length > 0) summaryParts.push(`${allSkipped.length} aday atlandı`);
+      if (allFailed.length > 0) summaryParts.push(`${allFailed.length} aday başarısız`);
+
+      const detailNotes: string[] = [];
+      if (allFailed.length > 0) {
+        const firstFail = allFailed[0];
+        detailNotes.push(
+          `Hata (${firstFail.serverName || `#${firstFail.id}`}): ${firstFail.reason}`
+        );
+      } else if (allSkipped.length > 0 && totalSucceeded === 0) {
+        const firstSkip = allSkipped[0];
+        detailNotes.push(
+          `Atlama nedeni (${firstSkip.serverName || `#${firstSkip.id}`}): ${firstSkip.reason}`
+        );
+      }
+
+      const fullText = `${summaryParts.join(', ')}.${detailNotes.length ? ` ${detailNotes.join(' ')}` : ''}`;
+      setBannerMsg({
+        type: allFailed.length > 0 && totalSucceeded === 0 ? 'err' : 'ok',
+        text: fullText,
+      });
       setSelectedIds([]);
       setBulkConfirmState(null);
       await loadDiscoveryData();
-      if (action === 'publish' && onPublishedServer) {
+      if (action === 'publish' && totalSucceeded > 0 && onPublishedServer) {
         await onPublishedServer();
       }
     } catch (err) {
